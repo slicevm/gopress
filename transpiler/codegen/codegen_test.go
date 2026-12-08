@@ -128,3 +128,152 @@ console.log(ctx.flushRootOutput());
 		t.Fatalf("transpiled PHP output mismatch:\nwant: %s\ngot:  %s", want, got)
 	}
 }
+
+func TestCryptoSerializeAndKsesInSliceVM(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+$checks = [
+  "md5" => md5("hello"),
+  "md5_raw_hex" => bin2hex(md5("hello", true)),
+  "sha1" => sha1("hello"),
+  "crc32" => crc32("hello"),
+  "sha256" => hash("sha256", "hello"),
+  "sha384" => hash("sha384", "hello"),
+  "sha512" => hash("sha512", "hello"),
+  "crc32b" => hash("crc32b", "hello"),
+  "hmac_sha256" => hash_hmac("sha256", "hello", "secret"),
+  "hmac_md5" => hash_hmac("md5", "hello", "secret"),
+  "hmac_b64" => base64_encode(hash_hmac("sha256", "hello", "secret", true)),
+  "hash_eq_t" => hash_equals("abc123", "abc123"),
+  "hash_eq_f" => hash_equals("abc123", "abc124"),
+  "rand_len" => strlen(random_bytes(16)),
+  "hex_rt" => hex2bin(bin2hex("GoPress!")),
+  "ser_utf8" => serialize(["k" => "café", 2 => true, "n" => null]),
+  "unser_k" => unserialize('a:3:{s:1:"k";s:5:"café";i:2;b:1;s:1:"n";N;}')["k"],
+  "unser_safe" => is_object(unserialize('O:7:"EvilObj":1:{s:1:"a";i:1;}', ["allowed_classes" => false])),
+  "maybe_ser" => maybe_serialize(["x" => 1]),
+  "maybe_unser" => maybe_unserialize('a:1:{s:1:"x";i:1;}')["x"],
+  "is_ser_t" => is_serialized('a:1:{i:0;s:2:"hi";}'),
+  "is_ser_f" => is_serialized('plain text'),
+  "kses_post_script" => wp_kses_post('<script>alert(1)</script><p class="ok" onclick="evil()">Hi</p>'),
+  "kses_post_js_href" => wp_kses_post('<a href="java&#x09;script:alert(1)" title="t">click</a>'),
+  "kses_post_img_err" => wp_kses_post('<img src="https://example.com/a.png" onerror="alert(1)" alt="pic" />'),
+  "kses_data_div" => wp_kses_data('<div><strong>bold</strong> <a href="javascript:alert(1)">x</a></div>'),
+  "kses_custom" => wp_kses('<p><em>ok</em> <span>no</span></p>', ["em" => []]),
+  "kses_style_xss" => wp_kses_post('<p style="color:red;background:url(javascript:alert(1))">s</p>'),
+  "esc_url_js" => esc_url('javascript:alert(1)'),
+  "esc_url_obf" => esc_url('&#106;avascript:alert(1)'),
+  "esc_url_ok" => esc_url('https://example.com/a?x=1&y=2'),
+  "sanitize_txt" => sanitize_text_field("  <b>Hello</b> <script>x()</script> world \n "),
+];
+echo json_encode($checks);
+`
+
+	astFile, err := parser.ParseSource(ctx, "sec.php", phpCode)
+	if err != nil {
+		t.Fatalf("parse php: %v", err)
+	}
+	if len(astFile.Errors) > 0 {
+		t.Fatalf("php parse errors: %v", astFile.Errors)
+	}
+
+	tmpDir := t.TempDir()
+	for _, sub := range []string{"php-rt", "wp-sdk"} {
+		srcDir := filepath.Join(repoRoot, "runtime", sub)
+		entries, err := os.ReadDir(srcDir)
+		if err != nil {
+			t.Fatalf("read %s dir: %v", sub, err)
+		}
+		_ = os.MkdirAll(filepath.Join(tmpDir, sub), 0o755)
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".ts") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+			if err != nil {
+				t.Fatalf("read %s/%s: %v", sub, ent.Name(), err)
+			}
+			_ = os.WriteFile(filepath.Join(tmpDir, sub, ent.Name()), data, 0o644)
+		}
+	}
+
+	tsCode, rep := EmitFile(*astFile, "sec.php", "./php-rt/context.ts")
+	if len(rep.UnsupportedNodes) > 0 {
+		t.Fatalf("unexpected unsupported nodes: %v", rep.UnsupportedNodes)
+	}
+	_ = os.WriteFile(filepath.Join(tmpDir, "sec.ts"), []byte(tsCode), 0o644)
+
+	runner := `
+import { PhpContext } from "./php-rt/context.ts";
+import { HostBridge } from "./wp-sdk/bridge.ts";
+import { installFormattingAPI } from "./wp-sdk/formatting.ts";
+import { register } from "./sec.ts";
+const ctx = new PhpContext();
+const bridge = new HostBridge({ hostUrl: "", token: "", homeUrl: "http://localhost:8080", siteUrl: "http://localhost:8080" }, "test");
+const state = { query: null, posts: [], postIdx: -1, currentPost: null, user: null, themeSlug: "", parentThemeSlug: "", isAdmin: false };
+installFormattingAPI(ctx, bridge, state);
+register(ctx);
+ctx.requireFile("sec.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "run.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s", err, string(outBytes))
+	}
+
+	gotStr := strings.TrimSpace(string(outBytes))
+	expected := map[string]string{
+		`"md5":"5d41402abc4b2a76b9719d911017c592"`:                                             "RFC 1321 MD5",
+		`"md5_raw_hex":"5d41402abc4b2a76b9719d911017c592"`:                                     "MD5 raw binary + bin2hex",
+		`"sha1":"aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"`:                                    "FIPS 180-4 SHA-1",
+		`"crc32":907060870`:                                                                     "IEEE CRC32",
+		`"sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"`:          "FIPS 180-4 SHA-256",
+		`"sha384":"59e1748777448c69de6b800d7a33bbfb9ff1b463e44354c3553bcdb9c666fa90125a3c79f90397bdf5f6a13de828684f"`: "FIPS 180-4 SHA-384",
+		`"sha512":"9b71d224bd62f3785d96d46ad3ea3d73319bfbc2890caadae2dff72519673ca72323c3d99ba5c11d7c7acc6e14b8c5da0c4663475c2e5c3adef46f73bcdec043"`: "FIPS 180-4 SHA-512",
+		`"crc32b":"3610a686"`:                                                                   "hash crc32b",
+		`"hmac_sha256":"88aab3ede8d3adf94d26ab90d3bafd4a2083070c3bcce9c014ee04a443847c0b"`:     "RFC 2104 HMAC-SHA256",
+		`"hmac_md5":"bade63863c61ed0b3165806ecd6acefc"`:                                         "RFC 2104 HMAC-MD5",
+		`"hmac_b64":"iKqz7ejTrflNJquQ07r9SiCDBww7zOnAFO4EpEOEfAs="`:                             "HMAC-SHA256 raw + base64",
+		`"hash_eq_t":true`:                                                                      "hash_equals true",
+		`"hash_eq_f":false`:                                                                     "hash_equals false",
+		`"rand_len":16`:                                                                         "random_bytes(16)",
+		`"hex_rt":"GoPress!"`:                                                                   "bin2hex/hex2bin roundtrip",
+		`"ser_utf8":"a:3:{s:1:\"k\";s:5:\"café\";i:2;b:1;s:1:\"n\";N;}"`:                       "PHP serialize UTF-8 byte length",
+		`"unser_k":"café"`:                                                                      "PHP unserialize UTF-8",
+		`"unser_safe":true`:                                                                     "unserialize allowed_classes=false",
+		`"maybe_ser":"a:1:{s:1:\"x\";i:1;}"`:                                                    "maybe_serialize",
+		`"maybe_unser":1`:                                                                       "maybe_unserialize",
+		`"is_ser_t":true`:                                                                       "is_serialized true",
+		`"is_ser_f":false`:                                                                      "is_serialized false",
+		`"kses_post_script":"alert(1)<p class=\"ok\">Hi</p>"`:                                   "wp_kses_post script + onclick strip",
+		`"kses_post_js_href":"<a href=\"alert(1)\" title=\"t\">click</a>"`:                      "wp_kses_post obfuscated javascript: href",
+		`"kses_post_img_err":"<img src=\"https://example.com/a.png\" alt=\"pic\" />"`:           "wp_kses_post img onerror strip",
+		`"kses_data_div":"<strong>bold</strong> <a href=\"alert(1)\">x</a>"`:                    "wp_kses_data",
+		`"kses_custom":"<em>ok</em> no"`:                                                        "wp_kses custom allowlist",
+		`"kses_style_xss":"<p style=\"color:red\">s</p>"`:                                       "wp_kses style url(javascript:) strip",
+		`"esc_url_js":""`:                                                                       "esc_url javascript:",
+		`"esc_url_obf":""`:                                                                      "esc_url entity-obfuscated javascript:",
+		`"esc_url_ok":"https://example.com/a?x=1&#038;y=2"`:                                     "esc_url ampersand display escaping",
+		`"sanitize_txt":"Hello world"`:                                                          "sanitize_text_field",
+	}
+	for needle, label := range expected {
+		if !strings.Contains(gotStr, needle) {
+			t.Errorf("%s failed:\nmissing: %s\ngot:     %s", label, needle, gotStr)
+		}
+	}
+}

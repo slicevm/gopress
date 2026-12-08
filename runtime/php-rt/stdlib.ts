@@ -6,7 +6,9 @@
 import { PhpArray, deref } from "./array.ts";
 import { phpBool, phpFloat, phpInt, phpNum, phpStr } from "./coercion.ts";
 import { buildArrayStdlib } from "./arrays.ts";
+import { buildCryptoStdlib } from "./crypto.ts";
 import { buildPcreStdlib } from "./pcre.ts";
+import { phpSerialize, phpUnserialize } from "./serialize.ts";
 import { buildStringStdlib } from "./strings.ts";
 
 export {
@@ -24,6 +26,8 @@ export {
   phpStr,
 } from "./coercion.ts";
 export { compilePcre } from "./pcre.ts";
+export { isSerialized, isSerializedString, phpSerialize, phpUnserialize } from "./serialize.ts";
+export { constantTimeEquals, md5Bytes, sha1Bytes, sha256Bytes, sha384Bytes, sha512Bytes, hmacBytes } from "./crypto.ts";
 
 export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Record<string, (...args: any[]) => any> {
   const isInt = (v: any) => typeof deref(v) === "number" && Number.isInteger(deref(v));
@@ -37,6 +41,17 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
     ...buildStringStdlib(),
     ...buildArrayStdlib(callCallable),
     ...buildPcreStdlib(callCallable),
+    ...buildCryptoStdlib(),
+    serialize: (v) => phpSerialize(v),
+    unserialize: (s, opts?) => {
+      let allowedClasses: boolean | string[] | undefined;
+      if (opts instanceof PhpArray && opts.has("allowed_classes")) {
+        const ac = opts.get("allowed_classes");
+        allowedClasses = ac instanceof PhpArray ? ac.values().map(phpStr) : phpBool(ac);
+      }
+      const res = phpUnserialize(phpStr(s), { allowedClasses });
+      return res.ok ? res.value : false;
+    },
 
     // Types, JSON, Math, Date, Path & Hashing
     is_string: (v) => typeof deref(v) === "string",
@@ -167,9 +182,6 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
         default: return false;
       }
     },
-    md5: (s) => simpleHashHex(phpStr(s), 32),
-    sha1: (s) => simpleHashHex(phpStr(s), 40),
-    hash: (_algo, s) => simpleHashHex(phpStr(s), 64),
     pathinfo: (p, flags?) => {
       const norm = phpStr(p).replace(/\\/g, "/");
       const slash = norm.lastIndexOf("/");
@@ -238,16 +250,4 @@ function formatPhpDate(fmt: string, d: Date, utc = false): string {
     }
   }
   return out;
-}
-
-function simpleHashHex(s: string, hexLen: number): string {
-  let h1 = 0xdeadbeef ^ s.length;
-  let h2 = 0x41c6ce57 ^ s.length;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  const part = ((h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0"));
-  return part.repeat(Math.ceil(hexLen / part.length)).slice(0, hexLen);
 }

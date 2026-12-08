@@ -114,13 +114,13 @@ func (s *Store) Get(ctx context.Context, name string, defaultVal any) (any, erro
 		if v == nil {
 			s.miss[name] = true
 			s.mu.Unlock()
-			return defaultVal, nil
+			return s.applyDefaultFilter(ctx, name, defaultVal)
 		}
 		raw = fmt.Sprint(v)
 		s.cache[name] = raw
 		s.mu.Unlock()
 	} else if knownMiss {
-		return defaultVal, nil
+		return s.applyDefaultFilter(ctx, name, defaultVal)
 	}
 
 	decoded := phpser.MaybeUnserialize(raw)
@@ -134,6 +134,13 @@ func (s *Store) Get(ctx context.Context, name string, defaultVal any) (any, erro
 	return decoded, nil
 }
 
+func (s *Store) applyDefaultFilter(ctx context.Context, name string, defaultVal any) (any, error) {
+	if s.hooks != nil {
+		return s.hooks.ApplyFilters(ctx, "default_option_"+name, defaultVal, name, defaultVal != false)
+	}
+	return defaultVal, nil
+}
+
 // GetString is a typed convenience wrapper around Get.
 func (s *Store) GetString(ctx context.Context, name, fallback string) string {
 	v, err := s.Get(ctx, name, fallback)
@@ -143,6 +150,53 @@ func (s *Store) GetString(ctx context.Context, name, fallback string) string {
 	return fmt.Sprint(v)
 }
 
+// Add mimics WordPress's add_option($option, $value, '', $autoload).
+// Returns (false, nil) if the option already exists; otherwise inserts and fires add_option hooks.
+func (s *Store) Add(ctx context.Context, name string, value any, autoload string) (bool, error) {
+	if name == "" {
+		return false, nil
+	}
+	table := s.wpdb.MustTable("options")
+	existing, err := s.wpdb.GetVar(ctx, "SELECT option_id FROM `"+table+"` WHERE option_name = ? LIMIT 1", name)
+	if err != nil {
+		return false, err
+	}
+	if existing != nil {
+		return false, nil
+	}
+	raw, err := phpser.MaybeSerialize(value)
+	if err != nil {
+		return false, err
+	}
+	if autoload == "" || autoload == "true" || autoload == "1" {
+		autoload = "yes"
+	} else if autoload == "false" || autoload == "0" {
+		autoload = "no"
+	}
+	if s.hooks != nil {
+		_ = s.hooks.DoAction(ctx, "add_option", name, value)
+	}
+	if _, err := s.wpdb.Insert(ctx, table, map[string]any{
+		"option_name":  name,
+		"option_value": raw,
+		"autoload":     autoload,
+	}); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	s.cache[name] = raw
+	delete(s.miss, name)
+	s.snap = nil
+	s.version.Add(1)
+	s.mu.Unlock()
+
+	if s.hooks != nil {
+		_ = s.hooks.DoAction(ctx, "add_option_"+name, name, value)
+		_ = s.hooks.DoAction(ctx, "added_option", name, value)
+	}
+	return true, nil
+}
+
 // Update mimics WordPress's update_option($option, $value).
 func (s *Store) Update(ctx context.Context, name string, value any) error {
 	raw, err := phpser.MaybeSerialize(value)
@@ -150,20 +204,19 @@ func (s *Store) Update(ctx context.Context, name string, value any) error {
 		return err
 	}
 	table := s.wpdb.MustTable("options")
-	existing, err := s.wpdb.GetVar(ctx, "SELECT option_id FROM `"+table+"` WHERE option_name = ? LIMIT 1", name)
+	row, err := s.wpdb.GetRow(ctx, "SELECT option_id, option_value FROM `"+table+"` WHERE option_name = ? LIMIT 1", name)
 	if err != nil {
 		return err
 	}
-	if existing == nil {
-		_, err = s.wpdb.Insert(ctx, table, map[string]any{
-			"option_name":  name,
-			"option_value": raw,
-			"autoload":     "yes",
-		})
-	} else {
-		_, err = s.wpdb.Update(ctx, table, map[string]any{"option_value": raw}, map[string]any{"option_name": name})
+	if row == nil {
+		_, err = s.Add(ctx, name, value, "yes")
+		return err
 	}
-	if err != nil {
+	oldVal := phpser.MaybeUnserialize(fmt.Sprint(row["option_value"]))
+	if s.hooks != nil {
+		_ = s.hooks.DoAction(ctx, "update_option", name, oldVal, value)
+	}
+	if _, err := s.wpdb.Update(ctx, table, map[string]any{"option_value": raw}, map[string]any{"option_name": name}); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -174,13 +227,17 @@ func (s *Store) Update(ctx context.Context, name string, value any) error {
 	s.mu.Unlock()
 
 	if s.hooks != nil {
-		_ = s.hooks.DoAction(ctx, "update_option_"+name, value)
+		_ = s.hooks.DoAction(ctx, "update_option_"+name, oldVal, value, name)
+		_ = s.hooks.DoAction(ctx, "updated_option", name, oldVal, value)
 	}
 	return nil
 }
 
 // Delete mimics delete_option($option).
 func (s *Store) Delete(ctx context.Context, name string) error {
+	if s.hooks != nil {
+		_ = s.hooks.DoAction(ctx, "delete_option", name)
+	}
 	table := s.wpdb.MustTable("options")
 	_, err := s.wpdb.Delete(ctx, table, map[string]any{"option_name": name})
 	if err != nil {
@@ -192,6 +249,10 @@ func (s *Store) Delete(ctx context.Context, name string) error {
 	s.snap = nil
 	s.version.Add(1)
 	s.mu.Unlock()
+
+	if s.hooks != nil {
+		_ = s.hooks.DoAction(ctx, "deleted_option", name)
+	}
 	return nil
 }
 

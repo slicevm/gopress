@@ -5,7 +5,7 @@
  */
 
 import { PhpArray, Ref, deref } from "./array.ts";
-import { buildPhpStdlib, phpStr } from "./stdlib.ts";
+import { buildPhpStdlib, phpBool, phpStr, phpUnserialize } from "./stdlib.ts";
 
 export class PhpExitSignal {
   readonly code: number;
@@ -76,6 +76,18 @@ export class PhpContext {
     });
     this.defineFn("defined", (name: string) => this.constants.has(phpStr(name)));
     this.defineFn("constant", (name: string) => this.constants.get(phpStr(name)) ?? null);
+    this.defineFn("unserialize", (s: any, opts?: any) => {
+      let allowedClasses: boolean | string[] | undefined;
+      if (opts instanceof PhpArray && opts.has("allowed_classes")) {
+        const ac = opts.get("allowed_classes");
+        allowedClasses = ac instanceof PhpArray ? ac.values().map(phpStr) : phpBool(ac);
+      }
+      const res = phpUnserialize(phpStr(s), {
+        allowedClasses,
+        classResolver: (clsName) => this.getClass(clsName, true),
+      });
+      return res.ok ? res.value : false;
+    });
     this.defineFn("function_exists", (name: string) => this.functions.has(phpStr(name).replace(/^\\+/, "").toLowerCase()));
     this.defineFn("class_exists", (name: string, autoload = true) => Boolean(this.getClass(phpStr(name), Boolean(autoload))));
     this.defineFn("interface_exists", (name: string, autoload = true) => Boolean(this.getClass(phpStr(name), Boolean(autoload))));

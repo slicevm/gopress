@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gopress/gopress/internal/auth"
 	"github.com/gopress/gopress/internal/httpapi"
 	"github.com/gopress/gopress/internal/query"
 	"github.com/gopress/gopress/internal/rest"
@@ -43,6 +44,10 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 	case "update_option":
 		err := e.Options.Update(ctx, strArg(p, "name"), p["value"])
 		return wrapResp(err == nil, err)
+
+	case "add_option":
+		added, err := e.Options.Add(ctx, strArg(p, "name"), p["value"], strArg(p, "autoload"))
+		return wrapResp(added, err)
 
 	case "delete_option":
 		err := e.Options.Delete(ctx, strArg(p, "name"))
@@ -367,6 +372,19 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 	case "wp_verify_nonce":
 		code := e.Auth.VerifyNonce(strArg(p, "nonce"), strArg(p, "action"), int64Arg(p, "uid"), strArg(p, "token"), time.Now())
 		return wrapResp(code, nil)
+
+	case "wp_hash":
+		return wrapResp(e.Auth.WPHash(strArg(p, "data"), strArg(p, "scheme")), nil)
+
+	case "wp_salt":
+		return wrapResp(e.Auth.Salt(strArg(p, "scheme")), nil)
+
+	case "wp_hash_password":
+		h, err := auth.HashPassword(strArg(p, "password"))
+		return wrapResp(h, err)
+
+	case "wp_check_password":
+		return wrapResp(auth.CheckPassword(strArg(p, "password"), strArg(p, "hash")), nil)
 
 	default:
 		return HostCallResponse{OK: false, Error: "unknown host op: " + req.Op}

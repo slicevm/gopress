@@ -3,6 +3,7 @@
  */
 
 import { PhpArray, phpStr } from "../php-rt/context.ts";
+import { wpEscUrl } from "./kses.ts";
 
 export class WP_Error {
   errors: Record<string, string[]> = {};
@@ -81,11 +82,7 @@ export function escHtml(s: any): string {
 }
 
 export function escUrl(raw: any): string {
-  const s = phpStr(raw).trim();
-  if (!s) return "";
-  if (s.startsWith("/") || s.startsWith("#") || s.startsWith("?")) return escHtml(s);
-  if (/^(https?|mailto|tel|ftp):/i.test(s)) return escHtml(s);
-  return "";
+  return wpEscUrl(raw, undefined, "display");
 }
 
 export function normalizeQueryArgsForHost(plain: Record<string, any>): Record<string, any> {

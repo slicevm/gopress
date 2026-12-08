@@ -2,22 +2,70 @@
  * @gopress/wp-sdk — Escaping, Sanitization, Formatting, Paths, URLs & i18n (Zero-IPC Fast Path)
  */
 
-import { PhpArray, PhpContext, deref, phpInt, phpStr } from "../php-rt/context.ts";
+import {
+  PhpArray,
+  PhpContext,
+  deref,
+  isSerialized,
+  isSerializedString,
+  phpBool,
+  phpInt,
+  phpSerialize,
+  phpStr,
+  phpUnserialize,
+} from "../php-rt/context.ts";
 import { HostBridge } from "./bridge.ts";
-import { RequestState, WP_Error, escHtml, escUrl } from "./types.ts";
+import {
+  ALLOWED_DATA_TAGS,
+  ALLOWED_POST_TAGS,
+  DEFAULT_ALLOWED_PROTOCOLS,
+  allowedHtmlToPhpArray,
+  safeCssFilterAttr,
+  wpEscUrl,
+  wpKses,
+  wpKsesBadProtocol,
+  wpKsesBadProtocolOnce,
+  wpKsesHair,
+  wpKsesNoNull,
+  wpSanitizeFileName,
+  wpSanitizeTextField,
+  wpStripAllTags,
+} from "./kses.ts";
+import { RequestState, WP_Error, escHtml } from "./types.ts";
 
 export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state: RequestState): void {
   // Escaping & Sanitization
   ctx.defineFn("esc_html", escHtml);
   ctx.defineFn("esc_attr", escHtml);
   ctx.defineFn("esc_textarea", escHtml);
-  ctx.defineFn("esc_url", escUrl);
-  ctx.defineFn("esc_url_raw", (s: any) => phpStr(s).trim());
-  ctx.defineFn("sanitize_url", (s: any) => phpStr(s).trim());
+  const resolveProtocols = (protos?: any): readonly string[] => {
+    if (protos instanceof PhpArray) return protos.values().map(phpStr);
+    if (Array.isArray(protos)) return protos.map(phpStr);
+    return DEFAULT_ALLOWED_PROTOCOLS;
+  };
+  ctx.defineFn("wp_allowed_protocols", () => PhpArray.from([...DEFAULT_ALLOWED_PROTOCOLS]));
+  ctx.defineFn("esc_url", (s: any, protos?: any, context = "display") =>
+    wpEscUrl(s, protos ? resolveProtocols(protos) : undefined, phpStr(context) === "db" ? "db" : "display")
+  );
+  ctx.defineFn("esc_url_raw", (s: any, protos?: any) => wpEscUrl(s, protos ? resolveProtocols(protos) : undefined, "db"));
+  ctx.defineFn("sanitize_url", (s: any, protos?: any) => wpEscUrl(s, protos ? resolveProtocols(protos) : undefined, "db"));
   ctx.defineFn("esc_js", (s: any) => phpStr(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '\\"').replace(/\n/g, "\\n"));
-  ctx.defineFn("wp_kses_post", (s: any) => phpStr(s).replace(/<script[\s\S]*?<\/script>/gi, ""));
-  ctx.defineFn("wp_kses", (s: any) => phpStr(s).replace(/<script[\s\S]*?<\/script>/gi, ""));
-  ctx.defineFn("wp_kses_data", (s: any) => phpStr(s).replace(/<script[\s\S]*?<\/script>/gi, ""));
+  ctx.defineFn("wp_kses", (s: any, allowedHtml: any = new PhpArray(), protos?: any) =>
+    wpKses(phpStr(s), allowedHtml, resolveProtocols(protos))
+  );
+  ctx.defineFn("wp_kses_post", (s: any) => wpKses(phpStr(s), ALLOWED_POST_TAGS, DEFAULT_ALLOWED_PROTOCOLS));
+  ctx.defineFn("wp_kses_data", (s: any) => wpKses(phpStr(s), ALLOWED_DATA_TAGS, DEFAULT_ALLOWED_PROTOCOLS));
+  ctx.defineFn("wp_kses_allowed_html", (context: any = "") => allowedHtmlToPhpArray(phpStr(context)));
+  ctx.defineFn("wp_kses_bad_protocol", (s: any, protos?: any) => wpKsesBadProtocol(phpStr(s), resolveProtocols(protos)));
+  ctx.defineFn("wp_kses_bad_protocol_once", (s: any, protos?: any) => wpKsesBadProtocolOnce(phpStr(s), resolveProtocols(protos)));
+  ctx.defineFn("wp_kses_no_null", (s: any, opts?: any) => wpKsesNoNull(phpStr(s), opts !== false));
+  ctx.defineFn("wp_kses_hair", (attr: any, protos?: any) => {
+    const parsed = wpKsesHair(phpStr(attr), resolveProtocols(protos));
+    const out = new PhpArray();
+    for (const [k, v] of Object.entries(parsed)) out.set(k, PhpArray.from(v));
+    return out;
+  });
+  ctx.defineFn("safecss_filter_attr", (css: any) => safeCssFilterAttr(phpStr(css)));
   ctx.defineFn("wp_scrub_utf8", (s: any) => phpStr(s));
   ctx.defineFn("wp_check_invalid_utf8", (s: any) => phpStr(s));
   ctx.defineFn("wp_html_split", (s: any) => PhpArray.from(phpStr(s).split(/(<!--[\s\S]*?-->|<[^>]*>)/)));
@@ -91,14 +139,27 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
     return out;
   });
   ctx.defineFn("wp_parse_url", (u: any, comp?: any) => ctx.callFn("parse_url", comp !== undefined ? [u, comp] : [u]));
-  ctx.defineFn("maybe_unserialize", (v: any) => v);
-  ctx.defineFn("maybe_serialize", (v: any) => (typeof v === "string" ? v : JSON.stringify(v instanceof PhpArray ? v.toPlain() : v)));
-  ctx.defineFn("is_serialized", (v: any) => typeof v === "string" && /^[aObisd]:\d+:/.test(v));
-  ctx.defineFn("wp_strip_all_tags", (s: any, removeBreaks = false) => {
-    let out = phpStr(s).replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, "").replace(/<[^>]*>/g, "");
-    if (removeBreaks) out = out.replace(/[\r\n\t ]+/g, " ");
-    return out.trim();
+  ctx.defineFn("maybe_unserialize", (v: any) => {
+    const d = deref(v);
+    if (typeof d === "string" && isSerialized(d)) {
+      const res = phpUnserialize(d.trim(), { classResolver: (cls) => ctx.getClass(cls, true) });
+      if (res.ok) return res.value;
+    }
+    return d;
   });
+  ctx.defineFn("maybe_serialize", (v: any) => {
+    const d = deref(v);
+    if (d instanceof PhpArray || (d !== null && typeof d === "object")) {
+      return phpSerialize(d);
+    }
+    if (typeof d === "string" && isSerialized(d, false)) {
+      return phpSerialize(d);
+    }
+    return d;
+  });
+  ctx.defineFn("is_serialized", (v: any, strict = true) => isSerialized(deref(v), phpBool(strict)));
+  ctx.defineFn("is_serialized_string", (v: any) => isSerializedString(deref(v)));
+  ctx.defineFn("wp_strip_all_tags", (s: any, removeBreaks = false) => wpStripAllTags(s, phpBool(removeBreaks)));
   ctx.defineFn("wp_specialchars_decode", (s: any) =>
     phpStr(s).replace(/&quot;/g, '"').replace(/&#039;|&#x27;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
   );
@@ -157,7 +218,9 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   });
   ctx.defineFn("wp_get_environment_type", () => "production");
   ctx.defineFn("wp_is_mobile", () => false);
-  ctx.defineFn("sanitize_text_field", (s: any) => phpStr(s).replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim());
+  ctx.defineFn("sanitize_text_field", (s: any) => wpSanitizeTextField(s, false));
+  ctx.defineFn("sanitize_textarea_field", (s: any) => wpSanitizeTextField(s, true));
+  ctx.defineFn("sanitize_file_name", (s: any) => wpSanitizeFileName(s));
   ctx.defineFn("sanitize_title", (s: any) =>
     phpStr(s).toLowerCase().trim().replace(/[\s_]+/g, "-").replace(/[^a-z0-9-]/g, "").replace(/-+/g, "-").replace(/^-|-$/g, "")
   );

@@ -4,7 +4,7 @@
  * cache, cron, shortcode, REST, and capability-guarded HTTP/Mail APIs.
  */
 
-import { PhpArray, PhpContext, PhpExitSignal, deref, phpBool, phpInt, phpStr } from "../php-rt/context.ts";
+import { PhpArray, PhpContext, PhpExitSignal, deref, isSerialized, phpBool, phpInt, phpStr } from "../php-rt/context.ts";
 import { HostBridge } from "./bridge.ts";
 import { installFormattingAPI } from "./formatting.ts";
 import { installPostsAPI } from "./posts.ts";
@@ -273,9 +273,6 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     for (const [k, val] of Object.entries(v)) out.set(k, toPhpRecursive(val));
     return out;
   };
-  const looksSerialized = (v: any): boolean =>
-    typeof v === "string" && (v === "N;" || /^[aObisd]:\d+:/.test(v) || /^[bid]:[^;]+;$/.test(v));
-
   ctx.defineFn("get_option", (name: string, def: any = false) => {
     const k = phpStr(name);
     if (bridge.decodedOptionCache.has(k)) {
@@ -284,7 +281,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     }
     if (bridge.optionCache.has(k)) {
       const raw = bridge.optionCache.get(k)!;
-      if (!looksSerialized(raw)) return raw;
+      if (!isSerialized(raw)) return raw;
     }
     const res = bridge.callHost("get_option", { name: k, default: null });
     if (res === null || res === undefined) return def;
@@ -298,7 +295,21 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     bridge.decodedOptionCache.set(k, val instanceof PhpArray ? val.clone() : val);
     return Boolean(bridge.callHost("update_option", { name: k, value: val instanceof PhpArray ? val.toPlain() : val }));
   });
-  ctx.defineFn("add_option", (name: string, val: any) => ctx.callFn("update_option", [name, val]));
+  ctx.defineFn("add_option", (name: string, val: any = "", _deprecated = "", autoload = "yes") => {
+    const k = phpStr(name);
+    const added = Boolean(
+      bridge.callHost("add_option", {
+        name: k,
+        value: val instanceof PhpArray ? val.toPlain() : val,
+        autoload: phpStr(autoload),
+      })
+    );
+    if (added) {
+      bridge.optionCache.delete(k);
+      bridge.decodedOptionCache.set(k, val instanceof PhpArray ? val.clone() : val);
+    }
+    return added;
+  });
   ctx.defineFn("delete_option", (name: string) => {
     const k = phpStr(name);
     bridge.optionCache.delete(k);
@@ -557,8 +568,50 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("wp_create_nonce", (action = "-1") =>
     phpStr(bridge.callHost("wp_create_nonce", { action: phpStr(action), uid: state.user?.id ?? 0, token: "" }))
   );
-  ctx.defineFn("wp_verify_nonce", (nonce: string, action = "-1") =>
-    phpInt(bridge.callHost("wp_verify_nonce", { nonce: phpStr(nonce), action: phpStr(action), uid: state.user?.id ?? 0, token: "" }))
+  ctx.defineFn("wp_verify_nonce", (nonce: string, action = "-1") => {
+    const code = phpInt(bridge.callHost("wp_verify_nonce", { nonce: phpStr(nonce), action: phpStr(action), uid: state.user?.id ?? 0, token: "" }));
+    return code > 0 ? code : false;
+  });
+  ctx.defineFn("wp_nonce_field", (action = "-1", name = "_wpnonce", referer = true, display = true) => {
+    const n = phpStr(ctx.callFn("wp_create_nonce", [action]));
+    const nm = phpStr(ctx.callFn("esc_attr", [name]));
+    let html = `<input type="hidden" id="${nm}" name="${nm}" value="${n}" />`;
+    if (phpBool(referer)) {
+      const reqUri = phpStr(ctx.callFn("esc_attr", [ctx.getGlobal("_SERVER")?.get?.("REQUEST_URI") || "/"]));
+      html += `<input type="hidden" name="_wp_http_referer" value="${reqUri}" />`;
+    }
+    if (phpBool(display)) ctx.echo(html);
+    return html;
+  });
+  ctx.defineFn("wp_nonce_url", (actionUrl: string, action = "-1", name = "_wpnonce") => {
+    const n = phpStr(ctx.callFn("wp_create_nonce", [action]));
+    return ctx.callFn("esc_html", [ctx.callFn("add_query_arg", [phpStr(name), n, phpStr(actionUrl)])]);
+  });
+  ctx.defineFn("check_ajax_referer", (action = "-1", queryArg: any = false, stop = true) => {
+    const req = ctx.getGlobal("_REQUEST");
+    let nonce = "";
+    if (queryArg) {
+      nonce = phpStr(req?.get?.(phpStr(queryArg)) ?? "");
+    } else {
+      nonce = phpStr(req?.get?.("_ajax_nonce") ?? req?.get?.("_wpnonce") ?? "");
+    }
+    const result = ctx.callFn("wp_verify_nonce", [nonce, action]);
+    if (!result && phpBool(stop)) {
+      ctx.callFn("wp_die", ["-1", "", new PhpArray([["response", 403]])]);
+    }
+    return result;
+  });
+  ctx.defineFn("wp_hash", (data: string, scheme = "auth") =>
+    phpStr(bridge.callHost("wp_hash", { data: phpStr(data), scheme: phpStr(scheme) }))
+  );
+  ctx.defineFn("wp_salt", (scheme = "auth") =>
+    phpStr(bridge.callHost("wp_salt", { scheme: phpStr(scheme) }))
+  );
+  ctx.defineFn("wp_hash_password", (password: string) =>
+    phpStr(bridge.callHost("wp_hash_password", { password: phpStr(password) }))
+  );
+  ctx.defineFn("wp_check_password", (password: string, hash: string) =>
+    Boolean(bridge.callHost("wp_check_password", { password: phpStr(password), hash: phpStr(hash) }))
   );
 
   // Install focused modular WordPress SDK subsystems

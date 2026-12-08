@@ -272,8 +272,23 @@ export function buildStringStdlib(): Record<string, (...args: any[]) => any> {
     rawurlencode: (s) => encodeURIComponent(phpStr(s)),
     urldecode: (s) => decodeURIComponent(phpStr(s).replace(/\+/g, " ")),
     rawurldecode: (s) => decodeURIComponent(phpStr(s)),
-    base64_encode: (s) => btoa(phpStr(s)),
-    base64_decode: (s) => atob(phpStr(s)),
+    base64_encode: (s) => {
+      const str = phpStr(s);
+      for (let i = 0; i < str.length; i++) {
+        if (str.charCodeAt(i) > 0xff) {
+          const utf8 = unescape(encodeURIComponent(str));
+          return btoa(utf8);
+        }
+      }
+      return btoa(str);
+    },
+    base64_decode: (s) => {
+      try {
+        return atob(phpStr(s).replace(/\s+/g, ""));
+      } catch {
+        return false;
+      }
+    },
     addslashes: (s) => phpStr(s).replace(/(['"\\])/g, "\\$1"),
     stripslashes: (s) => phpStr(s).replace(/\\(['"\\])/g, "$1"),
     http_build_query: (data) => {
