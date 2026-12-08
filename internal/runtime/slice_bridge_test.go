@@ -23,27 +23,35 @@ func copyRuntimeFiles(t *testing.T, dstRoot string) {
 	if err != nil {
 		t.Fatalf("abs repo root: %v", err)
 	}
-	files := []string{
-		"runtime/php-rt/array.ts",
-		"runtime/php-rt/stdlib.ts",
-		"runtime/php-rt/context.ts",
-		"runtime/wp-sdk/bridge.ts",
-		"runtime/wp-sdk/wp_api.ts",
-		"runtime/worker/index.ts",
-	}
-	for _, rel := range files {
-		src := filepath.Join(repoRoot, filepath.FromSlash(rel))
-		data, err := os.ReadFile(src)
+	err = filepath.WalkDir(filepath.Join(repoRoot, "runtime"), func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if d.Name() == "node_modules" || d.Name() == "target" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".ts") {
+			return nil
+		}
+		rel, err := filepath.Rel(repoRoot, p)
 		if err != nil {
-			t.Fatalf("read %s: %v", src, err)
+			return err
 		}
-		out := filepath.Join(dstRoot, filepath.FromSlash(rel))
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		out := filepath.Join(dstRoot, rel)
 		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", out, err)
+			return err
 		}
-		if err := os.WriteFile(out, data, 0o644); err != nil {
-			t.Fatalf("write %s: %v", out, err)
-		}
+		return os.WriteFile(out, data, 0o644)
+	})
+	if err != nil {
+		t.Fatalf("copy runtime files: %v", err)
 	}
 }
 

@@ -1,0 +1,213 @@
+/**
+ * @gopress/php-rt — General PHP String, Formatting & URL Built-ins
+ */
+
+import { PhpArray, deref } from "./array.ts";
+import { phpFloat, phpInt, phpStr } from "./coercion.ts";
+
+export function formatSprintf(fmt: string, args: any[]): string {
+  let idx = 0;
+  return fmt.replace(/%(?:(\d+)\$)?([+-]?\d*(?:\.\d+)?)([%sdufxX])/g, (_m, pos, _pad, spec) => {
+    if (spec === "%") return "%";
+    const i = pos ? Number(pos) - 1 : idx++;
+    const v = args[i];
+    switch (spec) {
+      case "s": return phpStr(v);
+      case "d": case "u": return String(phpInt(v));
+      case "f": return String(phpFloat(v));
+      case "x": return phpInt(v).toString(16);
+      case "X": return phpInt(v).toString(16).toUpperCase();
+      default: return phpStr(v);
+    }
+  });
+}
+
+export function buildStringStdlib(): Record<string, (...args: any[]) => any> {
+  const htmlspecialchars = (s: any) =>
+    phpStr(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
+
+  const implode = (glue: any, pieces?: any) => {
+    if (pieces === undefined) {
+      return PhpArray.from(glue).values().map(phpStr).join("");
+    }
+    return PhpArray.from(pieces).values().map(phpStr).join(phpStr(glue));
+  };
+
+  return {
+    strlen: (s) => phpStr(s).length,
+    mb_strlen: (s) => Array.from(phpStr(s)).length,
+    substr: (s, start, len?) => {
+      const str = phpStr(s);
+      let st = phpInt(start);
+      if (st < 0) st = Math.max(0, str.length + st);
+      if (len === undefined || len === null) return str.slice(st);
+      const ln = phpInt(len);
+      return ln < 0 ? str.slice(st, Math.max(st, str.length + ln)) : str.slice(st, st + ln);
+    },
+    strpos: (hay, needle, offset = 0) => {
+      const idx = phpStr(hay).indexOf(phpStr(needle), phpInt(offset));
+      return idx === -1 ? false : idx;
+    },
+    stripos: (hay, needle, offset = 0) => {
+      const idx = phpStr(hay).toLowerCase().indexOf(phpStr(needle).toLowerCase(), phpInt(offset));
+      return idx === -1 ? false : idx;
+    },
+    strrpos: (hay, needle) => {
+      const idx = phpStr(hay).lastIndexOf(phpStr(needle));
+      return idx === -1 ? false : idx;
+    },
+    strstr: (hay, needle, beforeNeedle = false) => {
+      const s = phpStr(hay);
+      const n = phpStr(needle);
+      const idx = s.indexOf(n);
+      if (idx === -1) return false;
+      return beforeNeedle ? s.slice(0, idx) : s.slice(idx);
+    },
+    stristr: (hay, needle, beforeNeedle = false) => {
+      const s = phpStr(hay);
+      const n = phpStr(needle);
+      const idx = s.toLowerCase().indexOf(n.toLowerCase());
+      if (idx === -1) return false;
+      return beforeNeedle ? s.slice(0, idx) : s.slice(idx);
+    },
+    str_contains: (hay, needle) => phpStr(hay).includes(phpStr(needle)),
+    str_starts_with: (hay, needle) => phpStr(hay).startsWith(phpStr(needle)),
+    str_ends_with: (hay, needle) => phpStr(hay).endsWith(phpStr(needle)),
+    strtolower: (s) => phpStr(s).toLowerCase(),
+    strtoupper: (s) => phpStr(s).toUpperCase(),
+    ucfirst: (s) => {
+      const str = phpStr(s);
+      return str ? str[0].toUpperCase() + str.slice(1) : "";
+    },
+    ucwords: (s) => phpStr(s).replace(/\b\w/g, (c) => c.toUpperCase()),
+    trim: (s, chars?) => {
+      const str = phpStr(s);
+      if (!chars) return str.trim();
+      const esc = phpStr(chars).replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&");
+      return str.replace(new RegExp(`^[${esc}]+|[${esc}]+$`, "g"), "");
+    },
+    ltrim: (s, chars?) => {
+      const str = phpStr(s);
+      if (!chars) return str.trimStart();
+      const esc = phpStr(chars).replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&");
+      return str.replace(new RegExp(`^[${esc}]+`, "g"), "");
+    },
+    rtrim: (s, chars?) => {
+      const str = phpStr(s);
+      if (!chars) return str.trimEnd();
+      const esc = phpStr(chars).replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&");
+      return str.replace(new RegExp(`[${esc}]+$`, "g"), "");
+    },
+    str_replace: (search, replace, subject) => {
+      const doOne = (str: string): string => {
+        const sArr = search instanceof PhpArray ? search.values() : [search];
+        const rArr = replace instanceof PhpArray ? replace.values() : [replace];
+        let out = str;
+        for (let i = 0; i < sArr.length; i++) {
+          const find = phpStr(sArr[i]);
+          const rep = phpStr(rArr.length > 1 ? (rArr[i] ?? "") : (rArr[0] ?? ""));
+          if (find !== "") out = out.split(find).join(rep);
+        }
+        return out;
+      };
+      if (subject instanceof PhpArray) {
+        const out = new PhpArray();
+        for (const [k, v] of subject.entries()) out.set(k, doOne(phpStr(v)));
+        return out;
+      }
+      return doOne(phpStr(subject));
+    },
+    str_ireplace: (search, replace, subject) => {
+      const find = phpStr(search).replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&");
+      if (!find) return phpStr(subject);
+      return phpStr(subject).replace(new RegExp(find, "gi"), phpStr(replace));
+    },
+    explode: (sep, s, limit?) => {
+      const parts = phpStr(s).split(phpStr(sep));
+      if (limit !== undefined && phpInt(limit) > 0 && parts.length > phpInt(limit)) {
+        const lim = phpInt(limit);
+        const head = parts.slice(0, lim - 1);
+        head.push(parts.slice(lim - 1).join(phpStr(sep)));
+        return PhpArray.from(head);
+      }
+      return PhpArray.from(parts);
+    },
+    implode,
+    join: implode,
+    sprintf: (fmt, ...args) => formatSprintf(phpStr(fmt), args),
+    vsprintf: (fmt, arr) => formatSprintf(phpStr(fmt), PhpArray.from(arr).values()),
+    str_repeat: (s, n) => phpStr(s).repeat(Math.max(0, phpInt(n))),
+    str_pad: (s, len, pad = " ") => phpStr(s).padEnd(phpInt(len), phpStr(pad)),
+    strtr: (s, from, to?) => {
+      let str = phpStr(s);
+      if (to !== undefined) {
+        const f = phpStr(from);
+        const t = phpStr(to);
+        const n = Math.min(f.length, t.length);
+        let out = "";
+        for (let i = 0; i < str.length; i++) {
+          const idx = f.indexOf(str[i]);
+          out += idx >= 0 && idx < n ? t[idx] : str[i];
+        }
+        return out;
+      }
+      const pairs = PhpArray.from(deref(from)).entries().sort((a, b) => String(b[0]).length - String(a[0]).length);
+      for (const [k, v] of pairs) {
+        const ks = phpStr(k);
+        if (ks !== "") str = str.split(ks).join(phpStr(v));
+      }
+      return str;
+    },
+    nl2br: (s) => phpStr(s).replace(/\r?\n/g, "<br />\n"),
+    htmlspecialchars,
+    htmlentities: htmlspecialchars,
+    html_entity_decode: (s) =>
+      phpStr(s)
+        .replace(/&quot;/g, '"')
+        .replace(/&#039;/g, "'")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&amp;/g, "&"),
+    strip_tags: (s) => phpStr(s).replace(/<[^>]*>/g, ""),
+    urlencode: (s) => encodeURIComponent(phpStr(s)).replace(/%20/g, "+"),
+    rawurlencode: (s) => encodeURIComponent(phpStr(s)),
+    urldecode: (s) => decodeURIComponent(phpStr(s).replace(/\+/g, " ")),
+    rawurldecode: (s) => decodeURIComponent(phpStr(s)),
+    base64_encode: (s) => btoa(phpStr(s)),
+    base64_decode: (s) => atob(phpStr(s)),
+    addslashes: (s) => phpStr(s).replace(/(['"\\])/g, "\\$1"),
+    stripslashes: (s) => phpStr(s).replace(/\\(['"\\])/g, "$1"),
+    http_build_query: (data) => {
+      const pairs: string[] = [];
+      for (const [k, v] of PhpArray.from(data).entries()) {
+        pairs.push(`${encodeURIComponent(String(k))}=${encodeURIComponent(phpStr(v))}`);
+      }
+      return pairs.join("&");
+    },
+    parse_url: (raw, comp?) => {
+      try {
+        const u = new URL(phpStr(raw), "http://localhost");
+        const m = new PhpArray([
+          ["scheme", u.protocol.replace(":", "")],
+          ["host", u.hostname],
+          ["path", u.pathname],
+        ]);
+        if (u.port) m.set("port", Number(u.port));
+        if (u.search) m.set("query", u.search.slice(1));
+        if (u.hash) m.set("fragment", u.hash.slice(1));
+        if (comp !== undefined) {
+          const map: Record<number, string> = { 0: "scheme", 1: "host", 2: "port", 5: "path", 6: "query", 7: "fragment" };
+          return m.get(map[phpInt(comp)]) ?? null;
+        }
+        return m;
+      } catch {
+        return false;
+      }
+    },
+  };
+}

@@ -1,0 +1,124 @@
+/**
+ * @gopress/php-rt — PHP Operators & Weak Type Coercion
+ */
+
+import { PhpArray, isRef, deref } from "./array.ts";
+
+export function phpBool(v: any): boolean {
+  v = deref(v);
+  if (!v) return false;
+  if (v === "0") return false;
+  if (v instanceof PhpArray) return v.length > 0;
+  if (Array.isArray(v)) return v.length > 0;
+  return true;
+}
+
+export function phpStr(v: any): string {
+  v = deref(v);
+  if (v === null || v === undefined || v === false) return "";
+  if (v === true) return "1";
+  if (v instanceof PhpArray) return "Array";
+  if (typeof v === "object" && typeof v.__toString === "function") return String(v.__toString());
+  return String(v);
+}
+
+export function phpInt(v: any): number {
+  v = deref(v);
+  if (typeof v === "number") return Math.trunc(v);
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (typeof v === "string") {
+    const n = parseInt(v.trim(), 10);
+    return Number.isNaN(n) ? 0 : n;
+  }
+  if (v instanceof PhpArray) return v.length > 0 ? 1 : 0;
+  return 0;
+}
+
+export function phpFloat(v: any): number {
+  v = deref(v);
+  if (typeof v === "number") return v;
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (typeof v === "string") {
+    const n = parseFloat(v.trim());
+    return Number.isNaN(n) ? 0 : n;
+  }
+  return 0;
+}
+
+export function phpNum(v: any): number {
+  v = deref(v);
+  if (typeof v === "number") return v;
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (typeof v === "string") {
+    const n = Number(v.trim());
+    return Number.isNaN(n) ? phpFloat(v) : n;
+  }
+  return 0;
+}
+
+export function phpEq(a: any, b: any): boolean {
+  a = deref(a);
+  b = deref(b);
+  if (a === b) return true;
+  if (a === null || a === undefined) return b === null || b === undefined || b === false || b === "" || b === 0;
+  if (b === null || b === undefined) return a === false || a === "" || a === 0;
+  if (typeof a === "boolean" || typeof b === "boolean") return phpBool(a) === phpBool(b);
+  if (typeof a === "number" || typeof b === "number") return phpNum(a) === phpNum(b);
+  return String(a) === String(b);
+}
+
+export function phpAdd(a: any, b: any): any {
+  a = deref(a);
+  b = deref(b);
+  if (a instanceof PhpArray && b instanceof PhpArray) {
+    const out = a.clone();
+    for (const [k, v] of b.entries()) {
+      if (!out.has(k)) out.set(k, v);
+    }
+    return out;
+  }
+  return phpNum(a) + phpNum(b);
+}
+
+export function phpConcat(a: any, b: any): string {
+  return phpStr(a) + phpStr(b);
+}
+
+export function phpEmpty(v: any): boolean {
+  return !phpBool(v);
+}
+
+export function phpIsset(...vals: any[]): boolean {
+  for (const v of vals) {
+    const d = deref(v);
+    if (d === null || d === undefined) return false;
+  }
+  return true;
+}
+
+export function phpGet(target: any, key: any): any {
+  target = deref(target);
+  if (target === null || target === undefined) return null;
+  if (target instanceof PhpArray) return target.get(key) ?? null;
+  if (typeof target === "string") {
+    const idx = phpInt(key);
+    return target[idx] ?? "";
+  }
+  return target[key] ?? null;
+}
+
+export function phpSet(target: any, key: any, value: any): any {
+  if (isRef(target)) {
+    if (!(target.value instanceof PhpArray) && (target.value === null || target.value === undefined)) {
+      target.value = new PhpArray();
+    }
+    target = target.value;
+  }
+  if (target instanceof PhpArray) {
+    return target.set(key, value);
+  }
+  if (target && typeof target === "object") {
+    target[key] = value;
+  }
+  return value;
+}
