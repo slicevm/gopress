@@ -54,20 +54,26 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 		e.emitIf(n)
 
 	case "Stmt_While":
+		bodyStmts := asNodeSlice(n["stmts"])
+		lbl := e.pushLoopLabel(bodyStmts)
 		cond := e.emitExpr(asNode(n["cond"]))
-		e.line("while (phpBool(%s)) {", cond)
+		e.line("%swhile (phpBool(%s)) {", lblPrefix(lbl), cond)
 		e.indent++
-		e.emitStmtList(asNodeSlice(n["stmts"]))
+		e.emitStmtList(bodyStmts)
 		e.indent--
 		e.line("}")
+		e.popLoopLabel()
 
 	case "Stmt_Do":
-		e.line("do {")
+		bodyStmts := asNodeSlice(n["stmts"])
+		lbl := e.pushLoopLabel(bodyStmts)
+		e.line("%sdo {", lblPrefix(lbl))
 		e.indent++
-		e.emitStmtList(asNodeSlice(n["stmts"]))
+		e.emitStmtList(bodyStmts)
 		e.indent--
 		cond := e.emitExpr(asNode(n["cond"]))
 		e.line("} while (phpBool(%s));", cond)
+		e.popLoopLabel()
 
 	case "Stmt_For":
 		e.emitFor(n)
@@ -79,10 +85,10 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 		e.emitSwitch(n)
 
 	case "Stmt_Break":
-		e.line("break;")
+		e.emitJump("break", asNode(n["num"]))
 
 	case "Stmt_Continue":
-		e.line("continue;")
+		e.emitJump("continue", asNode(n["num"]))
 
 	case "Stmt_TryCatch":
 		e.emitTryCatch(n)
@@ -200,21 +206,66 @@ func (e *Emitter) emitIf(n astbridge.Node) {
 	e.line("}")
 }
 
+func lblPrefix(lbl string) string {
+	if lbl == "" {
+		return ""
+	}
+	return lbl + ": "
+}
+
+func (e *Emitter) pushLoopLabel(bodyStmts []astbridge.Node) string {
+	lbl := ""
+	if hasMultiLevelJump(bodyStmts) {
+		lbl = e.nextTmp("L")
+	}
+	sc := e.curScope()
+	sc.loopLabels = append(sc.loopLabels, lbl)
+	return lbl
+}
+
+func (e *Emitter) popLoopLabel() {
+	sc := e.curScope()
+	if len(sc.loopLabels) > 0 {
+		sc.loopLabels = sc.loopLabels[:len(sc.loopLabels)-1]
+	}
+}
+
+func (e *Emitter) emitJump(kw string, numNode astbridge.Node) {
+	level := 1
+	if numNode != nil {
+		if n := asInt(numNode["value"]); n > 1 {
+			level = n
+		}
+	}
+	if level > 1 {
+		labels := e.curScope().loopLabels
+		idx := len(labels) - level
+		if idx >= 0 && idx < len(labels) && labels[idx] != "" {
+			e.line("%s %s;", kw, labels[idx])
+			return
+		}
+	}
+	e.line("%s;", kw)
+}
+
 func (e *Emitter) emitFor(n astbridge.Node) {
 	initParts := e.emitExprList(asNodeSlice(n["init"]))
 	condNodes := asNodeSlice(n["cond"])
 	loopParts := e.emitExprList(asNodeSlice(n["loop"]))
+	bodyStmts := asNodeSlice(n["stmts"])
+	lbl := e.pushLoopLabel(bodyStmts)
 
 	condStr := "true"
 	if len(condNodes) > 0 {
 		condExprs := e.emitExprList(condNodes)
 		condStr = fmt.Sprintf("phpBool((%s))", strings.Join(condExprs, ", "))
 	}
-	e.line("for (%s; %s; %s) {", strings.Join(initParts, ", "), condStr, strings.Join(loopParts, ", "))
+	e.line("%sfor (%s; %s; %s) {", lblPrefix(lbl), strings.Join(initParts, ", "), condStr, strings.Join(loopParts, ", "))
 	e.indent++
-	e.emitStmtList(asNodeSlice(n["stmts"]))
+	e.emitStmtList(bodyStmts)
 	e.indent--
 	e.line("}")
+	e.popLoopLabel()
 }
 
 func (e *Emitter) emitForeach(n astbridge.Node) {
@@ -223,15 +274,17 @@ func (e *Emitter) emitForeach(n astbridge.Node) {
 	keyVar := asNode(n["keyVar"])
 	valVar := asNode(n["valueVar"])
 	byRef := asBool(n["byRef"])
+	bodyStmts := asNodeSlice(n["stmts"])
 
 	tmpRaw := e.nextTmp("raw")
 	tmpIter := e.nextTmp("iter")
 	tmpK := e.nextTmp("k")
 	tmpV := e.nextTmp("v")
+	lbl := e.pushLoopLabel(bodyStmts)
 
 	e.line("const %s = deref(%s);", tmpRaw, iterExpr)
 	e.line("const %s = PhpArray.from(%s);", tmpIter, tmpRaw)
-	e.line("for (const [%s, %s] of %s.entries()) {", tmpK, tmpV, tmpIter)
+	e.line("%sfor (const [%s, %s] of %s.entries()) {", lblPrefix(lbl), tmpK, tmpV, tmpIter)
 	e.indent++
 	if keyVar != nil {
 		e.emitAssignStmt(keyVar, tmpK)
@@ -239,20 +292,27 @@ func (e *Emitter) emitForeach(n astbridge.Node) {
 	if valVar != nil {
 		e.emitAssignStmt(valVar, tmpV)
 	}
-	e.emitStmtList(asNodeSlice(n["stmts"]))
+	e.emitStmtList(bodyStmts)
 	if byRef && valVar != nil {
 		e.line("if (%s instanceof PhpArray) { %s.set(%s, %s); }", tmpRaw, tmpRaw, tmpK, e.emitExpr(valVar))
 	}
 	e.indent--
 	e.line("}")
+	e.popLoopLabel()
 }
 
 func (e *Emitter) emitSwitch(n astbridge.Node) {
+	cases := asNodeSlice(n["cases"])
+	var allCaseStmts []astbridge.Node
+	for _, c := range cases {
+		allCaseStmts = append(allCaseStmts, asNodeSlice(c["stmts"])...)
+	}
+	lbl := e.pushLoopLabel(allCaseStmts)
 	tmp := e.nextTmp("sw")
 	e.line("const %s = %s;", tmp, e.emitExpr(asNode(n["cond"])))
-	e.line("switch (true) {")
+	e.line("%sswitch (true) {", lblPrefix(lbl))
 	e.indent++
-	for _, c := range asNodeSlice(n["cases"]) {
+	for _, c := range cases {
 		if cond := asNode(c["cond"]); cond != nil {
 			e.line("case phpEq(%s, %s):", tmp, e.emitExpr(cond))
 		} else {
@@ -264,6 +324,7 @@ func (e *Emitter) emitSwitch(n astbridge.Node) {
 	}
 	e.indent--
 	e.line("}")
+	e.popLoopLabel()
 }
 
 func (e *Emitter) emitTryCatch(n astbridge.Node) {
@@ -276,15 +337,45 @@ func (e *Emitter) emitTryCatch(n astbridge.Node) {
 		errTmp := e.nextTmp("err")
 		e.line("} catch (%s: any) {", errTmp)
 		e.indent++
+		e.line("if (%s instanceof PhpExitSignal) { throw %s; }", errTmp, errTmp)
+		hasCatchAll := false
 		for i, c := range catches {
-			varNode := asNode(c["var"])
-			if i == 0 {
-				if varNode != nil {
-					e.emitAssignStmt(varNode, errTmp)
+			types := asNodeSlice(c["types"])
+			var condParts []string
+			for _, tn := range types {
+				clsName := strings.TrimLeft(extractName(tn), `\`)
+				if clsName != "" {
+					condParts = append(condParts, fmt.Sprintf("$ctx.isInstanceOf(%s, %s)", errTmp, jsStr(clsName)))
 				}
-				e.emitStmtList(asNodeSlice(c["stmts"]))
 			}
+			prefix := "if"
+			if i > 0 {
+				prefix = "} else if"
+			}
+			if len(condParts) == 0 {
+				hasCatchAll = true
+				if i == 0 {
+					e.line("if (true) {")
+				} else {
+					e.line("} else {")
+				}
+			} else {
+				e.line("%s (%s) {", prefix, strings.Join(condParts, " || "))
+			}
+			e.indent++
+			if varNode := asNode(c["var"]); varNode != nil {
+				e.emitAssignStmt(varNode, errTmp)
+			}
+			e.emitStmtList(asNodeSlice(c["stmts"]))
+			e.indent--
 		}
+		if !hasCatchAll {
+			e.line("} else {")
+			e.indent++
+			e.line("throw %s;", errTmp)
+			e.indent--
+		}
+		e.line("}")
 		e.indent--
 	}
 	if fin := asNode(n["finally"]); fin != nil {
@@ -294,6 +385,14 @@ func (e *Emitter) emitTryCatch(n astbridge.Node) {
 		e.indent--
 	}
 	e.line("}")
+}
+
+func formatIntList(nums []int) string {
+	parts := make([]string, len(nums))
+	for i, n := range nums {
+		parts[i] = fmt.Sprintf("%d", n)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func (e *Emitter) emitFunction(n astbridge.Node) {
@@ -306,8 +405,9 @@ func (e *Emitter) emitFunction(n astbridge.Node) {
 	fnScope := newScope()
 	fnScope.inFunction = fnName
 	fnScope.byRef = asBool(n["byRef"])
-	paramsSig, paramSetup := e.buildParams(asNodeSlice(n["params"]), fnScope)
 	stmts := asNodeSlice(n["stmts"])
+	fnScope.usesFuncArgs = detectUsesFuncArgs(stmts)
+	paramsSig, paramSetup, byRefIdxs := e.buildParams(asNodeSlice(n["params"]), fnScope, fnScope.usesFuncArgs)
 	collectRefVars(stmts, fnScope)
 
 	e.pushScope(fnScope)
@@ -317,7 +417,11 @@ func (e *Emitter) emitFunction(n astbridge.Node) {
 	var hoisted strings.Builder
 	e.writeHoistedVars(&hoisted, fnScope, e.indent+1)
 
-	e.line("$ctx.defineFn(%s, (%s): any => {", jsStr(fnName), paramsSig)
+	if len(byRefIdxs) > 0 {
+		e.line("$ctx.defineFn(%s, phpMarkByRef((%s): any => {", jsStr(fnName), paramsSig)
+	} else {
+		e.line("$ctx.defineFn(%s, (%s): any => {", jsStr(fnName), paramsSig)
+	}
 	if fnScope.isGenerator {
 		e.line("  return new PhpGenerator(function*(): Generator<[any, any], any, any> {")
 	}
@@ -327,15 +431,24 @@ func (e *Emitter) emitFunction(n astbridge.Node) {
 	if fnScope.isGenerator {
 		e.line("  });")
 	}
-	e.line("});")
+	if len(byRefIdxs) > 0 {
+		e.line("}, [%s]));", formatIntList(byRefIdxs))
+	} else {
+		e.line("});")
+	}
 }
 
-func (e *Emitter) buildParams(params []astbridge.Node, sc *scope) (string, string) {
+func (e *Emitter) buildParams(params []astbridge.Node, sc *scope, captureAll bool) (string, string, []int) {
 	var sigParts []string
 	var setup strings.Builder
+	var byRefIdxs []int
 	pad := strings.Repeat("  ", e.indent+1)
 
-	for _, p := range params {
+	if captureAll {
+		sigParts = append(sigParts, "...__php_args: any[]")
+	}
+
+	for idx, p := range params {
 		vNode := asNode(p["var"])
 		name := asString(vNode["name"])
 		if name == "" {
@@ -344,6 +457,30 @@ func (e *Emitter) buildParams(params []astbridge.Node, sc *scope) (string, strin
 		sc.params[name] = true
 		ident := phpVarIdent(name)
 		variadic := asBool(p["variadic"])
+		isByRef := asBool(p["byRef"])
+		if isByRef && !variadic {
+			sc.refs[name] = true
+			byRefIdxs = append(byRefIdxs, idx)
+		}
+
+		if captureAll {
+			if variadic {
+				fmt.Fprintf(&setup, "%slet %s: any = PhpArray.from(__php_args.slice(%d));\n", pad, ident, idx)
+			} else {
+				defExpr := "null"
+				if defNode := asNode(p["default"]); defNode != nil {
+					defExpr = e.emitExpr(defNode)
+				}
+				if isByRef {
+					fmt.Fprintf(&setup, "%slet %s: any = __php_args[%d];\n", pad, ident, idx)
+					fmt.Fprintf(&setup, "%sif (!isRef(%s)) { %s = new Ref(%s === undefined ? %s : %s); }\n", pad, ident, ident, ident, defExpr, ident)
+				} else {
+					fmt.Fprintf(&setup, "%slet %s: any = __php_args[%d] !== undefined ? __php_args[%d] : %s;\n", pad, ident, idx, idx, defExpr)
+				}
+			}
+			continue
+		}
+
 		if variadic {
 			rawIdent := "__rest_" + name
 			sigParts = append(sigParts, fmt.Sprintf("...%s: any[]", rawIdent))
@@ -351,15 +488,18 @@ func (e *Emitter) buildParams(params []astbridge.Node, sc *scope) (string, strin
 		} else {
 			sigParts = append(sigParts, fmt.Sprintf("%s: any = undefined", ident))
 			defNode := asNode(p["default"])
+			defExpr := "null"
 			if defNode != nil {
-				defExpr := e.emitExpr(defNode)
-				fmt.Fprintf(&setup, "%sif (%s === undefined) { %s = %s; }\n", pad, ident, ident, defExpr)
+				defExpr = e.emitExpr(defNode)
+			}
+			if isByRef {
+				fmt.Fprintf(&setup, "%sif (!isRef(%s)) { %s = new Ref(%s === undefined ? %s : %s); }\n", pad, ident, ident, ident, defExpr, ident)
 			} else {
-				fmt.Fprintf(&setup, "%sif (%s === undefined) { %s = null; }\n", pad, ident, ident)
+				fmt.Fprintf(&setup, "%sif (%s === undefined) { %s = %s; }\n", pad, ident, ident, defExpr)
 			}
 		}
 	}
-	return strings.Join(sigParts, ", "), setup.String()
+	return strings.Join(sigParts, ", "), setup.String(), byRefIdxs
 }
 
 func (e *Emitter) emitUnsetVar(v astbridge.Node) {
@@ -375,7 +515,7 @@ func (e *Emitter) emitUnsetVar(v astbridge.Node) {
 	case "Expr_PropertyFetch":
 		obj := e.emitExpr(asNode(v["var"]))
 		prop := e.emitPropName(v["name"])
-		e.line("if (%s && typeof %s === 'object') { delete %s[%s]; }", obj, obj, obj, prop)
+		e.line("phpPropUnset(%s, %s);", obj, prop)
 	case "Expr_Variable":
 		e.emitAssignStmt(v, "null")
 	}
@@ -411,6 +551,16 @@ func (e *Emitter) emitAssignStmt(lhs astbridge.Node, rhsCode string) {
 			dim = e.emitExpr(d)
 		}
 		e.line("phpSet(%s, %s, %s);", target, dim, rhsCode)
+		return
+	case "Expr_PropertyFetch":
+		obj := e.emitExpr(asNode(lhs["var"]))
+		prop := e.emitPropName(lhs["name"])
+		e.line("phpPropSet(%s, %s, %s);", obj, prop, rhsCode)
+		return
+	case "Expr_StaticPropertyFetch":
+		cls := e.emitClassRef(asNode(lhs["class"]))
+		prop := e.emitPropName(lhs["name"])
+		e.line("(%s)[%s] = %s;", cls, prop, rhsCode)
 		return
 	case "Expr_List", "Expr_Array":
 		tmp := e.nextTmp("lst")

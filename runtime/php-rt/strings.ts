@@ -2,7 +2,7 @@
  * @gopress/php-rt — General PHP String, Formatting & URL Built-ins
  */
 
-import { PhpArray, deref } from "./array.ts";
+import { PhpArray, deref, phpMarkByRef } from "./array.ts";
 import { phpFloat, phpInt, phpStr } from "./coercion.ts";
 
 export function formatSprintf(fmt: string, args: any[]): string {
@@ -120,7 +120,7 @@ export function buildStringStdlib(): Record<string, (...args: any[]) => any> {
       parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, phpStr(thouSep));
       return parts.length > 1 ? parts[0] + phpStr(decPt) + parts[1] : parts[0];
     },
-    parse_str: (str, outRef?) => {
+    parse_str: phpMarkByRef((str, outRef?) => {
       const res = new PhpArray();
       const raw = phpStr(str).replace(/^\?/, "");
       if (raw) {
@@ -134,7 +134,7 @@ export function buildStringStdlib(): Record<string, (...args: any[]) => any> {
       }
       if (outRef && typeof outRef === "object" && "value" in outRef) outRef.value = res;
       return res;
-    },
+    }, [1]),
     substr: (s, start, len?) => {
       const str = phpStr(s);
       let st = phpInt(start);

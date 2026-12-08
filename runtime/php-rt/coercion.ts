@@ -18,7 +18,10 @@ export function phpStr(v: any): string {
   if (v === null || v === undefined || v === false) return "";
   if (v === true) return "1";
   if (v instanceof PhpArray) return "Array";
-  if (typeof v === "object" && typeof v.__toString === "function") return String(v.__toString());
+  if (typeof v === "object") {
+    if (typeof v.__m___toString === "function") return String(v.__m___toString());
+    if (typeof v.__toString === "function") return String(v.__toString());
+  }
   return String(v);
 }
 
@@ -121,4 +124,62 @@ export function phpSet(target: any, key: any, value: any): any {
     target[key] = value;
   }
   return value;
+}
+
+export function phpPropGet(obj: any, name: string): any {
+  obj = deref(obj);
+  if (obj === null || obj === undefined) return null;
+  if (typeof obj === "object" && !(obj instanceof PhpArray)) {
+    if (name in obj) return obj[name];
+    if (typeof obj.__m___get === "function") return obj.__m___get(name);
+    if (typeof obj.__get === "function") return obj.__get(name);
+  }
+  return obj[name];
+}
+
+export function phpPropSet(obj: any, name: string, val: any): any {
+  obj = deref(obj);
+  val = deref(val);
+  if (obj === null || obj === undefined) return val;
+  if (typeof obj === "object" && !(obj instanceof PhpArray)) {
+    if (!(name in obj)) {
+      if (typeof obj.__m___set === "function") {
+        obj.__m___set(name, val);
+        return val;
+      }
+      if (typeof obj.__set === "function") {
+        obj.__set(name, val);
+        return val;
+      }
+    }
+  }
+  obj[name] = val;
+  return val;
+}
+
+export function phpPropIsset(obj: any, name: string): boolean {
+  obj = deref(obj);
+  if (obj === null || obj === undefined) return false;
+  if (typeof obj === "object" && !(obj instanceof PhpArray)) {
+    if (name in obj) return obj[name] !== null && obj[name] !== undefined;
+    if (typeof obj.__m___isset === "function") return phpBool(obj.__m___isset(name));
+    if (typeof obj.__isset === "function") return phpBool(obj.__isset(name));
+  }
+  return obj[name] !== null && obj[name] !== undefined;
+}
+
+export function phpPropUnset(obj: any, name: string): void {
+  obj = deref(obj);
+  if (!obj || typeof obj !== "object") return;
+  if (!(obj instanceof PhpArray) && !(name in obj)) {
+    if (typeof obj.__m___unset === "function") {
+      obj.__m___unset(name);
+      return;
+    }
+    if (typeof obj.__unset === "function") {
+      obj.__unset(name);
+      return;
+    }
+  }
+  delete obj[name];
 }

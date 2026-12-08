@@ -10,6 +10,7 @@ import {
   isSerializedString,
   phpBool,
   phpInt,
+  phpMarkByRef,
   phpSerialize,
   phpStr,
   phpUnserialize,
@@ -163,7 +164,7 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   ctx.defineFn("wp_specialchars_decode", (s: any) =>
     phpStr(s).replace(/&quot;/g, '"').replace(/&#039;|&#x27;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
   );
-  ctx.defineFn("wp_parse_str", (s: any, outRef?: any) => ctx.callFn("parse_str", [s, outRef]));
+  ctx.defineFn("wp_parse_str", phpMarkByRef((s: any, outRef?: any) => ctx.callFn("parse_str", [s, outRef]), [1]));
   ctx.defineFn("wp_http_validate_url", (u: any) => {
     try {
       const parsed = new URL(phpStr(u).trim());

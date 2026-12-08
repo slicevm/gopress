@@ -4,7 +4,7 @@
  * cache, cron, shortcode, REST, and capability-guarded HTTP/Mail APIs.
  */
 
-import { PhpArray, PhpContext, PhpExitSignal, deref, isSerialized, phpBool, phpInt, phpStr } from "../php-rt/context.ts";
+import { PhpArray, PhpContext, PhpExitSignal, deref, isSerialized, phpBool, phpInt, phpMarkByRef, phpStr } from "../php-rt/context.ts";
 import { HostBridge } from "./bridge.ts";
 import { installFormattingAPI } from "./formatting.ts";
 import { installPostsAPI } from "./posts.ts";
@@ -324,15 +324,15 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("set_transient", (k: string, v: any, exp = 0) => Boolean(bridge.callHost("set_transient", { key: phpStr(k), value: v instanceof PhpArray ? v.toPlain() : v, expiration: phpInt(exp) })));
   ctx.defineFn("delete_transient", (k: string) => Boolean(bridge.callHost("delete_transient", { key: phpStr(k) })));
 
-  ctx.defineFn("wp_cache_get", (key: string, group = "default", _force = false, foundRef?: any) => {
+  ctx.defineFn("wp_cache_get", phpMarkByRef((key: string, group = "default", _force = false, foundRef?: any) => {
     const res = bridge.callHost("wp_cache_get", { key: phpStr(key), group: phpStr(group) });
     if (res && typeof res === "object" && res.found) {
-      if (foundRef && typeof foundRef === "object" && "v" in foundRef) foundRef.v = true;
+      if (foundRef && typeof foundRef === "object" && "value" in foundRef) foundRef.value = true;
       return res.value;
     }
-    if (foundRef && typeof foundRef === "object" && "v" in foundRef) foundRef.v = false;
+    if (foundRef && typeof foundRef === "object" && "value" in foundRef) foundRef.value = false;
     return false;
-  });
+  }, [3]));
   ctx.defineFn("wp_cache_set", (key: string, data: any, group = "default", expire = 0) =>
     Boolean(bridge.callHost("wp_cache_set", { key: phpStr(key), value: data instanceof PhpArray ? data.toPlain() : data, group: phpStr(group), expire: phpInt(expire) }))
   );

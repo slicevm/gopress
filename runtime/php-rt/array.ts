@@ -34,6 +34,22 @@ export class SlotRef<T = any> {
   }
 }
 
+export class VarRef<T = any> {
+  readonly __isPhpRef = true;
+  constructor(private readonly getter: () => T, private readonly setter: (v: T) => void) {}
+  get value(): T {
+    return this.getter();
+  }
+  set value(v: T) {
+    this.setter(v);
+  }
+}
+
+export function phpMarkByRef<T extends (...args: any[]) => any>(fn: T, indices: number[]): T {
+  (fn as any).__php_byref = new Set(indices);
+  return fn;
+}
+
 export function isRef(v: any): v is Ref {
   return v !== null && typeof v === "object" && v.__isPhpRef === true;
 }

@@ -309,14 +309,28 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 
 	// --- Calls, Objects, Properties ---
 	case "Expr_FuncCall":
-		args := e.emitArgs(asNodeSlice(n["args"]))
+		argNodes := asNodeSlice(n["args"])
 		nameNode := asNode(n["name"])
 		if nameNode != nil && strings.HasPrefix(nameNode.Type(), "Name") {
 			fnName := strings.TrimLeft(extractName(nameNode), `\`)
+			lowFn := strings.ToLower(fnName)
+			if e.curScope().usesFuncArgs {
+				switch lowFn {
+				case "func_get_args":
+					return "PhpArray.from(__php_args)"
+				case "func_num_args":
+					return "__php_args.length"
+				case "func_get_arg":
+					if len(argNodes) > 0 {
+						return fmt.Sprintf("(__php_args[phpInt(%s)] ?? false)", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+					return "false"
+				}
+			}
 			e.recordCall(fnName)
 			// Special case: preg_match / preg_match_all pass matches as 3rd ref arg (preserving optional 4th flags & 5th offset args!)
-			if (strings.EqualFold(fnName, "preg_match") || strings.EqualFold(fnName, "preg_match_all")) && len(asNodeSlice(n["args"])) >= 3 {
-				argNodes := asNodeSlice(n["args"])
+			if (lowFn == "preg_match" || lowFn == "preg_match_all") && len(argNodes) >= 3 {
+				args := e.emitArgs(argNodes)
 				matchVar := asNode(argNodes[2]["value"])
 				if matchVar != nil && matchVar.Type() == "Expr_Variable" {
 					mRef := e.nextTmp("mref")
@@ -328,31 +342,59 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 						mRef, jsStr(fnName), strings.Join(callArgs, ", "), e.emitAssignExpr(matchVar, mRef+".value"))
 				}
 			}
+			args := e.emitArgsMaybeRef(argNodes, func(i int) string {
+				return fmt.Sprintf("$ctx.hasByRef(%s, %d)", jsStr(fnName), i)
+			})
 			return fmt.Sprintf("$ctx.callFn(%s, [%s])", jsStr(fnName), strings.Join(args, ", "))
 		}
 		// Dynamic callable $fn($a, $b)
+		if hasLvalueArg(argNodes) {
+			fnTmp := e.nextTmp("fn")
+			args := e.emitArgsMaybeRef(argNodes, func(i int) string {
+				return fmt.Sprintf("Boolean(%s && %s.__php_byref instanceof Set && %s.__php_byref.has(%d))", fnTmp, fnTmp, fnTmp, i)
+			})
+			return fmt.Sprintf("((%s: any) => $ctx.callCallable(%s, [%s]))(%s)", fnTmp, fnTmp, strings.Join(args, ", "), e.emitExpr(nameNode))
+		}
+		args := e.emitArgs(argNodes)
 		return fmt.Sprintf("$ctx.callCallable(%s, [%s])", e.emitExpr(nameNode), strings.Join(args, ", "))
 
 	case "Expr_MethodCall", "Expr_NullsafeMethodCall":
 		obj := e.emitExpr(asNode(n["var"]))
 		mName := e.emitPropName(n["name"])
-		args := e.emitArgs(asNodeSlice(n["args"]))
+		argNodes := asNodeSlice(n["args"])
+		if hasLvalueArg(argNodes) {
+			objTmp := e.nextTmp("obj")
+			args := e.emitArgsMaybeRef(argNodes, func(i int) string {
+				return fmt.Sprintf("phpMethodHasByRef(%s, %s, %d)", objTmp, mName, i)
+			})
+			return fmt.Sprintf("((%s: any) => phpMethod(%s, %s, [%s]))(%s)", objTmp, objTmp, mName, strings.Join(args, ", "), obj)
+		}
+		args := e.emitArgs(argNodes)
 		return fmt.Sprintf("phpMethod(%s, %s, [%s])", obj, mName, strings.Join(args, ", "))
 
 	case "Expr_StaticCall":
 		clsExpr := e.emitClassRef(asNode(n["class"]))
 		mName := e.emitPropName(n["name"])
-		args := e.emitArgs(asNodeSlice(n["args"]))
+		argNodes := asNodeSlice(n["args"])
 		if strings.EqualFold(extractName(n["class"]), "parent") {
 			rawName := extractName(n["name"])
+			args := e.emitArgs(argNodes)
 			return fmt.Sprintf("super[%s]?.(%s)", jsStr("__m_"+rawName), strings.Join(args, ", "))
 		}
+		if hasLvalueArg(argNodes) {
+			clsTmp := e.nextTmp("cls")
+			args := e.emitArgsMaybeRef(argNodes, func(i int) string {
+				return fmt.Sprintf("phpMethodHasByRef(%s, %s, %d)", clsTmp, mName, i)
+			})
+			return fmt.Sprintf("((%s: any) => phpMethod(%s, %s, [%s]))(%s)", clsTmp, clsTmp, mName, strings.Join(args, ", "), clsExpr)
+		}
+		args := e.emitArgs(argNodes)
 		return fmt.Sprintf("phpMethod(%s, %s, [%s])", clsExpr, mName, strings.Join(args, ", "))
 
 	case "Expr_PropertyFetch", "Expr_NullsafePropertyFetch":
 		obj := e.emitExpr(asNode(n["var"]))
 		prop := e.emitPropName(n["name"])
-		return fmt.Sprintf("(%s)?.[%s]", obj, prop)
+		return fmt.Sprintf("phpPropGet(%s, %s)", obj, prop)
 
 	case "Expr_StaticPropertyFetch":
 		clsExpr := e.emitClassRef(asNode(n["class"]))
@@ -398,12 +440,25 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		vars := asNodeSlice(n["vars"])
 		parts := make([]string, 0, len(vars))
 		for _, v := range vars {
-			parts = append(parts, e.emitExpr(v))
+			if v != nil && v.Type() == "Expr_PropertyFetch" {
+				parts = append(parts, fmt.Sprintf("phpPropIsset(%s, %s)", e.emitExpr(asNode(v["var"])), e.emitPropName(v["name"])))
+			} else {
+				parts = append(parts, fmt.Sprintf("phpIsset(%s)", e.emitExpr(v)))
+			}
 		}
-		return fmt.Sprintf("phpIsset(%s)", strings.Join(parts, ", "))
+		if len(parts) == 0 {
+			return "false"
+		}
+		return "(" + strings.Join(parts, " && ") + ")"
 
 	case "Expr_Empty":
-		return fmt.Sprintf("phpEmpty(%s)", e.emitExpr(asNode(n["expr"])))
+		target := asNode(n["expr"])
+		if target != nil && target.Type() == "Expr_PropertyFetch" {
+			obj := e.emitExpr(asNode(target["var"]))
+			prop := e.emitPropName(target["name"])
+			return fmt.Sprintf("((__eo: any) => !phpPropIsset(__eo, %s) || phpEmpty(phpPropGet(__eo, %s)))(%s)", prop, prop, obj)
+		}
+		return fmt.Sprintf("phpEmpty(%s)", e.emitExpr(target))
 
 	case "Expr_Include":
 		incType := asInt(n["type"])
@@ -482,7 +537,7 @@ func (e *Emitter) emitAssignExpr(lhs astbridge.Node, rhsCode string) string {
 	case "Expr_PropertyFetch":
 		obj := e.emitExpr(asNode(lhs["var"]))
 		prop := e.emitPropName(lhs["name"])
-		return fmt.Sprintf("((%s)[%s] = %s)", obj, prop, rhsCode)
+		return fmt.Sprintf("phpPropSet(%s, %s, %s)", obj, prop, rhsCode)
 	case "Expr_StaticPropertyFetch":
 		cls := e.emitClassRef(asNode(lhs["class"]))
 		prop := e.emitPropName(lhs["name"])
@@ -602,14 +657,21 @@ func (e *Emitter) emitClosure(n astbridge.Node) string {
 			}
 		}
 	}
-	paramsSig, paramSetup := e.buildParams(asNodeSlice(n["params"]), cScope)
+	stmts := asNodeSlice(n["stmts"])
+	cScope.usesFuncArgs = detectUsesFuncArgs(stmts)
+	paramsSig, paramSetup, byRefIdxs := e.buildParams(asNodeSlice(n["params"]), cScope, cScope.usesFuncArgs)
+	collectRefVars(stmts, cScope)
 	e.pushScope(cScope)
-	body := e.captureStmts(asNodeSlice(n["stmts"]))
+	body := e.captureStmts(stmts)
 	e.popScope()
 
 	var hoisted strings.Builder
 	e.writeHoistedVars(&hoisted, cScope, e.indent+1)
-	return fmt.Sprintf("((%s): any => {\n%s%s%s})", paramsSig, paramSetup, hoisted.String(), body)
+	fnExpr := fmt.Sprintf("((%s): any => {\n%s%s%s})", paramsSig, paramSetup, hoisted.String(), body)
+	if len(byRefIdxs) > 0 {
+		return fmt.Sprintf("phpMarkByRef(%s, [%s])", fnExpr, formatIntList(byRefIdxs))
+	}
+	return fnExpr
 }
 
 func (e *Emitter) emitArrowFunction(n astbridge.Node) string {
@@ -623,9 +685,80 @@ func (e *Emitter) emitArrowFunction(n astbridge.Node) string {
 	for k := range parent.params {
 		aScope.params[k] = true
 	}
-	paramsSig, paramSetup := e.buildParams(asNodeSlice(n["params"]), aScope)
+	paramsSig, paramSetup, _ := e.buildParams(asNodeSlice(n["params"]), aScope, false)
 	e.pushScope(aScope)
 	exprCode := e.emitExpr(asNode(n["expr"]))
 	e.popScope()
 	return fmt.Sprintf("((%s): any => { %s return %s; })", paramsSig, strings.TrimSpace(paramSetup), exprCode)
+}
+
+func hasLvalueArg(args []astbridge.Node) bool {
+	for _, a := range args {
+		if a == nil || asBool(a["unpack"]) {
+			continue
+		}
+		v := asNode(a["value"])
+		if v == nil {
+			continue
+		}
+		switch v.Type() {
+		case "Expr_Variable", "Expr_PropertyFetch", "Expr_StaticPropertyFetch", "Expr_ArrayDimFetch":
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Emitter) emitArgsMaybeRef(args []astbridge.Node, checkByRef func(idx int) string) []string {
+	out := make([]string, 0, len(args))
+	sc := e.curScope()
+	for i, a := range args {
+		if a == nil {
+			continue
+		}
+		if asBool(a["unpack"]) {
+			out = append(out, fmt.Sprintf("...PhpArray.from(deref(%s)).values()", e.emitExpr(asNode(a["value"]))))
+			continue
+		}
+		valNode := asNode(a["value"])
+		if valNode == nil {
+			out = append(out, "null")
+			continue
+		}
+		chk := checkByRef(i)
+		switch valNode.Type() {
+		case "Expr_Variable":
+			if name, ok := valNode["name"].(string); ok && name != "" && name != "this" && !isSuperglobal(name) {
+				ident := phpVarIdent(name)
+				if sc.globals[name] || sc.statics[name] || sc.refs[name] {
+					out = append(out, fmt.Sprintf("(%s ? %s : deref(%s))", chk, ident, ident))
+				} else {
+					if !sc.params[name] {
+						sc.locals[name] = true
+					}
+					out = append(out, fmt.Sprintf("(%s ? new VarRef(() => %s, (__v) => { %s = __v; }) : %s)", chk, ident, ident, ident))
+				}
+				continue
+			}
+		case "Expr_PropertyFetch":
+			obj := e.emitExpr(asNode(valNode["var"]))
+			prop := e.emitPropName(valNode["name"])
+			out = append(out, fmt.Sprintf("(%s ? new SlotRef(%s, %s) : phpPropGet(%s, %s))", chk, obj, prop, obj, prop))
+			continue
+		case "Expr_StaticPropertyFetch":
+			cls := e.emitClassRef(asNode(valNode["class"]))
+			prop := e.emitPropName(valNode["name"])
+			out = append(out, fmt.Sprintf("(%s ? new SlotRef(%s, %s) : (%s)?.[%s])", chk, cls, prop, cls, prop))
+			continue
+		case "Expr_ArrayDimFetch":
+			if dimNode := asNode(valNode["dim"]); dimNode != nil {
+				arr := e.emitExpr(asNode(valNode["var"]))
+				dim := e.emitExpr(dimNode)
+				out = append(out, fmt.Sprintf("(%s ? new VarRef(() => phpGet(%s, %s), (__v) => { phpSet(%s, %s, __v); }) : phpGet(%s, %s))", chk, arr, dim, arr, dim, arr, dim))
+				continue
+			}
+		}
+		out = append(out, e.emitExpr(valNode))
+	}
+	return out
 }

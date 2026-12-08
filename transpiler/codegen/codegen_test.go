@@ -369,3 +369,171 @@ console.log(ctx.flushRootOutput());
 		}
 	}
 }
+
+func TestPhpMagicMethodsCatchFuncArgsAndByRefInSliceVM(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+// 1. Magic methods: __get, __set, __isset, __unset, __call, __callStatic, __toString, __invoke
+class MagicBag {
+    private $data = [];
+    public function __get($k) { return isset($this->data[$k]) ? $this->data[$k] : "MISSING:" . $k; }
+    public function __set($k, $v) { $this->data[$k] = $v; }
+    public function __isset($k) { return isset($this->data[$k]); }
+    public function __unset($k) { unset($this->data[$k]); }
+    public function __call($name, $args) { return "call:" . $name . "(" . implode(",", $args) . ")"; }
+    public static function __callStatic($name, $args) { return "static:" . $name . "(" . implode(",", $args) . ")"; }
+    public function __toString() { return "Bag[" . count($this->data) . "]"; }
+    public function __invoke($x, $y) { return $x * $y; }
+    public function mutateVal(&$n) { $n += 10; }
+}
+
+$bag = new MagicBag();
+$bag->alpha = "one";
+$bag->beta = "two";
+$hadBeta = isset($bag->beta);
+unset($bag->beta);
+$hadBetaAfter = isset($bag->beta);
+
+// 2. Typed & union multi-catch
+class FooErr extends Exception {}
+class BarErr extends Exception {}
+function testCatch($which) {
+    try {
+        if ($which === 1) throw new FooErr("foo");
+        if ($which === 2) throw new BarErr("bar");
+        throw new RuntimeException("rt");
+    } catch (FooErr | BarErr $e) {
+        return "union:" . $e->getMessage();
+    } catch (RuntimeException $e) {
+        return "rt:" . $e->getMessage();
+    }
+}
+
+// 3. func_get_args / func_num_args / func_get_arg
+function variadicSum($first) {
+    $n = func_num_args();
+    $all = func_get_args();
+    $second = func_get_arg(1);
+    $sum = 0;
+    foreach ($all as $v) { $sum += $v; }
+    return $n . ":" . $second . ":" . $sum;
+}
+
+// 4. Pass-by-reference function, method, closure, and parse_str
+function bump(&$x, $by = 1) { $x += $by; }
+$val = 5;
+bump($val, 3);
+$bag->mutateVal($val);
+$clBump = function (&$n) { $n *= 2; };
+$clBump($val);
+parse_str("a=hello&b=world", $parsed);
+
+// 5. Multi-level break 2 & continue 2
+$pairs = [];
+for ($i = 0; $i < 3; $i++) {
+    for ($j = 0; $j < 3; $j++) {
+        if ($i === 1 && $j === 1) continue 2;
+        if ($i === 2 && $j === 1) break 2;
+        $pairs[] = $i . "-" . $j;
+    }
+}
+
+echo json_encode([
+    "magic_get" => $bag->alpha,
+    "magic_miss" => $bag->nope,
+    "isset_before" => $hadBeta,
+    "isset_after" => $hadBetaAfter,
+    "magic_call" => $bag->hello("a", "b"),
+    "magic_static" => MagicBag::ping("x", 9),
+    "magic_str" => (string) $bag,
+    "magic_invoke" => $bag(6, 7),
+    "is_callable_obj" => is_callable($bag),
+    "catch_foo" => testCatch(1),
+    "catch_bar" => testCatch(2),
+    "catch_rt" => testCatch(3),
+    "func_args" => variadicSum(10, 20, 30),
+    "byref_val" => $val,
+    "parse_str_a" => $parsed["a"],
+    "parse_str_b" => $parsed["b"],
+    "jumps" => implode(",", $pairs),
+]);
+`
+
+	astFile, err := parser.ParseSource(ctx, "lang.php", phpCode)
+	if err != nil {
+		t.Fatalf("parse php: %v", err)
+	}
+	if len(astFile.Errors) > 0 {
+		t.Fatalf("php parse errors: %v", astFile.Errors)
+	}
+
+	tmpDir := t.TempDir()
+	rtSrcDir := filepath.Join(repoRoot, "runtime", "php-rt")
+	entries, _ := os.ReadDir(rtSrcDir)
+	_ = os.MkdirAll(filepath.Join(tmpDir, "php-rt"), 0o755)
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+			data, _ := os.ReadFile(filepath.Join(rtSrcDir, ent.Name()))
+			_ = os.WriteFile(filepath.Join(tmpDir, "php-rt", ent.Name()), data, 0o644)
+		}
+	}
+
+	tsCode, rep := EmitFile(*astFile, "lang.php", "./php-rt/context.ts")
+	if len(rep.UnsupportedNodes) > 0 {
+		t.Fatalf("unexpected unsupported nodes: %v", rep.UnsupportedNodes)
+	}
+	_ = os.WriteFile(filepath.Join(tmpDir, "lang.ts"), []byte(tsCode), 0o644)
+
+	runner := `
+import { PhpContext } from "./php-rt/context.ts";
+import { register } from "./lang.ts";
+const ctx = new PhpContext();
+register(ctx);
+ctx.requireFile("lang.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "run.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s\n\ngenerated TS:\n%s", err, string(outBytes), tsCode)
+	}
+
+	gotStr := strings.TrimSpace(string(outBytes))
+	for _, want := range []string{
+		`"magic_get":"one"`,
+		`"magic_miss":"MISSING:nope"`,
+		`"isset_before":true`,
+		`"isset_after":false`,
+		`"magic_call":"call:hello(a,b)"`,
+		`"magic_static":"static:ping(x,9)"`,
+		`"magic_str":"Bag[1]"`,
+		`"magic_invoke":42`,
+		`"is_callable_obj":true`,
+		`"catch_foo":"union:foo"`,
+		`"catch_bar":"union:bar"`,
+		`"catch_rt":"rt:rt"`,
+		`"func_args":"3:20:60"`,
+		`"byref_val":36`,
+		`"parse_str_a":"hello"`,
+		`"parse_str_b":"world"`,
+		`"jumps":"0-0,0-1,0-2,1-0,2-0"`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing %s in output:\n%s", want, gotStr)
+		}
+	}
+}

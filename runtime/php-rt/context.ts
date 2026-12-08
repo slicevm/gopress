@@ -41,7 +41,25 @@ export function phpMethod(obj: any, name: string, args: any[]): any {
     }
     proto = Object.getPrototypeOf(proto);
   }
+  // PHP Magic Methods: __callStatic (when target is a class constructor) or __call (instance)
+  if (typeof obj === "function") {
+    if (typeof obj.__m___callStatic === "function") return obj.__m___callStatic(name, PhpArray.from(args));
+    if (typeof obj.__callStatic === "function") return obj.__callStatic(name, PhpArray.from(args));
+  } else {
+    if (typeof obj.__m___call === "function") return obj.__m___call(name, PhpArray.from(args));
+    if (typeof obj.__call === "function") return obj.__call(name, PhpArray.from(args));
+  }
   return null;
+}
+
+export function phpMethodHasByRef(obj: any, name: string, idx: number): boolean {
+  obj = deref(obj);
+  if (obj === null || obj === undefined) return false;
+  const fn = obj["__m_" + name] ?? obj[name];
+  if (typeof fn === "function" && fn.__php_byref instanceof Set) {
+    return fn.__php_byref.has(idx);
+  }
+  return false;
 }
 
 export type PhpModuleFn = (ctx: PhpContext, currentFile: string, currentDir: string) => any;
@@ -448,6 +466,34 @@ export class PhpContext {
     return fn(...args);
   }
 
+  hasByRef(name: string, idx: number): boolean {
+    const fn = this.functions.get(name.replace(/^\\+/, "").toLowerCase());
+    return Boolean(fn && (fn as any).__php_byref instanceof Set && (fn as any).__php_byref.has(idx));
+  }
+
+  isInstanceOf(val: any, clsName: string): boolean {
+    val = deref(val);
+    if (val === null || val === undefined) return false;
+    const clean = clsName.replace(/^\\+/, "");
+    const low = clean.toLowerCase();
+    if (low === "throwable" || low === "exception" || low === "error") {
+      if (val instanceof Error) return true;
+    }
+    const cls = this.getClass(clean, false);
+    if (cls && typeof cls === "function" && val instanceof cls) return true;
+    // Also check class name match on prototype chain for cross-sandbox / plain objects
+    let proto = Object.getPrototypeOf(val);
+    while (proto && proto !== Object.prototype) {
+      const ctor = proto.constructor;
+      if (ctor && typeof ctor.name === "string") {
+        const cn = ctor.name.toLowerCase();
+        if (cn === low || cn === ("phpcls_" + low.replace(/[^a-z0-9]/g, "_"))) return true;
+      }
+      proto = Object.getPrototypeOf(proto);
+    }
+    return false;
+  }
+
   callCallable(cb: any, args: any[] = []): any {
     cb = deref(cb);
     if (typeof cb === "function") return cb(...args);
@@ -468,6 +514,10 @@ export class PhpContext {
       } else if (target) {
         return phpMethod(target, method, args);
       }
+    }
+    if (cb && typeof cb === "object") {
+      if (typeof cb.__m___invoke === "function") return cb.__m___invoke(...args);
+      if (typeof cb.__invoke === "function") return cb.__invoke(...args);
     }
     return null;
   }

@@ -22,6 +22,10 @@ export {
   phpInt,
   phpIsset,
   phpNum,
+  phpPropGet,
+  phpPropIsset,
+  phpPropSet,
+  phpPropUnset,
   phpSet,
   phpStr,
 } from "./coercion.ts";
@@ -74,7 +78,15 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
       const t = typeof deref(v);
       return t === "string" || t === "number" || t === "boolean";
     },
-    is_callable: (v) => typeof deref(v) === "function" || typeof deref(v) === "string" || deref(v) instanceof PhpArray,
+    is_callable: (v) => {
+      const d = deref(v);
+      return (
+        typeof d === "function" ||
+        typeof d === "string" ||
+        d instanceof PhpArray ||
+        (d !== null && typeof d === "object" && (typeof d.__m___invoke === "function" || typeof d.__invoke === "function"))
+      );
+    },
     intval: (v) => phpInt(v),
     floatval: (v) => phpFloat(v),
     strval: (v) => phpStr(v),

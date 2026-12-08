@@ -103,12 +103,21 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 	subInitCode := subInitBuf.String()
 
 	hasCtor := false
+	type methodByRef struct {
+		name     string
+		isStatic bool
+		idxs     []int
+	}
+	var methodRefs []methodByRef
 	for _, m := range methods {
 		mName := extractName(m["name"])
 		if strings.EqualFold(mName, "__construct") {
 			hasCtor = true
 		}
-		e.emitClassMethod(m, fullName, parentName, subInitCode)
+		if idxs := e.emitClassMethod(m, fullName, parentName, subInitCode); len(idxs) > 0 {
+			isStatic := (asInt(m["flags"]) & 8) != 0
+			methodRefs = append(methodRefs, methodByRef{name: mName, isStatic: isStatic, idxs: idxs})
+		}
 	}
 	if !hasCtor && parentName != "" {
 		e.line("constructor(...__args: any[]) {")
@@ -123,6 +132,14 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 
 	e.indent--
 	e.line("}")
+
+	for _, mr := range methodRefs {
+		if mr.isStatic {
+			e.line("if ((%s as any)[%s]) { (%s as any)[%s].__php_byref = new Set([%s]); }", jsCls, jsStr("__m_"+mr.name), jsCls, jsStr("__m_"+mr.name), formatIntList(mr.idxs))
+		} else {
+			e.line("if ((%s.prototype as any)[%s]) { (%s.prototype as any)[%s].__php_byref = new Set([%s]); }", jsCls, jsStr("__m_"+mr.name), jsCls, jsStr("__m_"+mr.name), formatIntList(mr.idxs))
+		}
+	}
 
 	// Apply any traits used by this class (both instance and static methods)
 	for _, tr := range traitUses {
@@ -139,16 +156,16 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 	}
 }
 
-func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName, subInitCode string) {
+func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName, subInitCode string) []int {
 	mName := extractName(m["name"])
 	if mName == "" {
-		return
+		return nil
 	}
 	flags := asInt(m["flags"])
 	isStatic := (flags & 8) != 0
 	isAbstract := (flags & 16) != 0
 	if isAbstract || m["stmts"] == nil {
-		return
+		return nil
 	}
 
 	mScope := newScope()
@@ -159,8 +176,9 @@ func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName, subIn
 	mScope.byRef = asBool(m["byRef"])
 
 	stmts := asNodeSlice(m["stmts"])
+	mScope.usesFuncArgs = detectUsesFuncArgs(stmts)
 	e.pushScope(mScope)
-	paramsSig, paramSetup := e.buildParams(asNodeSlice(m["params"]), mScope)
+	paramsSig, paramSetup, byRefIdxs := e.buildParams(asNodeSlice(m["params"]), mScope, mScope.usesFuncArgs)
 	collectRefVars(stmts, mScope)
 	body := e.captureStmts(stmts)
 	e.popScope()
@@ -189,7 +207,7 @@ func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName, subIn
 		e.buf.WriteString(hoisted.String())
 		e.buf.WriteString(body)
 		e.line("}")
-		return
+		return byRefIdxs
 	}
 
 	prefix := ""
@@ -208,6 +226,7 @@ func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName, subIn
 		e.line("  }).bind(__this));")
 	}
 	e.line("}")
+	return byRefIdxs
 }
 
 func (e *Emitter) emitTrait(n astbridge.Node) {
@@ -226,9 +245,12 @@ func (e *Emitter) emitTrait(n astbridge.Node) {
 		mScope.inClass = fullName
 		mScope.inMethod = mName
 		mScope.inTrait = true
-		paramsSig, paramSetup := e.buildParams(asNodeSlice(st["params"]), mScope)
+		stmts := asNodeSlice(st["stmts"])
+		mScope.usesFuncArgs = detectUsesFuncArgs(stmts)
+		paramsSig, paramSetup, _ := e.buildParams(asNodeSlice(st["params"]), mScope, mScope.usesFuncArgs)
+		collectRefVars(stmts, mScope)
 		e.pushScope(mScope)
-		body := e.captureStmts(asNodeSlice(st["stmts"]))
+		body := e.captureStmts(stmts)
 		e.popScope()
 		var hoisted strings.Builder
 		e.writeHoistedVars(&hoisted, mScope, e.indent+1)
