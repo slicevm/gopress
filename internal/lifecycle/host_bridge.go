@@ -386,6 +386,52 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 	case "wp_check_password":
 		return wrapResp(auth.CheckPassword(strArg(p, "password"), strArg(p, "hash")), nil)
 
+	case "add_rewrite_rule":
+		if e.Rewrite == nil {
+			return wrapResp(false, nil)
+		}
+		err := e.Rewrite.AddRule(strArg(p, "regex"), strArg(p, "query"), strArg(p, "after"))
+		return wrapResp(err == nil, err)
+
+	case "add_rewrite_tag":
+		if e.Rewrite != nil {
+			e.Rewrite.AddTag(strArg(p, "tag"), strArg(p, "regex"), strArg(p, "query"))
+		}
+		return wrapResp(true, nil)
+
+	case "add_rewrite_endpoint":
+		if e.Rewrite != nil {
+			e.Rewrite.AddEndpoint(strArg(p, "name"), int(int64Arg(p, "places")), strArg(p, "query_var"))
+		}
+		return wrapResp(true, nil)
+
+	case "flush_rewrite_rules":
+		if e.Rewrite == nil {
+			return wrapResp(false, nil)
+		}
+		e.Rewrite.SetConfig(
+			e.Options.GetString(ctx, "permalink_structure", "/%year%/%monthnum%/%postname%/"),
+			e.Options.GetString(ctx, "category_base", ""),
+			e.Options.GetString(ctx, "tag_base", ""),
+		)
+		rules := e.Rewrite.Rules()
+		if e.BaseHooks != nil {
+			if filtered, err := e.BaseHooks.ApplyFilters(ctx, "rewrite_rules_array", rules); err == nil {
+				if m, ok := filtered.(map[string]string); ok {
+					rules = m
+				}
+			}
+		}
+		_ = e.Options.Update(ctx, "rewrite_rules", rules)
+		e.PurgePageCache()
+		return wrapResp(rules, nil)
+
+	case "get_rewrite_rules":
+		if e.Rewrite == nil {
+			return wrapResp(map[string]string{}, nil)
+		}
+		return wrapResp(e.Rewrite.Rules(), nil)
+
 	default:
 		return HostCallResponse{OK: false, Error: "unknown host op: " + req.Op}
 	}

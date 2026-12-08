@@ -84,6 +84,7 @@ type Engine struct {
 	Cache      cache.ObjectCache
 	PageCache  *cache.PageCache
 	Cron       *cron.Runner
+	Rewrite    *rewrite.Router
 	Runtime    RuntimeBridge
 
 	mu              sync.RWMutex
@@ -133,6 +134,11 @@ func NewEngine(ctx context.Context, cfg *config.Config, wpdb *db.WPDB) (*Engine,
 	}
 	pageCache := cache.NewPageCache(objCache, cfg.PageCacheTTL)
 	cronRunner := cron.NewRunner(opts, baseHooks)
+	rewriteRouter := rewrite.NewRouter(
+		opts.GetString(ctx, "permalink_structure", "/%year%/%monthnum%/%postname%/"),
+		opts.GetString(ctx, "category_base", ""),
+		opts.GetString(ctx, "tag_base", ""),
+	)
 
 	e := &Engine{
 		Cfg:        cfg,
@@ -149,11 +155,24 @@ func NewEngine(ctx context.Context, cfg *config.Config, wpdb *db.WPDB) (*Engine,
 		Cache:      objCache,
 		PageCache:  pageCache,
 		Cron:       cronRunner,
+		Rewrite:    rewriteRouter,
 	}
 
 	// Auto-purge edge page cache whenever core site options change
 	for _, opt := range []string{"blogname", "blogdescription", "stylesheet", "template", "active_plugins", "posts_per_page"} {
 		baseHooks.AddAction("update_option_"+opt, "core:cache", 10, func(_ context.Context, _ ...any) error {
+			e.PurgePageCache()
+			return nil
+		})
+	}
+	// Auto-recompile WP_Rewrite whenever permalink_structure, category_base, or tag_base changes
+	for _, opt := range []string{"permalink_structure", "category_base", "tag_base"} {
+		baseHooks.AddAction("update_option_"+opt, "core:rewrite", 10, func(hookCtx context.Context, _ ...any) error {
+			e.Rewrite.SetConfig(
+				e.Options.GetString(hookCtx, "permalink_structure", "/%year%/%monthnum%/%postname%/"),
+				e.Options.GetString(hookCtx, "category_base", ""),
+				e.Options.GetString(hookCtx, "tag_base", ""),
+			)
 			e.PurgePageCache()
 			return nil
 		})
@@ -369,8 +388,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rc.User = curUser
 	ctx = WithRequestContext(ctx, rc)
 
-	// Stage 1: Parse Request & Route (WP::parse_request)
-	match := rewrite.ParseRequest(r.URL.Path, r.URL.Query())
+	// Stage 1: Parse Request & Route (WP::parse_request + WP_Rewrite)
+	match := e.Rewrite.ParseRequest(r.URL.Path, r.URL.Query())
 
 	// Stage 2: Request Init hooks (run on frontend/feed requests so redirect/routing plugins execute per-request)
 	if match.Kind == "front" || match.Kind == "feed" {

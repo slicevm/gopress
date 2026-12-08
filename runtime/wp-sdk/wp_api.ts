@@ -8,6 +8,7 @@ import { PhpArray, PhpContext, PhpExitSignal, deref, isSerialized, phpBool, phpI
 import { HostBridge } from "./bridge.ts";
 import { installFormattingAPI } from "./formatting.ts";
 import { installPostsAPI } from "./posts.ts";
+import { installRewriteAPI } from "./rewrite.ts";
 import { installTemplatesAndAssetsAPI } from "./templates_assets.ts";
 import { RequestState, WP_Error, WP_Post, unwrapPrepared } from "./types.ts";
 
@@ -617,6 +618,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   // Install focused modular WordPress SDK subsystems
   installFormattingAPI(ctx, bridge, state);
   installPostsAPI(ctx, bridge, state);
+  installRewriteAPI(ctx, bridge, state);
   installTemplatesAndAssetsAPI(ctx, bridge, state);
 }
 

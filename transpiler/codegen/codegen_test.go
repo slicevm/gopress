@@ -277,3 +277,95 @@ console.log(ctx.flushRootOutput());
 		}
 	}
 }
+
+func TestWPRewriteAndDynamicPermalinksInSliceVM(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+global $wp_rewrite;
+$post = (object) ["ID" => 42, "post_type" => "post", "post_name" => "welcome", "post_date" => "2026-12-08 10:00:00"];
+$page = (object) ["ID" => 7, "post_type" => "page", "post_name" => "about"];
+
+$out = [
+  "using_permalinks" => $wp_rewrite->using_permalinks(),
+  "ep_mask" => EP_PERMALINK | EP_PAGES,
+  "default_post_link" => get_permalink($post),
+  "default_page_link" => get_permalink($page),
+  "cat_struct" => $wp_rewrite->get_category_permastruct(),
+  "term_cat" => get_term_link("engineering", "category"),
+  "term_tag" => get_term_link("golang", "post_tag"),
+  "qvar_custom" => get_query_var("section"),
+];
+set_query_var("custom_k", "hello-qv");
+$out["qvar_set"] = get_query_var("custom_k");
+echo json_encode($out);
+`
+
+	astFile, err := parser.ParseSource(ctx, "rw.php", phpCode)
+	if err != nil {
+		t.Fatalf("parse php: %v", err)
+	}
+	tmpDir := t.TempDir()
+	for _, sub := range []string{"php-rt", "wp-sdk"} {
+		srcDir := filepath.Join(repoRoot, "runtime", sub)
+		entries, _ := os.ReadDir(srcDir)
+		_ = os.MkdirAll(filepath.Join(tmpDir, sub), 0o755)
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+				data, _ := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+				_ = os.WriteFile(filepath.Join(tmpDir, sub, ent.Name()), data, 0o644)
+			}
+		}
+	}
+	tsCode, _ := EmitFile(*astFile, "rw.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "rw.ts"), []byte(tsCode), 0o644)
+
+	runner := `
+import { PhpContext } from "./php-rt/context.ts";
+import { HostBridge } from "./wp-sdk/bridge.ts";
+import { installWordPressAPI } from "./wp-sdk/wp_api.ts";
+import { register } from "./rw.ts";
+const ctx = new PhpContext();
+const bridge = new HostBridge({ hostUrl: "", token: "", homeUrl: "http://localhost:8080", siteUrl: "http://localhost:8080" }, "test");
+bridge.seedOptions({ permalink_structure: "/blog/%year%/%postname%/", category_base: "topics", tag_base: "labels" });
+const state = { query: { QueryVars: { section: "api" }, Args: { Paged: 1 } }, posts: [], postIdx: -1, currentPost: null, user: null, themeSlug: "", parentThemeSlug: "", isAdmin: false };
+installWordPressAPI(ctx, bridge, state);
+register(ctx);
+ctx.requireFile("rw.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "run.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s", err, string(outBytes))
+	}
+	gotStr := strings.TrimSpace(string(outBytes))
+	for _, want := range []string{
+		`"using_permalinks":true`,
+		`"ep_mask":4097`,
+		`"default_post_link":"http://localhost:8080/blog/2026/welcome/"`,
+		`"default_page_link":"http://localhost:8080/about/"`,
+		`"cat_struct":"/blog/topics/%category%"`,
+		`"term_cat":"http://localhost:8080/topics/engineering/"`,
+		`"term_tag":"http://localhost:8080/labels/golang/"`,
+		`"qvar_custom":"api"`,
+		`"qvar_set":"hello-qv"`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing %s in output:\n%s", want, gotStr)
+		}
+	}
+}

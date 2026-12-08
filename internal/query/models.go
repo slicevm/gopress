@@ -67,27 +67,30 @@ type TaxClause struct {
 
 // QueryArgs mirrors WP_Query constructor arguments.
 type QueryArgs struct {
-	PostType     []string     `json:"post_type"`
-	PostStatus   []string     `json:"post_status"`
-	P            int64        `json:"p"`
-	PageID       int64        `json:"page_id"`
-	Name         string       `json:"name"`
-	PageName     string       `json:"pagename"`
-	CategoryName string       `json:"category_name"`
-	Tag          string       `json:"tag"`
-	Author       int64        `json:"author"`
-	Search       string       `json:"s"`
-	Year         int          `json:"year"`
-	MonthNum     int          `json:"monthnum"`
-	Day          int          `json:"day"`
-	PostParent   *int64       `json:"post_parent"`
-	PostsPerPage int          `json:"posts_per_page"`
-	Paged        int          `json:"paged"`
-	OrderBy      string       `json:"orderby"` // date, ID, title, menu_order, modified
-	Order        string       `json:"order"`   // ASC, DESC
-	MetaQuery    []MetaClause `json:"meta_query"`
-	TaxQuery     []TaxClause  `json:"tax_query"`
-	Feed         string       `json:"feed"`
+	PostType      []string          `json:"post_type"`
+	PostStatus    []string          `json:"post_status"`
+	P             int64             `json:"p"`
+	PageID        int64             `json:"page_id"`
+	Name          string            `json:"name"`
+	PageName      string            `json:"pagename"`
+	AmbiguousSlug bool              `json:"ambiguous_slug,omitempty"`
+	CategoryName  string            `json:"category_name"`
+	Tag           string            `json:"tag"`
+	Author        int64             `json:"author"`
+	AuthorName    string            `json:"author_name"`
+	Search        string            `json:"s"`
+	Year          int               `json:"year"`
+	MonthNum      int               `json:"monthnum"`
+	Day           int               `json:"day"`
+	PostParent    *int64            `json:"post_parent"`
+	PostsPerPage  int               `json:"posts_per_page"`
+	Paged         int               `json:"paged"`
+	OrderBy       string            `json:"orderby"` // date, ID, title, menu_order, modified
+	Order         string            `json:"order"`   // ASC, DESC
+	MetaQuery     []MetaClause      `json:"meta_query"`
+	TaxQuery      []TaxClause       `json:"tax_query"`
+	Feed          string            `json:"feed"`
+	CustomVars    map[string]string `json:"custom_vars,omitempty"`
 }
 
 // PostTypeDef represents a registered WordPress post type (register_post_type).

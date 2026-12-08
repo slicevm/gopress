@@ -71,3 +71,34 @@ func TestWPQueryFiltersMetaAndLoop(t *testing.T) {
 		t.Fatalf("unexpected loop output: %v", seen)
 	}
 }
+
+func TestAmbiguousSlugPageThenPostFallback(t *testing.T) {
+	ctx := context.Background()
+	wpdb, err := db.Open("sqlite", ":memory:", "wp_")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer wpdb.Close()
+	if err := wpdb.InitSQLiteSchema(ctx); err != nil {
+		t.Fatalf("schema: %v", err)
+	}
+	repo := NewRepo(wpdb)
+	if _, err := repo.InsertPost(ctx, Post{PostTitle: "About Page", PostName: "about", PostType: "page", PostStatus: "publish"}); err != nil {
+		t.Fatalf("insert page: %v", err)
+	}
+	if _, err := repo.InsertPost(ctx, Post{PostTitle: "Hello Post", PostName: "hello-world", PostType: "post", PostStatus: "publish"}); err != nil {
+		t.Fatalf("insert post: %v", err)
+	}
+
+	// Page slug resolves as IsPage
+	qPage, err := repo.Execute(ctx, QueryArgs{PageName: "about", AmbiguousSlug: true}, nil, true)
+	if err != nil || !qPage.IsPage || qPage.IsSingle || qPage.PostCount != 1 {
+		t.Fatalf("expected page match, got isPage=%v isSingle=%v count=%d err=%v", qPage.IsPage, qPage.IsSingle, qPage.PostCount, err)
+	}
+
+	// Post slug under /%postname%/ falls back cleanly from page -> post (IsSingle=true)
+	qPost, err := repo.Execute(ctx, QueryArgs{PageName: "hello-world", AmbiguousSlug: true}, nil, true)
+	if err != nil || !qPost.IsSingle || qPost.IsPage || qPost.PostCount != 1 || qPost.Posts[0].PostName != "hello-world" {
+		t.Fatalf("expected post fallback match, got isSingle=%v isPage=%v count=%d err=%v", qPost.IsSingle, qPost.IsPage, qPost.PostCount, err)
+	}
+}

@@ -361,15 +361,19 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           is_archive: Boolean(state.query.IsArchive),
           is_category: Boolean(state.query.IsCategory),
           is_tag: Boolean(state.query.IsTag),
+          is_author: Boolean(state.query.IsAuthor),
+          is_date: Boolean(state.query.IsDate),
           is_search: Boolean(state.query.IsSearch),
           is_404: Boolean(state.query.Is404),
           is_feed: Boolean(state.query.IsFeed),
+          query_vars: PhpArray.from(state.query.QueryVars ?? {}),
           queried_object: (state.query.IsSingle || state.query.IsPage || state.query.IsSingular) ? state.currentPost : null,
           queried_object_id: (state.query.IsSingle || state.query.IsPage || state.query.IsSingular) ? (state.currentPost?.ID ?? 0) : 0,
           get_queried_object: () => ctx.callFn("get_queried_object"),
           get_queried_object_id: () => ctx.callFn("get_queried_object_id"),
           is_main_query: () => true,
           get: (k: string, def: any = "") => ctx.callFn("get_query_var", [k, def]),
+          set: (k: string, v: any) => ctx.callFn("set_query_var", [k, v]),
         }
       : null;
     ctx.setGlobal("wp_query", qObj);

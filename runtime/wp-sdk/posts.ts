@@ -4,6 +4,7 @@
 
 import { PhpArray, PhpContext, phpBool, phpInt, phpStr } from "../php-rt/context.ts";
 import { HostBridge } from "./bridge.ts";
+import { formatPostPermalinkJS, formatTermLinkJS } from "./rewrite.ts";
 import { RequestState, WP_Post, escHtml, escUrl, normalizeQueryArgsForHost, wrapPost } from "./types.ts";
 
 export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: RequestState): void {
@@ -97,10 +98,18 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   ctx.defineFn("get_permalink", (p?: any) => {
     const post = typeof p === "number" ? bridge.callHost("get_post", { id: p }) : (p || state.currentPost);
     if (!post) return bridge.cfg.homeUrl + "/";
-    if (post.post_type === "post" && post.post_date && post.post_date.length >= 7) {
-      return `${bridge.cfg.homeUrl}/${post.post_date.slice(0, 4)}/${post.post_date.slice(5, 7)}/${post.post_name}/`;
+    const permStruct = phpStr(ctx.callFn("get_option", ["permalink_structure", "/%year%/%monthnum%/%postname%/"]));
+    let primaryCat = "";
+    if (post.post_type === "post" && permStruct.includes("%category%") && post.ID) {
+      const cats = bridge.callHost("wp_get_object_terms", { object_id: phpInt(post.ID), taxonomy: "category" }) ?? [];
+      if (Array.isArray(cats) && cats.length > 0 && cats[0]?.slug) {
+        primaryCat = phpStr(cats[0].slug);
+      }
     }
-    return `${bridge.cfg.homeUrl}/${post.post_name}/`;
+    let link = formatPostPermalinkJS(bridge.cfg.homeUrl, permStruct, post, primaryCat, "");
+    const filterName = post.post_type === "page" ? "page_link" : post.post_type === "post" ? "post_link" : "post_type_link";
+    link = phpStr(ctx.callFn("apply_filters", [filterName, link, post, false]));
+    return link;
   });
   ctx.defineFn("the_permalink", () => ctx.echo(escUrl(ctx.callFn("get_permalink"))));
   ctx.defineFn("get_the_date", (fmt = "", p?: any) => {
@@ -237,15 +246,17 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   ctx.defineFn("get_the_category_list", (sep = ", ") => {
     const id = state.currentPost?.ID ?? 0;
     if (!id) return "";
+    const catBase = phpStr(ctx.callFn("get_option", ["category_base", ""]));
     const terms = bridge.callHost("wp_get_object_terms", { object_id: id, taxonomy: "category" }) ?? [];
-    return terms.map((t: any) => `<a href="${escUrl(bridge.cfg.homeUrl + "/category/" + t.slug + "/")}">${escHtml(t.name)}</a>`).join(phpStr(sep));
+    return terms.map((t: any) => `<a href="${escUrl(formatTermLinkJS(bridge.cfg.homeUrl, "category", phpStr(t.slug), catBase, ""))}">${escHtml(t.name)}</a>`).join(phpStr(sep));
   });
   ctx.defineFn("get_the_tag_list", (before = "", sep = ", ", after = "") => {
     const id = state.currentPost?.ID ?? 0;
     if (!id) return "";
+    const tagBase = phpStr(ctx.callFn("get_option", ["tag_base", ""]));
     const terms = bridge.callHost("wp_get_object_terms", { object_id: id, taxonomy: "post_tag" }) ?? [];
     if (!terms.length) return "";
-    return phpStr(before) + terms.map((t: any) => `<a href="${escUrl(bridge.cfg.homeUrl + "/tag/" + t.slug + "/")}">${escHtml(t.name)}</a>`).join(phpStr(sep)) + phpStr(after);
+    return phpStr(before) + terms.map((t: any) => `<a href="${escUrl(formatTermLinkJS(bridge.cfg.homeUrl, "post_tag", phpStr(t.slug), "", tagBase))}">${escHtml(t.name)}</a>`).join(phpStr(sep)) + phpStr(after);
   });
   ctx.defineFn("get_the_terms", (id: any, tax: string) => {
     const rows = bridge.callHost("wp_get_object_terms", { object_id: phpInt(id), taxonomy: phpStr(tax) }) ?? [];
@@ -253,8 +264,9 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   });
   ctx.defineFn("get_term_link", (term: any, tax = "category") => {
     const slug = typeof term === "object" ? (term?.slug ?? "") : phpStr(term);
-    const base = tax === "post_tag" ? "tag" : tax === "category" ? "category" : phpStr(tax);
-    return `${bridge.cfg.homeUrl}/${base}/${slug}/`;
+    const catBase = phpStr(ctx.callFn("get_option", ["category_base", ""]));
+    const tagBase = phpStr(ctx.callFn("get_option", ["tag_base", ""]));
+    return formatTermLinkJS(bridge.cfg.homeUrl, phpStr(tax), phpStr(slug), catBase, tagBase);
   });
   ctx.defineFn("get_category_link", (term: any) => ctx.callFn("get_term_link", [term, "category"]));
   ctx.defineFn("get_tag_link", (term: any) => ctx.callFn("get_term_link", [term, "post_tag"]));
@@ -324,10 +336,22 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   });
   ctx.defineFn("get_query_var", (k: string, def: any = "") => {
     const key = phpStr(k);
+    if (state.query?.QueryVars && key in state.query.QueryVars) {
+      return state.query.QueryVars[key];
+    }
+    if (state.query?.Args?.CustomVars && key in state.query.Args.CustomVars) {
+      return state.query.Args.CustomVars[key];
+    }
     if (key === "paged" || key === "page") return state.query?.Args?.Paged ?? def;
     if (key === "s") return state.query?.Args?.Search ?? def;
     if (key === "category_name") return state.query?.Args?.CategoryName ?? def;
     if (key === "tag") return state.query?.Args?.Tag ?? def;
+    if (key === "author_name") return state.query?.Args?.AuthorName ?? def;
+    if (key === "year") return state.query?.Args?.Year || def;
+    if (key === "monthnum") return state.query?.Args?.MonthNum || def;
+    if (key === "day") return state.query?.Args?.Day || def;
+    if (key === "name") return state.query?.Args?.Name ?? def;
+    if (key === "pagename") return state.query?.Args?.PageName ?? def;
     return def;
   });
 
@@ -372,11 +396,11 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   ctx.defineFn("is_category", () => Boolean(state.query?.IsCategory));
   ctx.defineFn("is_tag", () => Boolean(state.query?.IsTag));
   ctx.defineFn("is_tax", () => false);
-  ctx.defineFn("is_author", () => false);
-  ctx.defineFn("is_date", () => false);
-  ctx.defineFn("is_year", () => false);
-  ctx.defineFn("is_month", () => false);
-  ctx.defineFn("is_day", () => false);
+  ctx.defineFn("is_author", () => Boolean(state.query?.IsAuthor));
+  ctx.defineFn("is_date", () => Boolean(state.query?.IsDate));
+  ctx.defineFn("is_year", () => Boolean(state.query?.IsDate && state.query?.Args?.Year && !state.query?.Args?.MonthNum));
+  ctx.defineFn("is_month", () => Boolean(state.query?.IsDate && state.query?.Args?.Year && state.query?.Args?.MonthNum && !state.query?.Args?.Day));
+  ctx.defineFn("is_day", () => Boolean(state.query?.IsDate && state.query?.Args?.Year && state.query?.Args?.MonthNum && state.query?.Args?.Day));
   ctx.defineFn("is_paged", () => (state.query?.Args?.Paged ?? 1) > 1);
   ctx.defineFn("is_attachment", () => state.currentPost?.post_type === "attachment");
   ctx.defineFn("is_post_type_archive", () => false);

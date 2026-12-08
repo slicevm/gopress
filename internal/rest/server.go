@@ -15,6 +15,7 @@ import (
 	"github.com/gopress/gopress/internal/content"
 	"github.com/gopress/gopress/internal/options"
 	"github.com/gopress/gopress/internal/query"
+	"github.com/gopress/gopress/internal/rewrite"
 )
 
 // Request mirrors WP_REST_Request.
@@ -330,13 +331,15 @@ func (s *Server) handleTerms(ctx context.Context, taxonomy string) (*Response, e
 	if err != nil {
 		return nil, err
 	}
+	catBase := s.opts.GetString(ctx, "category_base", "")
+	tagBase := s.opts.GetString(ctx, "tag_base", "")
 	items := make([]map[string]any, 0, len(terms))
 	for _, t := range terms {
 		items = append(items, map[string]any{
 			"id":          t.TermID,
 			"count":       t.Count,
 			"description": t.Description,
-			"link":        fmt.Sprintf("%s/%s/%s/", s.siteURL, taxonomy, t.Slug),
+			"link":        rewrite.FormatTermLink(s.siteURL, taxonomy, t.Slug, catBase, tagBase),
 			"name":        t.Name,
 			"slug":        t.Slug,
 			"taxonomy":    t.Taxonomy,
@@ -349,18 +352,20 @@ func (s *Server) handleTerms(ctx context.Context, taxonomy string) (*Response, e
 func (s *Server) serializePost(ctx context.Context, p query.Post) map[string]any {
 	cats, _ := s.repo.GetObjectTerms(ctx, p.ID, "category")
 	catIDs := make([]int64, 0, len(cats))
+	primaryCat := ""
 	for _, c := range cats {
 		catIDs = append(catIDs, c.TermID)
+		if primaryCat == "" {
+			primaryCat = c.Slug
+		}
 	}
 	tags, _ := s.repo.GetObjectTerms(ctx, p.ID, "post_tag")
 	tagIDs := make([]int64, 0, len(tags))
 	for _, tg := range tags {
 		tagIDs = append(tagIDs, tg.TermID)
 	}
-	link := fmt.Sprintf("%s/%s/", s.siteURL, p.PostName)
-	if p.PostType == "post" && len(p.PostDate) >= 7 {
-		link = fmt.Sprintf("%s/%s/%s/%s/", s.siteURL, p.PostDate[0:4], p.PostDate[5:7], p.PostName)
-	}
+	permStruct := s.opts.GetString(ctx, "permalink_structure", "/%year%/%monthnum%/%postname%/")
+	link := rewrite.FormatPostPermalink(s.siteURL, permStruct, p, primaryCat, "")
 	return map[string]any{
 		"id":       p.ID,
 		"date":     strings.Replace(p.PostDate, " ", "T", 1),

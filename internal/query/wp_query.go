@@ -358,10 +358,13 @@ type WPQuery struct {
 	IsArchive   bool
 	IsCategory  bool
 	IsTag       bool
+	IsAuthor    bool
+	IsDate      bool
 	IsSearch    bool
 	Is404       bool
 	IsFeed      bool
 	IsMainQuery bool
+	QueryVars   map[string]any
 }
 
 // Execute runs WP_Query against Repo, firing parse_query, pre_get_posts, and the_posts hooks.
@@ -370,6 +373,7 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 		Args:        args,
 		CurrentIdx:  -1,
 		IsMainQuery: isMain,
+		QueryVars:   buildQueryVarsMap(args),
 	}
 
 	if h != nil {
@@ -448,6 +452,12 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 	if q.Args.Author > 0 {
 		wheres = append(wheres, "p.post_author = ?")
 		sqlArgs = append(sqlArgs, q.Args.Author)
+	}
+	if q.Args.AuthorName != "" {
+		tUsers := r.wpdb.MustTable("users")
+		joins = append(joins, fmt.Sprintf("INNER JOIN `%s` u_auth ON u_auth.ID = p.post_author", tUsers))
+		wheres = append(wheres, "u_auth.user_nicename = ?")
+		sqlArgs = append(sqlArgs, q.Args.AuthorName)
 	}
 	if q.Args.PostParent != nil {
 		wheres = append(wheres, "p.post_parent = ?")
@@ -590,13 +600,80 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 		}
 	}
 
-	if q.PostCount == 0 && (q.IsSingle || q.IsPage || q.IsCategory || q.IsTag) {
+	// Ambiguous single-segment slug (e.g. /%postname%/): check page first, then fall back to post.
+	if q.PostCount == 0 && q.Args.AmbiguousSlug && q.Args.PageName != "" && len(q.Args.PostType) == 0 {
+		fallbackArgs := q.Args
+		fallbackArgs.AmbiguousSlug = false
+		fallbackArgs.Name = fallbackArgs.PageName
+		fallbackArgs.PageName = ""
+		fallbackArgs.PostType = []string{"post"}
+		if fq, err := r.Execute(ctx, fallbackArgs, h, isMain); err == nil && fq.PostCount > 0 {
+			return fq, nil
+		}
+	}
+
+	if q.PostCount == 0 && (q.IsSingle || q.IsPage || q.IsCategory || q.IsTag || q.IsAuthor) {
 		q.Is404 = true
 		q.IsSingle = false
 		q.IsPage = false
 		q.IsSingular = false
 	}
 	return q, nil
+}
+
+func buildQueryVarsMap(args QueryArgs) map[string]any {
+	m := map[string]any{}
+	if args.P > 0 {
+		m["p"] = args.P
+	}
+	if args.PageID > 0 {
+		m["page_id"] = args.PageID
+	}
+	if args.Name != "" {
+		m["name"] = args.Name
+	}
+	if args.PageName != "" {
+		m["pagename"] = args.PageName
+	}
+	if args.CategoryName != "" {
+		m["category_name"] = args.CategoryName
+	}
+	if args.Tag != "" {
+		m["tag"] = args.Tag
+	}
+	if args.Author > 0 {
+		m["author"] = args.Author
+	}
+	if args.AuthorName != "" {
+		m["author_name"] = args.AuthorName
+	}
+	if args.Search != "" {
+		m["s"] = args.Search
+	}
+	if args.Year > 0 {
+		m["year"] = args.Year
+	}
+	if args.MonthNum > 0 {
+		m["monthnum"] = args.MonthNum
+	}
+	if args.Day > 0 {
+		m["day"] = args.Day
+	}
+	if args.Paged > 0 {
+		m["paged"] = args.Paged
+	}
+	if args.Feed != "" {
+		m["feed"] = args.Feed
+	}
+	if len(args.PostType) == 1 {
+		m["post_type"] = args.PostType[0]
+	} else if len(args.PostType) > 1 {
+		m["post_type"] = args.PostType
+	}
+	for k, v := range args.CustomVars {
+		m[k] = v
+	}
+	return m
 }
 
 func (q *WPQuery) classifyFlags() {
@@ -618,7 +695,11 @@ func (q *WPQuery) classifyFlags() {
 	case q.Args.Tag != "":
 		q.IsTag = true
 		q.IsArchive = true
-	case q.Args.Year > 0 || q.Args.Author > 0:
+	case q.Args.Author > 0 || q.Args.AuthorName != "":
+		q.IsAuthor = true
+		q.IsArchive = true
+	case q.Args.Year > 0:
+		q.IsDate = true
 		q.IsArchive = true
 	default:
 		q.IsHome = true
