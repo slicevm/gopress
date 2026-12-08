@@ -76,6 +76,8 @@ services:
       - ../themes/twentytwentyone-showcase:/var/www/html/wp-content/themes/twentytwentyone-showcase:ro
       - ../reference/plugins/contact-form-7:/var/www/html/wp-content/plugins/contact-form-7:ro
       - ../reference/plugins/advanced-custom-fields:/var/www/html/wp-content/plugins/advanced-custom-fields:ro
+      - ../reference/plugins/redirection:/var/www/html/wp-content/plugins/redirection:ro
+      - ../reference/plugins/autodescription:/var/www/html/wp-content/plugins/autodescription:ro
       - ./mu-plugins/mailpit-smtp.php:/var/www/html/wp-content/mu-plugins/mailpit-smtp.php:ro
 
   wp-seed:
@@ -99,6 +101,8 @@ services:
       - ../themes/twentytwentyone-showcase:/var/www/html/wp-content/themes/twentytwentyone-showcase:ro
       - ../reference/plugins/contact-form-7:/var/www/html/wp-content/plugins/contact-form-7:ro
       - ../reference/plugins/advanced-custom-fields:/var/www/html/wp-content/plugins/advanced-custom-fields:ro
+      - ../reference/plugins/redirection:/var/www/html/wp-content/plugins/redirection:ro
+      - ../reference/plugins/autodescription:/var/www/html/wp-content/plugins/autodescription:ro
       - ./seed:/seed:ro
     entrypoint: ["sh", "/seed/init-oracle.sh"]
 

@@ -77,7 +77,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		}
 		return jsStr(sc.inMethod)
 	case "Scalar_MagicConst_Namespace":
-		return `""`
+		return jsStr(e.curNamespace)
 
 	// --- Constants & Variables ---
 	case "Expr_ConstFetch":
@@ -96,13 +96,16 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 	case "Expr_Variable":
 		if name, ok := n["name"].(string); ok {
 			if name == "this" {
+				if e.curScope().inClass != "" {
+					return "__this"
+				}
 				return "this"
 			}
 			if isSuperglobal(name) {
 				return fmt.Sprintf("$ctx.getGlobal(%s)", jsStr(name))
 			}
 			sc := e.curScope()
-			if sc.globals[name] || sc.statics[name] {
+			if sc.globals[name] || sc.statics[name] || sc.refs[name] {
 				return phpVarIdent(name) + ".value"
 			}
 			sc.locals[name] = true
@@ -143,8 +146,21 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		return target
 
 	// --- Assignments ---
-	case "Expr_Assign", "Expr_AssignRef":
+	case "Expr_Assign":
 		return e.emitAssignExpr(asNode(n["var"]), e.emitExpr(asNode(n["expr"])))
+	case "Expr_AssignRef":
+		lhs := asNode(n["var"])
+		refRHS := e.emitRefExpr(asNode(n["expr"]))
+		if lhs != nil && lhs.Type() == "Expr_Variable" {
+			if name, ok := lhs["name"].(string); ok {
+				sc := e.curScope()
+				if sc.refs[name] && !sc.globals[name] && !sc.statics[name] && !sc.params[name] {
+					ident := phpVarIdent(name)
+					return fmt.Sprintf("((%s = %s), %s.value)", ident, refRHS, ident)
+				}
+			}
+		}
+		return e.emitAssignExpr(lhs, fmt.Sprintf("deref(%s)", refRHS))
 	case "Expr_AssignOp_Concat":
 		return e.emitCompoundAssign(asNode(n["var"]), asNode(n["expr"]), "phpConcat")
 	case "Expr_AssignOp_Plus":
@@ -161,6 +177,8 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		return e.emitCompoundOp(asNode(n["var"]), asNode(n["expr"]), "|")
 	case "Expr_AssignOp_BitwiseAnd":
 		return e.emitCompoundOp(asNode(n["var"]), asNode(n["expr"]), "&")
+	case "Expr_AssignOp_BitwiseXor":
+		return e.emitCompoundOp(asNode(n["var"]), asNode(n["expr"]), "^")
 	case "Expr_AssignOp_Coalesce":
 		lhs := asNode(n["var"])
 		cur := e.emitExpr(lhs)
@@ -399,9 +417,9 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 
 	case "Expr_Exit":
 		if ex := asNode(n["expr"]); ex != nil {
-			return fmt.Sprintf("($ctx.echo(%s), null)", e.emitExpr(ex))
+			return fmt.Sprintf("(() => { const __ex = %s; if (typeof __ex === 'string' && __ex !== '') { $ctx.echo(__ex); } throw new PhpExitSignal(typeof __ex === 'number' ? __ex : 0); })()", e.emitExpr(ex))
 		}
-		return "null"
+		return "(() => { throw new PhpExitSignal(0); })()"
 
 	case "Expr_Eval":
 		// Security: never execute dynamic eval() inside GoPress!
@@ -417,15 +435,16 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		if v := asNode(n["value"]); v != nil {
 			valCode = e.emitExpr(v)
 		}
+		keyCode := "null"
 		if k := asNode(n["key"]); k != nil {
-			return fmt.Sprintf("__yields.set(%s, %s)", e.emitExpr(k), valCode)
+			keyCode = e.emitExpr(k)
 		}
-		return fmt.Sprintf("__yields.push(%s)", valCode)
+		return fmt.Sprintf("(yield [%s, %s])", keyCode, valCode)
 
 	case "Expr_YieldFrom":
 		e.curScope().isGenerator = true
 		ex := e.emitExpr(asNode(n["expr"]))
-		return fmt.Sprintf("(() => { for (const [__yk, __yv] of PhpArray.from(deref(%s)).entries()) { __yields.push(__yv); } })()", ex)
+		return fmt.Sprintf("(yield* (function*(){ const __yf = deref(%s); if (__yf instanceof PhpGenerator) { while (__yf.valid()) { yield [__yf.key(), __yf.current()]; __yf.next(); } } else { for (const [__yk, __yv] of PhpArray.from(__yf).entries()) { yield [__yk, __yv]; } } })())", ex)
 
 	default:
 		e.recordUnsupported(n.Type())
@@ -444,11 +463,11 @@ func (e *Emitter) emitAssignExpr(lhs astbridge.Node, rhsCode string) string {
 				return fmt.Sprintf("($ctx.setGlobal(%s, %s), $ctx.getGlobal(%s))", jsStr(name), rhsCode, jsStr(name))
 			}
 			sc := e.curScope()
-			if sc.globals[name] || sc.statics[name] {
-				return fmt.Sprintf("(%s.value = %s)", phpVarIdent(name), rhsCode)
+			if sc.globals[name] || sc.statics[name] || sc.refs[name] {
+				return fmt.Sprintf("(%s.value = deref(%s))", phpVarIdent(name), rhsCode)
 			}
 			sc.locals[name] = true
-			return fmt.Sprintf("(%s = %s)", phpVarIdent(name), rhsCode)
+			return fmt.Sprintf("(%s = deref(%s))", phpVarIdent(name), rhsCode)
 		}
 		// Dynamic variable-variable assignment: $$key = $val
 		nameExpr := e.emitExpr(asNode(lhs["name"]))
@@ -489,6 +508,33 @@ func (e *Emitter) emitAssignExpr(lhs astbridge.Node, rhsCode string) string {
 	return fmt.Sprintf("(%s = %s)", e.emitExpr(lhs), rhsCode)
 }
 
+// emitRefExpr produces a Ref/SlotRef handle for PHP return-by-reference (`return self::$x;`)
+// and assign-by-reference (`$a = &$b;`) expressions.
+func (e *Emitter) emitRefExpr(n astbridge.Node) string {
+	if n == nil {
+		return "new Ref(null)"
+	}
+	switch n.Type() {
+	case "Expr_StaticPropertyFetch":
+		cls := e.emitClassRef(asNode(n["class"]))
+		prop := e.emitPropName(n["name"])
+		return fmt.Sprintf("new SlotRef(%s, %s)", cls, prop)
+	case "Expr_PropertyFetch":
+		obj := e.emitExpr(asNode(n["var"]))
+		prop := e.emitPropName(n["name"])
+		return fmt.Sprintf("new SlotRef(%s, %s)", obj, prop)
+	case "Expr_Variable":
+		if name, ok := n["name"].(string); ok {
+			sc := e.curScope()
+			if sc.globals[name] || sc.statics[name] || sc.refs[name] {
+				return phpVarIdent(name)
+			}
+		}
+	}
+	raw := e.emitExpr(n)
+	return fmt.Sprintf("((__r: any) => isRef(__r) ? __r : new Ref(__r))(%s)", raw)
+}
+
 func (e *Emitter) emitCompoundAssign(lhs, rhs astbridge.Node, fn string) string {
 	return e.emitAssignExpr(lhs, fmt.Sprintf("%s(%s, %s)", fn, e.emitExpr(lhs), e.emitExpr(rhs)))
 }
@@ -518,11 +564,14 @@ func (e *Emitter) emitClassRef(n astbridge.Node) string {
 		switch strings.ToLower(raw) {
 		case "self":
 			if sc.inClass != "" {
+				if !sc.inTrait {
+					return phpClassIdent(sc.inClass)
+				}
 				return fmt.Sprintf("$ctx.getClass(%s)", jsStr(sc.inClass))
 			}
 		case "static":
 			if sc.isStatic {
-				return "this"
+				return "__this"
 			}
 			if sc.inClass != "" {
 				return fmt.Sprintf("$ctx.getClass(%s)", jsStr(sc.inClass))
@@ -536,8 +585,8 @@ func (e *Emitter) emitClassRef(n astbridge.Node) string {
 		}
 		return fmt.Sprintf("$ctx.getClass(%s)", jsStr(raw))
 	}
-	// Dynamic class name $cls::foo() or new $cls()
-	return fmt.Sprintf("$ctx.getClass(phpStr(%s))", e.emitExpr(n))
+	// Dynamic class name or object instance: $cls::foo(), $obj::CONST, new $cls()
+	return fmt.Sprintf("phpClassOf($ctx, %s)", e.emitExpr(n))
 }
 
 func (e *Emitter) emitClosure(n astbridge.Node) string {

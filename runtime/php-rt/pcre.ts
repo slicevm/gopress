@@ -27,7 +27,7 @@ export function compilePcre(pattern: string, forceGlobal = false): { re: RegExp;
 
 function compilePcreUncached(pattern: string, forceGlobal: boolean): { re: RegExp; flags: string } {
   if (!pattern || pattern.length < 2) {
-    return { re: new RegExp(pattern || "", forceGlobal ? "g" : ""), flags: forceGlobal ? "g" : "" };
+    return { re: /(?!)/, flags: "" };
   }
   const delim = pattern[0];
   const closeMap: Record<string, string> = { "(": ")", "[": "]", "{": "}", "<": ">" };
@@ -58,6 +58,8 @@ function compilePcreUncached(pattern: string, forceGlobal: boolean): { re: RegEx
   body = body.replace(/\\x\{([0-9a-fA-F]+)\}/g, (_m, hex) =>
     hex.length <= 4 ? "\\u" + hex.padStart(4, "0") : "\\u{" + hex + "}"
   );
+  // Translate PCRE single-letter Unicode property escapes (\pC, \PC, \pL, \PL) to JS braced syntax (\p{C}, \P{C})
+  body = body.replace(/\\([pP])([A-Za-z])(?![{A-Za-z])/g, "\\$1{$2}");
   if (rawFlags.includes("x")) {
     body = body.replace(/(^|[^\\])#[^\n]*/g, "$1").replace(/\s+/g, "");
   }
@@ -68,12 +70,16 @@ function compilePcreUncached(pattern: string, forceGlobal: boolean): { re: RegEx
   if (rawFlags.includes("i")) jsFlags += "i";
   if (rawFlags.includes("m")) jsFlags += "m";
   if (rawFlags.includes("s")) jsFlags += "s";
-  if (rawFlags.includes("u")) jsFlags += "u";
+  if (rawFlags.includes("u") || /\\[pP]\{/.test(body)) jsFlags += "u";
 
   try {
     return { re: new RegExp(body, jsFlags), flags: jsFlags };
   } catch {
-    return { re: new RegExp(body, jsFlags.replace("u", "")), flags: jsFlags.replace("u", "") };
+    try {
+      return { re: new RegExp(body, jsFlags.replace("u", "")), flags: jsFlags.replace("u", "") };
+    } catch {
+      return { re: /(?!)/, flags: "" };
+    }
   }
 }
 
@@ -136,9 +142,24 @@ export function buildPcreStdlib(callCallable: (cb: any, args: any[]) => any): Re
       return all.length;
     },
     preg_replace: (pat, rep, subject) => {
-      const { re } = compilePcre(phpStr(pat), true);
-      const jsRep = phpStr(rep).replace(/\\(\d+)/g, "$$$1");
-      return phpStr(subject).replace(re, jsRep);
+      const pats = pat instanceof PhpArray ? pat.values() : [pat];
+      const reps = rep instanceof PhpArray ? rep.values() : [rep];
+      const runOne = (str: string): string => {
+        let out = str;
+        for (let i = 0; i < pats.length; i++) {
+          const { re } = compilePcre(phpStr(pats[i]), true);
+          const rStr = reps.length > 1 ? phpStr(reps[i] ?? "") : phpStr(reps[0] ?? "");
+          const jsRep = rStr.replace(/\\(\d+)/g, "$$$1");
+          out = out.replace(re, jsRep);
+        }
+        return out;
+      };
+      if (subject instanceof PhpArray) {
+        const out = new PhpArray();
+        for (const [k, v] of subject.entries()) out.set(k, runOne(phpStr(v)));
+        return out;
+      }
+      return runOne(phpStr(subject));
     },
     preg_replace_callback: (pat, cb, subject) => {
       const { re } = compilePcre(phpStr(pat), true);

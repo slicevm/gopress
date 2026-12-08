@@ -27,7 +27,9 @@ func main() {
 		"hello=reference/wordpress/wp-content/plugins/hello.php:hello.php,"+
 			"akismet=reference/wordpress/wp-content/plugins/akismet:akismet.php,"+
 			"contact-form-7=reference/plugins/contact-form-7:wp-contact-form-7.php,"+
-			"advanced-custom-fields=reference/plugins/advanced-custom-fields:acf.php",
+			"advanced-custom-fields=reference/plugins/advanced-custom-fields:acf.php,"+
+			"redirection=reference/plugins/redirection:redirection.php,"+
+			"autodescription=reference/plugins/autodescription:autodescription.php",
 		"Comma-separated plugin specs: slug=path:entry.php")
 	workDir := flag.String("work", "bundles/ts", "Monolith mode: Output directory for generated TypeScript")
 	outCAS := flag.String("out", "bundles/site.cas", "Monolith mode: Output SliceVM .cas archive path")

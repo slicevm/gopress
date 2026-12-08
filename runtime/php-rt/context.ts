@@ -7,12 +7,40 @@
 import { PhpArray, Ref, deref } from "./array.ts";
 import { buildPhpStdlib, phpStr } from "./stdlib.ts";
 
+export class PhpExitSignal {
+  readonly code: number;
+  constructor(code = 0) {
+    this.code = code;
+  }
+}
+
+export function phpClassOf(ctx: PhpContext, v: any): any {
+  v = deref(v);
+  if (typeof v === "string") return ctx.getClass(v);
+  if (typeof v === "function") return v;
+  if (v && typeof v === "object") return v.constructor;
+  return null;
+}
+
 export function phpMethod(obj: any, name: string, args: any[]): any {
   obj = deref(obj);
   if (obj === null || obj === undefined) return null;
   const mKey = "__m_" + name;
   if (typeof obj[mKey] === "function") return obj[mKey](...args);
   if (typeof obj[name] === "function") return obj[name](...args);
+  // PHP method names are case-insensitive; fallback scan prototype chain if exact case misses
+  const targetM = mKey.toLowerCase();
+  const targetRaw = name.toLowerCase();
+  let proto = obj;
+  while (proto && proto !== Object.prototype && proto !== Function.prototype) {
+    for (const k of Object.getOwnPropertyNames(proto)) {
+      const low = k.toLowerCase();
+      if ((low === targetM || low === targetRaw) && typeof obj[k] === "function") {
+        return obj[k](...args);
+      }
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
   return null;
 }
 
@@ -26,6 +54,10 @@ export class PhpContext {
   readonly modules: Map<string, PhpModuleFn> = new Map();
   readonly included: Set<string> = new Set();
   readonly vfsFiles: Map<string, string> = new Map();
+  readonly autoloaders: any[] = [];
+  private readonly autoloading: Set<string> = new Set();
+  readonly responseHeaders: Array<{ name: string; value: string }> = [];
+  responseStatusCode = 200;
 
   private obStack: string[] = [""];
 
@@ -44,8 +76,136 @@ export class PhpContext {
     });
     this.defineFn("defined", (name: string) => this.constants.has(phpStr(name)));
     this.defineFn("constant", (name: string) => this.constants.get(phpStr(name)) ?? null);
-    this.defineFn("function_exists", (name: string) => this.functions.has(phpStr(name).toLowerCase()));
-    this.defineFn("class_exists", (name: string) => this.classes.has(phpStr(name).toLowerCase()));
+    this.defineFn("function_exists", (name: string) => this.functions.has(phpStr(name).replace(/^\\+/, "").toLowerCase()));
+    this.defineFn("class_exists", (name: string, autoload = true) => Boolean(this.getClass(phpStr(name), Boolean(autoload))));
+    this.defineFn("interface_exists", (name: string, autoload = true) => Boolean(this.getClass(phpStr(name), Boolean(autoload))));
+    this.defineFn("trait_exists", (name: string, autoload = true) => Boolean(this.getClass(phpStr(name), Boolean(autoload))));
+    this.defineFn("spl_autoload_register", (cb?: any, _throw = true, prepend = false) => {
+      if (!cb) return true;
+      if (prepend) this.autoloaders.unshift(cb);
+      else this.autoloaders.push(cb);
+      return true;
+    });
+    this.defineFn("spl_autoload_unregister", (cb?: any) => {
+      const idx = this.autoloaders.indexOf(cb);
+      if (idx >= 0) {
+        this.autoloaders.splice(idx, 1);
+        return true;
+      }
+      return false;
+    });
+    this.defineFn("class_alias", (orig: string, alias: string) => {
+      const cls = this.getClass(phpStr(orig), true);
+      if (!cls) return false;
+      this.defineClass(phpStr(alias), cls);
+      return true;
+    });
+    this.defineFn("get_class", (obj?: any) => {
+      obj = deref(obj);
+      if (!obj || typeof obj !== "object") return false;
+      for (const [k, c] of this.classes.entries()) {
+        if (obj.constructor === c) return k;
+      }
+      return obj.constructor?.name ?? "stdClass";
+    });
+    this.defineFn("get_parent_class", (objOrCls?: any) => {
+      objOrCls = deref(objOrCls);
+      const ctor = typeof objOrCls === "string" ? this.getClass(objOrCls, true) : objOrCls?.constructor;
+      if (!ctor) return false;
+      const parent = Object.getPrototypeOf(ctor);
+      if (!parent || parent === Function.prototype || parent === Object.prototype) return false;
+      for (const [k, c] of this.classes.entries()) {
+        if (c === parent) return k;
+      }
+      return false;
+    });
+    this.defineFn("is_a", (objOrCls: any, className: string, allowString = false) => {
+      objOrCls = deref(objOrCls);
+      const target = this.getClass(phpStr(className), true);
+      if (!target) return false;
+      if (typeof objOrCls === "string") {
+        if (!allowString) return false;
+        const src = this.getClass(objOrCls, true);
+        return Boolean(src && (src === target || src.prototype instanceof target));
+      }
+      return Boolean(objOrCls && typeof objOrCls === "object" && objOrCls instanceof target);
+    });
+    this.defineFn("is_subclass_of", (objOrCls: any, className: string, allowString = true) => {
+      objOrCls = deref(objOrCls);
+      const target = this.getClass(phpStr(className), true);
+      if (!target) return false;
+      if (typeof objOrCls === "string") {
+        if (!allowString) return false;
+        const src = this.getClass(objOrCls, true);
+        return Boolean(src && src !== target && src.prototype instanceof target);
+      }
+      return Boolean(objOrCls && typeof objOrCls === "object" && objOrCls instanceof target && objOrCls.constructor !== target);
+    });
+    this.defineFn("get_object_vars", (obj: any) => {
+      obj = deref(obj);
+      return obj && typeof obj === "object" ? PhpArray.from(obj) : new PhpArray();
+    });
+    this.defineFn("phpversion", () => "8.4.11");
+    this.defineFn("php_sapi_name", () => phpStr(this.constants.get("PHP_SAPI") ?? "fpm-fcgi"));
+    this.defineFn("headers_sent", () => false);
+    this.defineFn("header", (hdr: string) => {
+      const s = phpStr(hdr);
+      const idx = s.indexOf(":");
+      if (idx > 0) {
+        this.responseHeaders.push({ name: s.slice(0, idx).trim(), value: s.slice(idx + 1).trim() });
+      }
+    });
+    this.defineFn("http_response_code", (code?: any) => {
+      const prev = this.responseStatusCode;
+      if (code !== undefined && code !== null) this.responseStatusCode = Number(code) || 200;
+      return prev;
+    });
+    this.defineFn("setcookie", () => true);
+    this.defineFn("ini_get", () => "");
+    this.defineFn("extension_loaded", (ext: string) => ["json", "pcre", "mbstring", "ctype", "filter", "hash", "spl", "date"].includes(phpStr(ext).toLowerCase()));
+    this.defineFn("error_log", () => true);
+    this.defineFn("trigger_error", () => true);
+
+    // Core Built-in PHP Classes
+    class PhpStdClass { [key: string]: any; }
+    class PhpException extends Error {
+      code: number;
+      constructor(message = "", code = 0) {
+        super(phpStr(message));
+        this.code = Number(code) || 0;
+      }
+      getMessage() { return this.message; }
+      getCode() { return this.code; }
+    }
+    class PhpDateTimeZone {
+      name: string;
+      constructor(tz = "UTC") { this.name = phpStr(tz) || "UTC"; }
+      getName() { return this.name; }
+      getOffset() { return 0; }
+    }
+    class PhpDateTime {
+      date: Date;
+      tz: PhpDateTimeZone;
+      constructor(time = "now", tz?: any) {
+        const s = phpStr(time);
+        this.date = !s || s === "now" ? new Date() : new Date(s.replace(" ", "T") + (s.includes("T") || s.endsWith("Z") ? "" : "Z"));
+        if (Number.isNaN(this.date.getTime())) this.date = new Date();
+        this.tz = tz instanceof PhpDateTimeZone ? tz : new PhpDateTimeZone("UTC");
+      }
+      getTimestamp() { return Math.floor(this.date.getTime() / 1000); }
+      format(fmt: string) { return phpStr(this.date.toISOString()); }
+      getOffset() { return 0; }
+      getTimezone() { return this.tz; }
+    }
+    this.defineClass("stdClass", PhpStdClass);
+    this.defineClass("Exception", PhpException);
+    this.defineClass("RuntimeException", PhpException);
+    this.defineClass("InvalidArgumentException", PhpException);
+    this.defineClass("Error", PhpException);
+    this.defineClass("Throwable", PhpException);
+    this.defineClass("DateTimeZone", PhpDateTimeZone);
+    this.defineClass("DateTime", PhpDateTime);
+    this.defineClass("DateTimeImmutable", PhpDateTime);
     this.defineFn("method_exists", (obj: any, method: string) => {
       obj = deref(obj);
       const mKey = "__m_" + method;
@@ -124,6 +284,11 @@ export class PhpContext {
       this.echo(s);
       return s.length;
     });
+    this.defineFn("vprintf", (fmt: string, arr: any) => {
+      const s = this.callFn("vsprintf", [fmt, arr]);
+      this.echo(s);
+      return s.length;
+    });
 
     // Core PHP superglobals initialized per request
     for (const sg of ["_GET", "_POST", "_COOKIE", "_SERVER", "_REQUEST", "_FILES", "GLOBALS"]) {
@@ -133,15 +298,55 @@ export class PhpContext {
     this.constants.set("DIRECTORY_SEPARATOR", "/");
     this.constants.set("PHP_VERSION", "8.4.11");
     this.constants.set("PHP_VERSION_ID", 80411);
+    this.constants.set("PHP_SAPI", "fpm-fcgi");
+    this.constants.set("PHP_INT_MAX", Number.MAX_SAFE_INTEGER);
+    this.constants.set("PHP_INT_MIN", Number.MIN_SAFE_INTEGER);
     this.constants.set("ARRAY_A", "ARRAY_A");
     this.constants.set("ARRAY_N", "ARRAY_N");
     this.constants.set("OBJECT", "OBJECT");
+    this.constants.set("OBJECT_K", "OBJECT_K");
     this.constants.set("ARRAY_FILTER_USE_BOTH", 1);
     this.constants.set("ARRAY_FILTER_USE_KEY", 2);
     this.constants.set("PREG_PATTERN_ORDER", 1);
     this.constants.set("PREG_SET_ORDER", 2);
     this.constants.set("PREG_OFFSET_CAPTURE", 256);
     this.constants.set("PREG_SPLIT_NO_EMPTY", 1);
+    this.constants.set("ENT_COMPAT", 2);
+    this.constants.set("ENT_QUOTES", 3);
+    this.constants.set("ENT_NOQUOTES", 0);
+    this.constants.set("ENT_SUBSTITUTE", 8);
+    this.constants.set("ENT_HTML401", 0);
+    this.constants.set("ENT_HTML5", 48);
+    this.constants.set("JSON_UNESCAPED_SLASHES", 64);
+    this.constants.set("JSON_UNESCAPED_UNICODE", 256);
+    this.constants.set("JSON_PRETTY_PRINT", 128);
+    this.constants.set("JSON_HEX_TAG", 1);
+    this.constants.set("JSON_HEX_AMP", 2);
+    this.constants.set("JSON_HEX_APOS", 4);
+    this.constants.set("JSON_HEX_QUOT", 8);
+    this.constants.set("PHP_URL_SCHEME", 0);
+    this.constants.set("PHP_URL_HOST", 1);
+    this.constants.set("PHP_URL_PORT", 2);
+    this.constants.set("PHP_URL_USER", 3);
+    this.constants.set("PHP_URL_PASS", 4);
+    this.constants.set("PHP_URL_PATH", 5);
+    this.constants.set("PHP_URL_QUERY", 6);
+    this.constants.set("PHP_URL_FRAGMENT", 7);
+    this.constants.set("CASE_LOWER", 0);
+    this.constants.set("CASE_UPPER", 1);
+    this.constants.set("SORT_REGULAR", 0);
+    this.constants.set("SORT_NUMERIC", 1);
+    this.constants.set("SORT_STRING", 2);
+    this.constants.set("STR_PAD_LEFT", 0);
+    this.constants.set("STR_PAD_RIGHT", 1);
+    this.constants.set("STR_PAD_BOTH", 2);
+    this.constants.set("FILTER_VALIDATE_URL", 273);
+    this.constants.set("FILTER_VALIDATE_EMAIL", 274);
+    this.constants.set("FILTER_VALIDATE_IP", 275);
+    this.constants.set("PATHINFO_DIRNAME", 1);
+    this.constants.set("PATHINFO_BASENAME", 2);
+    this.constants.set("PATHINFO_EXTENSION", 4);
+    this.constants.set("PATHINFO_FILENAME", 8);
   }
 
   echo(...parts: any[]): void {
@@ -185,24 +390,46 @@ export class PhpContext {
   }
 
   defineFn(name: string, fn: (...args: any[]) => any): void {
-    this.functions.set(name.toLowerCase(), fn);
+    this.functions.set(name.replace(/^\\+/, "").toLowerCase(), fn);
   }
 
   defineClass(name: string, cls: any): void {
-    this.classes.set(name.toLowerCase(), cls);
+    this.classes.set(name.replace(/^\\+/, "").toLowerCase(), cls);
   }
 
-  getClass(name: string): any {
-    return this.classes.get(name.toLowerCase());
+  getClass(name: string, autoload = true): any {
+    const clean = phpStr(name).replace(/^\\+/, "");
+    const key = clean.toLowerCase();
+    const existing = this.classes.get(key);
+    if (existing) return existing;
+    if (!autoload || !clean || this.autoloaders.length === 0 || this.autoloading.has(key)) {
+      return undefined;
+    }
+    this.autoloading.add(key);
+    try {
+      for (const loader of this.autoloaders.slice()) {
+        try {
+          this.callCallable(loader, [clean]);
+        } catch {
+          // Autoloader failure is non-fatal
+        }
+        const loaded = this.classes.get(key);
+        if (loaded) return loaded;
+      }
+    } finally {
+      this.autoloading.delete(key);
+    }
+    return this.classes.get(key);
   }
 
   getConst(name: string): any {
-    if (this.constants.has(name)) return this.constants.get(name);
-    return name; // PHP fallback for undefined bare constants in older WP code
+    const clean = name.replace(/^\\+/, "");
+    if (this.constants.has(clean)) return this.constants.get(clean);
+    return clean; // PHP fallback for undefined bare constants in older WP code
   }
 
   callFn(name: string, args: any[] = []): any {
-    const fn = this.functions.get(name.toLowerCase());
+    const fn = this.functions.get(name.replace(/^\\+/, "").toLowerCase());
     if (!fn) {
       return null;
     }

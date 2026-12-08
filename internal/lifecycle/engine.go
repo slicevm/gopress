@@ -361,13 +361,36 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Stage 1: Request Init hooks (init -> widgets_init -> wp_loaded)
-	_ = reqHooks.DoAction(ctx, "init")
+	// Build live RequestContext so every isolated plugin/theme sandbox sees the real URL, query, headers, cookies, and redirect channel.
+	rc := NewRequestContext(r.Method, r.URL.RequestURI())
+	rc.Headers = flattenHeaders(r)
+	rc.Cookies = flattenCookies(r)
+	rc.GetParams = flattenQuery(r)
+	rc.User = curUser
+	ctx = WithRequestContext(ctx, rc)
+
+	// Stage 1: Parse Request & Route (WP::parse_request)
+	match := rewrite.ParseRequest(r.URL.Path, r.URL.Query())
+
+	// Stage 2: Request Init hooks (run on frontend/feed requests so redirect/routing plugins execute per-request)
+	if match.Kind == "front" || match.Kind == "feed" {
+		_ = reqHooks.DoAction(ctx, "init")
+		if redir := rc.Redirect(); redir != nil {
+			writeRedirectResponse(w, redir)
+			e.recordRequestTrace(RequestTrace{
+				Timestamp:  start,
+				Method:     r.Method,
+				Path:       r.URL.RequestURI(),
+				Status:     redir.Status,
+				RouteKind:  "redirect",
+				DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+				Hooks:      reqHooks.Traces(),
+			})
+			return
+		}
+	}
 	_ = reqHooks.DoAction(ctx, "widgets_init")
 	_ = reqHooks.DoAction(ctx, "wp_loaded")
-
-	// Stage 2: Parse Request & Route (WP::parse_request)
-	match := rewrite.ParseRequest(r.URL.Path, r.URL.Query())
 	_ = reqHooks.DoAction(ctx, "parse_request", &match)
 	_ = reqHooks.DoAction(ctx, "send_headers")
 
@@ -405,10 +428,15 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(statusCapture, "Database error: "+err.Error(), http.StatusInternalServerError)
 			break
 		}
+		rc.SetQuery(wpq)
 		_ = reqHooks.DoAction(ctx, "wp", wpq)
 
 		// Stage 4: Template Resolution (template_redirect -> template_include)
 		_ = reqHooks.DoAction(ctx, "template_redirect")
+		if redir := rc.Redirect(); redir != nil {
+			writeRedirectResponse(statusCapture, redir)
+			break
+		}
 		if wpq.Is404 {
 			statusCapture.WriteHeader(http.StatusNotFound)
 		}

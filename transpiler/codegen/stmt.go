@@ -37,9 +37,15 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 	case "Stmt_Return":
 		expr := asNode(n["expr"])
 		if e.curScope().isGenerator {
-			e.line("return __yields;")
+			if expr == nil {
+				e.line("return;")
+			} else {
+				e.line("return %s;", e.emitExpr(expr))
+			}
 		} else if expr == nil {
 			e.line("return null;")
+		} else if e.curScope().byRef {
+			e.line("return %s;", e.emitRefExpr(expr))
 		} else {
 			e.line("return %s;", e.emitExpr(expr))
 		}
@@ -137,6 +143,12 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 		}
 
 	case "Stmt_Namespace":
+		prevNS := e.curNamespace
+		e.curNamespace = strings.TrimLeft(extractName(n["name"]), `\`)
+		e.emitStmtList(asNodeSlice(n["stmts"]))
+		e.curNamespace = prevNS
+
+	case "Stmt_Block":
 		e.emitStmtList(asNodeSlice(n["stmts"]))
 
 	case "Stmt_Use", "Stmt_GroupUse", "Stmt_Nop", "Stmt_Label", "Stmt_HaltCompiler":
@@ -206,15 +218,19 @@ func (e *Emitter) emitFor(n astbridge.Node) {
 }
 
 func (e *Emitter) emitForeach(n astbridge.Node) {
-	iterExpr := e.emitExpr(asNode(n["expr"]))
+	iterNode := asNode(n["expr"])
+	iterExpr := e.emitExpr(iterNode)
 	keyVar := asNode(n["keyVar"])
 	valVar := asNode(n["valueVar"])
+	byRef := asBool(n["byRef"])
 
+	tmpRaw := e.nextTmp("raw")
 	tmpIter := e.nextTmp("iter")
 	tmpK := e.nextTmp("k")
 	tmpV := e.nextTmp("v")
 
-	e.line("const %s = PhpArray.from(deref(%s));", tmpIter, iterExpr)
+	e.line("const %s = deref(%s);", tmpRaw, iterExpr)
+	e.line("const %s = PhpArray.from(%s);", tmpIter, tmpRaw)
 	e.line("for (const [%s, %s] of %s.entries()) {", tmpK, tmpV, tmpIter)
 	e.indent++
 	if keyVar != nil {
@@ -224,6 +240,9 @@ func (e *Emitter) emitForeach(n astbridge.Node) {
 		e.emitAssignStmt(valVar, tmpV)
 	}
 	e.emitStmtList(asNodeSlice(n["stmts"]))
+	if byRef && valVar != nil {
+		e.line("if (%s instanceof PhpArray) { %s.set(%s, %s); }", tmpRaw, tmpRaw, tmpK, e.emitExpr(valVar))
+	}
 	e.indent--
 	e.line("}")
 }
@@ -286,10 +305,13 @@ func (e *Emitter) emitFunction(n astbridge.Node) {
 
 	fnScope := newScope()
 	fnScope.inFunction = fnName
+	fnScope.byRef = asBool(n["byRef"])
 	paramsSig, paramSetup := e.buildParams(asNodeSlice(n["params"]), fnScope)
+	stmts := asNodeSlice(n["stmts"])
+	collectRefVars(stmts, fnScope)
 
 	e.pushScope(fnScope)
-	body := e.captureStmts(asNodeSlice(n["stmts"]))
+	body := e.captureStmts(stmts)
 	e.popScope()
 
 	var hoisted strings.Builder
@@ -297,13 +319,13 @@ func (e *Emitter) emitFunction(n astbridge.Node) {
 
 	e.line("$ctx.defineFn(%s, (%s): any => {", jsStr(fnName), paramsSig)
 	if fnScope.isGenerator {
-		e.line("  const __yields = new PhpArray();")
+		e.line("  return new PhpGenerator(function*(): Generator<[any, any], any, any> {")
 	}
 	e.buf.WriteString(paramSetup)
 	e.buf.WriteString(hoisted.String())
 	e.buf.WriteString(body)
 	if fnScope.isGenerator {
-		e.line("  return __yields;")
+		e.line("  });")
 	}
 	e.line("});")
 }
@@ -371,12 +393,12 @@ func (e *Emitter) emitAssignStmt(lhs astbridge.Node, rhsCode string) {
 				e.line("$ctx.setGlobal(%s, %s);", jsStr(name), rhsCode)
 				return
 			}
-			if sc.globals[name] || sc.statics[name] {
-				e.line("%s.value = %s;", phpVarIdent(name), rhsCode)
+			if sc.globals[name] || sc.statics[name] || sc.refs[name] {
+				e.line("%s.value = deref(%s);", phpVarIdent(name), rhsCode)
 				return
 			}
 			sc.locals[name] = true
-			e.line("%s = %s;", phpVarIdent(name), rhsCode)
+			e.line("%s = deref(%s);", phpVarIdent(name), rhsCode)
 			return
 		}
 		// Dynamic variable-variable assignment: $$key = $val

@@ -2,6 +2,7 @@ package phpser
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -80,6 +81,37 @@ func (m *OrderedMap) ToSlice() ([]any, bool) {
 		out[i] = e.Value
 	}
 	return out, true
+}
+
+// MarshalJSON encodes a PHP OrderedMap as a proper JSON array (for 0..N-1 lists) or
+// key-ordered JSON object (for associative arrays), never leaking internal Entries structs.
+func (m *OrderedMap) MarshalJSON() ([]byte, error) {
+	if m == nil || len(m.Entries) == 0 {
+		return []byte("[]"), nil
+	}
+	if slice, ok := m.ToSlice(); ok {
+		return json.Marshal(slice)
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, e := range m.Entries {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		kb, err := json.Marshal(fmt.Sprint(e.Key))
+		if err != nil {
+			return nil, err
+		}
+		vb, err := json.Marshal(e.Value)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(kb)
+		buf.WriteByte(':')
+		buf.Write(vb)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
 }
 
 // PHPObject is a safe, passive representation of a serialized PHP object (O:len:"Class":count:{...}).

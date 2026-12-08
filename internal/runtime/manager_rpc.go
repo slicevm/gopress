@@ -28,6 +28,45 @@ func (m *SandboxManager) basePayload(op string) map[string]any {
 	}
 }
 
+// attachRequestContext enriches a sandbox RPC payload with the live HTTP RequestContext
+// (URL, headers, cookies, GET/POST params, user, WPQuery, and cross-sandbox correlation req_id).
+func (m *SandboxManager) attachRequestContext(ctx context.Context, payload map[string]any) func() {
+	rc := lifecycle.RequestContextFrom(ctx)
+	if rc == nil {
+		return func() {}
+	}
+	_, alreadyStored := m.activeReqs.LoadOrStore(rc.ID, rc)
+	payload["req_id"] = rc.ID
+	if rc.Method != "" {
+		payload["method"] = rc.Method
+	}
+	if rc.URL != "" {
+		payload["url"] = rc.URL
+	}
+	if rc.Headers != nil {
+		payload["headers"] = rc.Headers
+	}
+	if rc.Cookies != nil {
+		payload["cookies"] = rc.Cookies
+	}
+	if rc.GetParams != nil {
+		payload["get"] = rc.GetParams
+	}
+	if rc.PostParams != nil {
+		payload["post"] = rc.PostParams
+	}
+	if rc.User != nil {
+		payload["user"] = rc.User
+	}
+	if q := rc.Query(); q != nil {
+		payload["query"] = q
+	}
+	if alreadyStored {
+		return func() {}
+	}
+	return func() { m.activeReqs.Delete(rc.ID) }
+}
+
 // handleHostRPC authenticates incoming synchronous RPC calls from isolated sandboxes, enforces
 // per-module OCap guards, and handles cross-sandbox interop (shortcodes, remote fns, hooks).
 func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
@@ -46,12 +85,23 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Re-attach the originating HTTP RequestContext so remote cross-sandbox hooks (e.g. wp_head)
+	// see the exact live WP_Query, current post, URL, and user!
+	reqCtx := r.Context()
+	if req.ReqID != "" {
+		if v, ok := m.activeReqs.Load(req.ReqID); ok {
+			if rc, ok2 := v.(*lifecycle.RequestContext); ok2 {
+				reqCtx = lifecycle.WithRequestContext(reqCtx, rc)
+			}
+		}
+	}
+
 	// Enforce per-module OCap Host RPC capability guards
 	if req.Op == "wp_mail" && !caller.Manifest.OCap.AllowMail {
 		writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: "ocap denied: module lacks allow_mail capability"})
 		return
 	}
-	if (req.Op == "update_option" || req.Op == "update_post_meta") && !caller.Manifest.OCap.AllowDBWrite {
+	if (req.Op == "update_option" || req.Op == "update_post_meta" || req.Op == "wpdb_insert" || req.Op == "wpdb_update" || req.Op == "wpdb_delete") && !caller.Manifest.OCap.AllowDBWrite {
 		writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: "ocap denied: module lacks allow_db_write capability"})
 		return
 	}
@@ -69,7 +119,7 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 				atts[k] = fmt.Sprint(v)
 			}
 		}
-		html, err := m.InvokeShortcode(r.Context(), tag, atts, inner)
+		html, err := m.InvokeShortcode(reqCtx, tag, atts, inner)
 		if err != nil {
 			writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: err.Error()})
 			return
@@ -84,7 +134,7 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 		if f, ok := req.Params["post_id"].(float64); ok {
 			postID = int64(f)
 		}
-		val, output, err := m.InvokeRemoteFn(r.Context(), fnName, args, postID)
+		val, output, err := m.InvokeRemoteFn(reqCtx, fnName, args, postID)
 		if err != nil {
 			writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: err.Error()})
 			return
@@ -96,19 +146,19 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 		tag := fmt.Sprint(req.Params["tag"])
 		val := req.Params["value"]
 		args, _ := req.Params["args"].([]any)
-		outVal := m.applyRemoteFilters(r.Context(), tag, val, args, caller.Manifest.Slug)
+		outVal := m.applyRemoteFilters(reqCtx, tag, val, args, caller.Manifest.Slug)
 		writeJSON(w, lifecycle.HostCallResponse{OK: true, Data: map[string]any{"value": outVal}})
 		return
 
 	case "do_remote_action":
 		tag := fmt.Sprint(req.Params["tag"])
 		args, _ := req.Params["args"].([]any)
-		outHTML := m.doRemoteAction(r.Context(), tag, args, caller.Manifest.Slug)
+		outHTML := m.doRemoteAction(reqCtx, tag, args, caller.Manifest.Slug)
 		writeJSON(w, lifecycle.HostCallResponse{OK: true, Data: map[string]any{"output": outHTML}})
 		return
 	}
 
-	writeJSON(w, m.engine.HandleHostCall(r.Context(), req))
+	writeJSON(w, m.engine.HandleHostCall(reqCtx, req))
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -180,15 +230,22 @@ func (m *SandboxManager) doRemoteAction(ctx context.Context, tag string, args []
 			continue
 		}
 		payload := m.basePayload("invoke_hook")
+		cleanup := m.attachRequestContext(ctx, payload)
 		payload["hook"] = tag
 		payload["callback_id"] = hr.callbackID
+		payload["is_action"] = true
 		payload["value"] = nil
 		payload["args"] = args
 		var out struct {
-			OK     bool   `json:"ok"`
-			Output string `json:"output"`
+			OK       bool                    `json:"ok"`
+			Output   string                  `json:"output"`
+			Redirect *lifecycle.RedirectInfo `json:"redirect,omitempty"`
 		}
 		_ = inst.call(ctx, payload, &out)
+		cleanup()
+		if out.Redirect != nil {
+			lifecycle.RequestContextFrom(ctx).SetRedirect(out.Redirect)
+		}
 		if out.OK && out.Output != "" {
 			buf.WriteString(out.Output)
 		}
@@ -206,17 +263,23 @@ func (m *SandboxManager) InvokeHook(ctx context.Context, hookName, callbackID st
 		return value, nil
 	}
 	payload := m.basePayload("invoke_hook")
+	cleanup := m.attachRequestContext(ctx, payload)
+	defer cleanup()
 	payload["hook"] = hookName
 	payload["callback_id"] = callbackID
 	payload["value"] = value
 	payload["args"] = args
 	var out struct {
-		OK    bool   `json:"ok"`
-		Value any    `json:"value"`
-		Error string `json:"error"`
+		OK       bool                    `json:"ok"`
+		Value    any                     `json:"value"`
+		Redirect *lifecycle.RedirectInfo `json:"redirect,omitempty"`
+		Error    string                  `json:"error"`
 	}
 	if err := inst.call(ctx, payload, &out); err != nil {
 		return value, err
+	}
+	if out.Redirect != nil {
+		lifecycle.RequestContextFrom(ctx).SetRedirect(out.Redirect)
 	}
 	if !out.OK {
 		return value, fmt.Errorf("sandbox hook %s: %s", hookName, out.Error)
@@ -248,6 +311,8 @@ func (m *SandboxManager) RenderTemplate(ctx context.Context, req lifecycle.Templ
 	inst.mu.RUnlock()
 
 	payload := m.basePayload("render_template")
+	cleanup := m.attachRequestContext(ctx, payload)
+	defer cleanup()
 	payload["template_rel"] = req.TemplateRel
 	payload["theme_slug"] = slug
 	payload["method"] = req.Method

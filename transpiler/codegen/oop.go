@@ -23,12 +23,22 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 		extendsClause = fmt.Sprintf(" extends ($ctx.getClass(%s) || class {})", jsStr(parentName))
 	}
 
+	type propDefault struct {
+		name string
+		expr string
+	}
 	var propNames []string
 	var propInits []string
+	var subPropDefaults []propDefault
 	var staticProps []string
 	var constDefs []string
 	var traitUses []string
 	var methods []astbridge.Node
+
+	clsScope := newScope()
+	clsScope.inClass = fullName
+	clsScope.parentCls = parentName
+	e.pushScope(clsScope)
 
 	for _, st := range asNodeSlice(n["stmts"]) {
 		switch st.Type() {
@@ -44,6 +54,10 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 				}
 				if isStatic {
 					staticProps = append(staticProps, fmt.Sprintf("  static %s: any = %s;", safePropIdent(pname), defExpr))
+				} else if parentName != "" {
+					// Subclass fields in JS run AFTER super() and would overwrite properties set by parent::__construct()!
+					// Defer initialization into constructor guarded by !hasOwnProperty to preserve PHP inheritance semantics.
+					subPropDefaults = append(subPropDefaults, propDefault{name: pname, expr: defExpr})
 				} else {
 					propInits = append(propInits, fmt.Sprintf("  %s: any = %s;", safePropIdent(pname), defExpr))
 				}
@@ -65,6 +79,7 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 			methods = append(methods, st)
 		}
 	}
+	e.popScope()
 
 	e.line("class %s%s {", jsCls, extendsClause)
 	e.indent++
@@ -81,16 +96,27 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 		e.buf.WriteString(strings.Repeat("  ", e.indent-1) + pi + "\n")
 	}
 
+	var subInitBuf strings.Builder
+	for _, spd := range subPropDefaults {
+		fmt.Fprintf(&subInitBuf, "      if (!Object.prototype.hasOwnProperty.call(this, %s)) { this[%s] = %s; }\n", jsStr(spd.name), jsStr(spd.name), spd.expr)
+	}
+	subInitCode := subInitBuf.String()
+
 	hasCtor := false
 	for _, m := range methods {
 		mName := extractName(m["name"])
 		if strings.EqualFold(mName, "__construct") {
 			hasCtor = true
 		}
-		e.emitClassMethod(m, fullName, parentName)
+		e.emitClassMethod(m, fullName, parentName, subInitCode)
 	}
 	if !hasCtor && parentName != "" {
-		e.line("constructor(...__args: any[]) { super(...__args); }")
+		e.line("constructor(...__args: any[]) {")
+		e.line("  super(...__args);")
+		if subInitCode != "" {
+			e.buf.WriteString(subInitCode)
+		}
+		e.line("}")
 	}
 	// Index signature helper so dynamic PHP properties ($this->foo = 1) satisfy strict TS
 	e.line("[key: string]: any;")
@@ -98,9 +124,9 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 	e.indent--
 	e.line("}")
 
-	// Apply any traits used by this class
+	// Apply any traits used by this class (both instance and static methods)
 	for _, tr := range traitUses {
-		e.line("Object.assign(%s.prototype, $ctx.getClass(%s) || {});", jsCls, jsStr(tr))
+		e.line("{ const __tr = $ctx.getClass(%s); if (__tr) { Object.assign(%s.prototype, __tr); Object.assign(%s, __tr); } }", jsStr(tr), jsCls, jsCls)
 	}
 
 	if !isAnon {
@@ -113,7 +139,7 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 	}
 }
 
-func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName string) {
+func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName, subInitCode string) {
 	mName := extractName(m["name"])
 	if mName == "" {
 		return
@@ -130,11 +156,13 @@ func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName string
 	mScope.parentCls = parentName
 	mScope.inMethod = mName
 	mScope.isStatic = isStatic
+	mScope.byRef = asBool(m["byRef"])
 
-	paramsSig, paramSetup := e.buildParams(asNodeSlice(m["params"]), mScope)
-
+	stmts := asNodeSlice(m["stmts"])
 	e.pushScope(mScope)
-	body := e.captureStmts(asNodeSlice(m["stmts"]))
+	paramsSig, paramSetup := e.buildParams(asNodeSlice(m["params"]), mScope)
+	collectRefVars(stmts, mScope)
+	body := e.captureStmts(stmts)
 	e.popScope()
 
 	var hoisted strings.Builder
@@ -145,13 +173,18 @@ func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName string
 		e.line("constructor(%s) {", paramsSig)
 		if parentName != "" {
 			e.line("  super();")
+			if subInitCode != "" {
+				e.buf.WriteString(subInitCode)
+			}
 		}
+		e.line("  const __this = this;")
 		e.buf.WriteString(paramSetup)
 		e.buf.WriteString(hoisted.String())
 		e.buf.WriteString(body)
 		e.line("}")
 		// Also expose __m___construct so parent::__construct() works cleanly
 		e.line("\"__m___construct\"(%s): any {", paramsSig)
+		e.line("  const __this = this;")
 		e.buf.WriteString(paramSetup)
 		e.buf.WriteString(hoisted.String())
 		e.buf.WriteString(body)
@@ -164,14 +197,15 @@ func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName string
 		prefix = "static "
 	}
 	e.line("%s%s(%s): any {", prefix, safeMethodIdent(mName), paramsSig)
+	e.line("  const __this = this;")
 	if mScope.isGenerator {
-		e.line("  const __yields = new PhpArray();")
+		e.line("  return new PhpGenerator((function*(this: any): Generator<[any, any], any, any> {")
 	}
 	e.buf.WriteString(paramSetup)
 	e.buf.WriteString(hoisted.String())
 	e.buf.WriteString(body)
 	if mScope.isGenerator {
-		e.line("  return __yields;")
+		e.line("  }).bind(__this));")
 	}
 	e.line("}")
 }
@@ -191,6 +225,7 @@ func (e *Emitter) emitTrait(n astbridge.Node) {
 		mScope := newScope()
 		mScope.inClass = fullName
 		mScope.inMethod = mName
+		mScope.inTrait = true
 		paramsSig, paramSetup := e.buildParams(asNodeSlice(st["params"]), mScope)
 		e.pushScope(mScope)
 		body := e.captureStmts(asNodeSlice(st["stmts"]))
@@ -198,6 +233,7 @@ func (e *Emitter) emitTrait(n astbridge.Node) {
 		var hoisted strings.Builder
 		e.writeHoistedVars(&hoisted, mScope, e.indent+1)
 		e.line("%s(%s): any {", safeMethodIdent(mName), paramsSig)
+		e.line("  const __this = this;")
 		e.buf.WriteString(paramSetup)
 		e.buf.WriteString(hoisted.String())
 		e.buf.WriteString(body)

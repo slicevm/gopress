@@ -49,6 +49,9 @@ export interface RegisteredRestRoute {
 export class HostBridge {
   cfg: HostConfig;
   optionCache: Map<string, string> = new Map();
+  decodedOptionCache: Map<string, any> = new Map();
+  pendingRedirect: { location: string; status: number; headers: Record<string, string> } | null = null;
+  pendingHeaders: Record<string, string> = {};
   hooks: Map<string, HookCallbackRecord[]> = new Map();
   callbacksById: Map<string, HookCallbackRecord> = new Map();
   shortcodes: Map<string, any> = new Map();
@@ -69,6 +72,7 @@ export class HostBridge {
   remoteShortcodes: Set<string> = new Set();
   moduleSlug = "site";
   currentSource = "slicevm:plugin";
+  reqId = "";
   private nextCbId = 1;
 
   constructor(cfg: HostConfig) {
@@ -77,6 +81,7 @@ export class HostBridge {
 
   seedOptions(opts: Record<string, string> | undefined): void {
     this.optionCache.clear();
+    this.decodedOptionCache.clear();
     if (!opts) return;
     for (const [k, v] of Object.entries(opts)) {
       this.optionCache.set(k, v);
@@ -93,7 +98,7 @@ export class HostBridge {
           "content-type": "application/json",
           "x-gopress-token": this.cfg.token,
         },
-        body: JSON.stringify({ op, params }),
+        body: JSON.stringify({ op, req_id: this.reqId || undefined, params }),
       });
       if (!res || !res._body) return null;
       const parsed = JSON.parse(res._body);

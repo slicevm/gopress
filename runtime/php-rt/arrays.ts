@@ -213,5 +213,200 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
       for (const [k, v] of entries) arr.set(k, v);
       return true;
     },
+    krsort: (arrRef) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      const entries = arr.entries().sort((a, b) => (String(a[0]) > String(b[0]) ? -1 : 1));
+      for (const k of arr.keys()) arr.unset(k);
+      for (const [k, v] of entries) arr.set(k, v);
+      return true;
+    },
+    asort: (arrRef) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      const entries = arr.entries().sort((a, b) => (phpStr(a[1]) < phpStr(b[1]) ? -1 : phpStr(a[1]) > phpStr(b[1]) ? 1 : 0));
+      for (const k of arr.keys()) arr.unset(k);
+      for (const [k, v] of entries) arr.set(k, v);
+      return true;
+    },
+    arsort: (arrRef) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      const entries = arr.entries().sort((a, b) => (phpStr(a[1]) > phpStr(b[1]) ? -1 : phpStr(a[1]) < phpStr(b[1]) ? 1 : 0));
+      for (const k of arr.keys()) arr.unset(k);
+      for (const [k, v] of entries) arr.set(k, v);
+      return true;
+    },
+    rsort: (arrRef) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      const vals = arr.values().sort((a, b) => (phpStr(a) > phpStr(b) ? -1 : phpStr(a) < phpStr(b) ? 1 : 0));
+      for (const k of arr.keys()) arr.unset(k);
+      for (const v of vals) arr.push(v);
+      return true;
+    },
+    usort: (arrRef, cb) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      const vals = arr.values().sort((a, b) => phpInt(callCallable(cb, [a, b])));
+      for (const k of arr.keys()) arr.unset(k);
+      for (const v of vals) arr.push(v);
+      return true;
+    },
+    uasort: (arrRef, cb) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      const entries = arr.entries().sort((a, b) => phpInt(callCallable(cb, [a[1], b[1]])));
+      for (const k of arr.keys()) arr.unset(k);
+      for (const [k, v] of entries) arr.set(k, v);
+      return true;
+    },
+    uksort: (arrRef, cb) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      const entries = arr.entries().sort((a, b) => phpInt(callCallable(cb, [a[0], b[0]])));
+      for (const k of arr.keys()) arr.unset(k);
+      for (const [k, v] of entries) arr.set(k, v);
+      return true;
+    },
+    array_replace: (...arrs) => {
+      const out = new PhpArray();
+      for (const raw of arrs) {
+        for (const [k, v] of PhpArray.from(deref(raw)).entries()) out.set(k, v);
+      }
+      return out;
+    },
+    array_replace_recursive: (...arrs) => {
+      const mergeRec = (base: PhpArray, next: PhpArray): PhpArray => {
+        const out = base.clone();
+        for (const [k, v] of next.entries()) {
+          const cur = out.get(k);
+          if (cur instanceof PhpArray && v instanceof PhpArray) out.set(k, mergeRec(cur, v));
+          else out.set(k, v);
+        }
+        return out;
+      };
+      let acc = new PhpArray();
+      for (const raw of arrs) acc = mergeRec(acc, PhpArray.from(deref(raw)));
+      return acc;
+    },
+    array_merge_recursive: (...arrs) => {
+      const out = new PhpArray();
+      for (const raw of arrs) {
+        for (const [k, v] of PhpArray.from(deref(raw)).entries()) {
+          if (typeof k === "number") out.push(v);
+          else if (out.has(k)) {
+            const cur = out.get(k);
+            if (cur instanceof PhpArray && v instanceof PhpArray) {
+              const merged = cur.clone();
+              for (const [ck, cv] of v.entries()) {
+                if (typeof ck === "number") merged.push(cv);
+                else merged.set(ck, cv);
+              }
+              out.set(k, merged);
+            } else {
+              out.set(k, PhpArray.from([cur, v]));
+            }
+          } else {
+            out.set(k, v);
+          }
+        }
+      }
+      return out;
+    },
+    array_reduce: (arr, cb, init = null) => {
+      let acc = init;
+      for (const v of PhpArray.from(deref(arr)).values()) acc = callCallable(cb, [acc, v]);
+      return acc;
+    },
+    array_walk: (arrRef, cb, userData?) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      for (const [k, v] of arr.entries()) {
+        if (userData !== undefined) callCallable(cb, [v, k, userData]);
+        else callCallable(cb, [v, k]);
+      }
+      return true;
+    },
+    array_key_first: (arr) => {
+      const ks = PhpArray.from(deref(arr)).keys();
+      return ks.length > 0 ? ks[0] : null;
+    },
+    array_key_last: (arr) => {
+      const ks = PhpArray.from(deref(arr)).keys();
+      return ks.length > 0 ? ks[ks.length - 1] : null;
+    },
+    array_is_list: (arr) => {
+      const ks = PhpArray.from(deref(arr)).keys();
+      for (let i = 0; i < ks.length; i++) if (ks[i] !== i) return false;
+      return true;
+    },
+    array_change_key_case: (arr, cs = 0) => {
+      const out = new PhpArray();
+      const upper = phpInt(cs) === 1;
+      for (const [k, v] of PhpArray.from(deref(arr)).entries()) {
+        out.set(typeof k === "string" ? (upper ? k.toUpperCase() : k.toLowerCase()) : k, v);
+      }
+      return out;
+    },
+    array_fill: (start, num, val) => {
+      const out = new PhpArray();
+      const st = phpInt(start);
+      const n = Math.max(0, phpInt(num));
+      for (let i = 0; i < n; i++) out.set(st + i, val);
+      return out;
+    },
+    array_fill_keys: (keys, val) => {
+      const out = new PhpArray();
+      for (const k of PhpArray.from(deref(keys)).values()) out.set(normalizePhpKey(k), val);
+      return out;
+    },
+    array_pad: (arr, size, val) => {
+      const entries = PhpArray.from(deref(arr)).entries();
+      const target = Math.abs(phpInt(size));
+      if (entries.length >= target) return PhpArray.from(deref(arr)).clone();
+      const padCount = target - entries.length;
+      const out = new PhpArray();
+      if (phpInt(size) < 0) {
+        for (let i = 0; i < padCount; i++) out.push(val);
+        for (const [k, v] of entries) typeof k === "number" ? out.push(v) : out.set(k, v);
+      } else {
+        for (const [k, v] of entries) typeof k === "number" ? out.push(v) : out.set(k, v);
+        for (let i = 0; i < padCount; i++) out.push(val);
+      }
+      return out;
+    },
+    array_chunk: (arr, len, preserve = false) => {
+      const entries = PhpArray.from(deref(arr)).entries();
+      const n = Math.max(1, phpInt(len));
+      const out = new PhpArray();
+      for (let i = 0; i < entries.length; i += n) {
+        const chunk = new PhpArray();
+        for (const [k, v] of entries.slice(i, i + n)) {
+          if (preserve) chunk.set(k, v);
+          else chunk.push(v);
+        }
+        out.push(chunk);
+      }
+      return out;
+    },
+    array_sum: (arr) => PhpArray.from(deref(arr)).values().reduce((acc, v) => acc + (Number(v) || 0), 0),
+    current: (arrRef) => {
+      const entries = PhpArray.from(deref(arrRef)).entries();
+      return entries.length > 0 ? entries[0][1] : false;
+    },
+    key: (arrRef) => {
+      const entries = PhpArray.from(deref(arrRef)).entries();
+      return entries.length > 0 ? entries[0][0] : null;
+    },
+    range: (start, end, step = 1) => {
+      const out = new PhpArray();
+      const s = phpInt(start);
+      const e = phpInt(end);
+      const st = Math.max(1, Math.abs(phpInt(step)));
+      if (s <= e) for (let i = s; i <= e; i += st) out.push(i);
+      else for (let i = s; i >= e; i -= st) out.push(i);
+      return out;
+    },
   };
 }

@@ -4,7 +4,7 @@
  * cache, cron, shortcode, REST, and capability-guarded HTTP/Mail APIs.
  */
 
-import { PhpArray, PhpContext, deref, phpBool, phpInt, phpStr } from "../php-rt/context.ts";
+import { PhpArray, PhpContext, PhpExitSignal, deref, phpBool, phpInt, phpStr } from "../php-rt/context.ts";
 import { HostBridge } from "./bridge.ts";
 import { installFormattingAPI } from "./formatting.ts";
 import { installPostsAPI } from "./posts.ts";
@@ -33,8 +33,17 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineClass("WP_Post", WP_Post);
 
   // Global $wpdb proxy (strict parameterized SQL via GoPress Core)
-  const wpdb = {
+  const wpdb: Record<string, any> = {
     prefix: "wp_",
+    base_prefix: "wp_",
+    blogid: 1,
+    insert_id: 0,
+    num_rows: 0,
+    rows_affected: 0,
+    last_error: "",
+    last_query: "",
+    charset: "utf8mb4",
+    collate: "utf8mb4_unicode_520_ci",
     posts: "wp_posts",
     postmeta: "wp_postmeta",
     options: "wp_options",
@@ -51,29 +60,86 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     },
     get_results(q: any, output = "OBJECT") {
       const { sql, args } = unwrapPrepared(q);
+      wpdb.last_query = sql;
       const rows = bridge.callHost("wpdb_query", { sql, args, mode: "results" }) ?? [];
+      wpdb.num_rows = Array.isArray(rows) ? rows.length : 0;
       if (output === "ARRAY_A") return PhpArray.from(rows.map((r: any) => PhpArray.from(r)));
+      if (output === "ARRAY_N") return PhpArray.from(rows.map((r: any) => PhpArray.from(Object.values(r ?? {}))));
+      if (output === "OBJECT_K") {
+        const out = new PhpArray();
+        for (const r of rows) {
+          const vals = Object.values(r ?? {});
+          if (vals.length > 0) out.set(vals[0] as any, r);
+        }
+        return out;
+      }
       return PhpArray.from(rows);
     },
     get_row(q: any, output = "OBJECT") {
       const { sql, args } = unwrapPrepared(q);
+      wpdb.last_query = sql;
       const row = bridge.callHost("wpdb_query", { sql, args, mode: "row" });
       if (!row) return null;
-      return output === "ARRAY_A" ? PhpArray.from(row) : row;
+      if (output === "ARRAY_A") return PhpArray.from(row);
+      if (output === "ARRAY_N") return PhpArray.from(Object.values(row));
+      return row;
+    },
+    get_col(q: any, x = 0) {
+      const { sql, args } = unwrapPrepared(q);
+      wpdb.last_query = sql;
+      const rows = bridge.callHost("wpdb_query", { sql, args, mode: "results" }) ?? [];
+      const idx = phpInt(x);
+      return PhpArray.from((Array.isArray(rows) ? rows : []).map((r: any) => Object.values(r ?? {})[idx] ?? null));
     },
     get_var(q: any) {
       const { sql, args } = unwrapPrepared(q);
+      wpdb.last_query = sql;
       return bridge.callHost("wpdb_query", { sql, args, mode: "var" });
     },
     query(q: any) {
       const { sql, args } = unwrapPrepared(q);
-      return bridge.callHost("wpdb_query", { sql, args, mode: "exec" }) ?? 0;
+      wpdb.last_query = sql;
+      const aff = bridge.callHost("wpdb_query", { sql, args, mode: "exec" }) ?? 0;
+      wpdb.rows_affected = Number(aff) || 0;
+      return wpdb.rows_affected;
+    },
+    insert(table: string, data: any) {
+      const plain = data instanceof PhpArray ? data.toPlain() : (data || {});
+      const id = bridge.callHost("wpdb_insert", { table: phpStr(table), data: plain });
+      if (id === null || id === undefined) return false;
+      wpdb.insert_id = Number(id) || 0;
+      return 1;
+    },
+    update(table: string, data: any, where: any) {
+      const plainData = data instanceof PhpArray ? data.toPlain() : (data || {});
+      const plainWhere = where instanceof PhpArray ? where.toPlain() : (where || {});
+      const aff = bridge.callHost("wpdb_update", { table: phpStr(table), data: plainData, where: plainWhere });
+      return aff === null || aff === undefined ? false : Number(aff);
+    },
+    delete(table: string, where: any) {
+      const plainWhere = where instanceof PhpArray ? where.toPlain() : (where || {});
+      const aff = bridge.callHost("wpdb_delete", { table: phpStr(table), where: plainWhere });
+      return aff === null || aff === undefined ? false : Number(aff);
     },
     esc_like(s: string) {
       return phpStr(s).replace(/([%_\\])/g, "\\$1");
     },
+    get_charset_collate() {
+      return "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci";
+    },
+    suppress_errors(_s = true) { return false; },
+    show_errors() { return false; },
+    hide_errors() { return false; },
   };
   ctx.setGlobal("wpdb", wpdb);
+
+  // WordPress standard shorthand return callbacks
+  ctx.defineFn("__return_true", () => true);
+  ctx.defineFn("__return_false", () => false);
+  ctx.defineFn("__return_zero", () => 0);
+  ctx.defineFn("__return_empty_array", () => new PhpArray());
+  ctx.defineFn("__return_empty_string", () => "");
+  ctx.defineFn("__return_null", () => null);
 
   // Hooks API (Local + O(1) Cross-Sandbox Bridge)
   const addHook = (tag: string, cb: any, priority = 10, acceptedArgs = 1) => {
@@ -82,8 +148,23 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   };
   ctx.defineFn("add_filter", addHook);
   ctx.defineFn("add_action", addHook);
-  ctx.defineFn("has_filter", (tag: string) => (bridge.hooks.get(phpStr(tag))?.length ?? 0) > 0);
-  ctx.defineFn("has_action", (tag: string) => (bridge.hooks.get(phpStr(tag))?.length ?? 0) > 0);
+  const matchCb = (a: any, b: any): boolean => {
+    if (a === b) return true;
+    if (a instanceof PhpArray && b instanceof PhpArray) {
+      return a.get(0) === b.get(0) && phpStr(a.get(1)) === phpStr(b.get(1));
+    }
+    if (typeof a === "string" && typeof b === "string") return a.toLowerCase() === b.toLowerCase();
+    return false;
+  };
+  const hasHook = (tag: string, cb: any = false) => {
+    const list = bridge.hooks.get(phpStr(tag));
+    if (!list || list.length === 0) return false;
+    if (cb === false || cb === undefined || cb === null) return true;
+    const found = list.find((r) => matchCb(r.cb, cb));
+    return found ? found.priority : false;
+  };
+  ctx.defineFn("has_filter", hasHook);
+  ctx.defineFn("has_action", hasHook);
   ctx.defineFn("did_action", (tag: string) => bridge.didActionCounts.get(phpStr(tag)) ?? 0);
   ctx.defineFn("current_filter", () => bridge.filterStack[bridge.filterStack.length - 1] ?? "");
   ctx.defineFn("doing_filter", (tag?: string) => (tag ? bridge.filterStack.includes(phpStr(tag)) : bridge.filterStack.length > 0));
@@ -92,12 +173,32 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     const list = bridge.hooks.get(phpStr(tag));
     if (!list) return false;
     const prio = phpInt(priority) || 10;
-    const idx = list.findIndex((r) => r.priority === prio && (r.cb === cb || String(r.cb) === String(cb)));
+    const idx = list.findIndex((r) => r.priority === prio && (matchCb(r.cb, cb) || String(r.cb) === String(cb)));
     if (idx < 0) return false;
     list.splice(idx, 1);
     return true;
   });
   ctx.defineFn("remove_action", (tag: string, cb: any, priority = 10) => ctx.callFn("remove_filter", [tag, cb, priority]));
+  ctx.defineFn("remove_all_filters", (tag: string, priority?: any) => {
+    const t = phpStr(tag);
+    if (priority === undefined || priority === false) {
+      bridge.hooks.delete(t);
+    } else {
+      const list = bridge.hooks.get(t);
+      if (list) bridge.hooks.set(t, list.filter((r) => r.priority !== phpInt(priority)));
+    }
+    return true;
+  });
+  ctx.defineFn("remove_all_actions", (tag: string, priority?: any) => ctx.callFn("remove_all_filters", [tag, priority]));
+  ctx.defineFn("did_filter", (tag: string) => bridge.didActionCounts.get(phpStr(tag)) ?? 0);
+  ctx.defineFn("apply_filters_ref_array", (tag: string, args: any) => {
+    const list = PhpArray.from(deref(args)).values();
+    return ctx.callFn("apply_filters", [tag, ...list]);
+  });
+  ctx.defineFn("do_action_ref_array", (tag: string, args: any) => {
+    const list = PhpArray.from(deref(args)).values();
+    return ctx.callFn("do_action", [tag, ...list]);
+  });
 
   ctx.defineFn("apply_filters", (tag: string, value: any, ...args: any[]) => {
     const t = phpStr(tag);
@@ -160,23 +261,53 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   });
 
   // Options, Transients, Object Cache & Native Go WP-Cron
+  const toPhpRecursive = (v: any): any => {
+    if (v === null || v === undefined || typeof v !== "object") return v;
+    if (v instanceof PhpArray) return v;
+    if (Array.isArray(v)) {
+      const out = new PhpArray();
+      for (const item of v) out.push(toPhpRecursive(item));
+      return out;
+    }
+    const out = new PhpArray();
+    for (const [k, val] of Object.entries(v)) out.set(k, toPhpRecursive(val));
+    return out;
+  };
+  const looksSerialized = (v: any): boolean =>
+    typeof v === "string" && (v === "N;" || /^[aObisd]:\d+:/.test(v) || /^[bid]:[^;]+;$/.test(v));
+
   ctx.defineFn("get_option", (name: string, def: any = false) => {
     const k = phpStr(name);
-    if (bridge.optionCache.has(k)) return bridge.optionCache.get(k);
-    const res = bridge.callHost("get_option", { name: k, default: def });
-    return res === null || res === undefined ? def : res;
+    if (bridge.decodedOptionCache.has(k)) {
+      const cached = bridge.decodedOptionCache.get(k);
+      return cached instanceof PhpArray ? cached.clone() : cached;
+    }
+    if (bridge.optionCache.has(k)) {
+      const raw = bridge.optionCache.get(k)!;
+      if (!looksSerialized(raw)) return raw;
+    }
+    const res = bridge.callHost("get_option", { name: k, default: null });
+    if (res === null || res === undefined) return def;
+    const wrapped = typeof res === "object" ? toPhpRecursive(res) : res;
+    bridge.decodedOptionCache.set(k, wrapped);
+    return wrapped instanceof PhpArray ? wrapped.clone() : wrapped;
   });
   ctx.defineFn("update_option", (name: string, val: any) => {
     const k = phpStr(name);
-    bridge.optionCache.set(k, phpStr(val));
+    bridge.optionCache.delete(k);
+    bridge.decodedOptionCache.set(k, val instanceof PhpArray ? val.clone() : val);
     return Boolean(bridge.callHost("update_option", { name: k, value: val instanceof PhpArray ? val.toPlain() : val }));
   });
   ctx.defineFn("add_option", (name: string, val: any) => ctx.callFn("update_option", [name, val]));
   ctx.defineFn("delete_option", (name: string) => {
     const k = phpStr(name);
     bridge.optionCache.delete(k);
+    bridge.decodedOptionCache.delete(k);
     return Boolean(bridge.callHost("delete_option", { name: k }));
   });
+  ctx.defineFn("get_site_option", (name: string, def: any = false) => ctx.callFn("get_option", [name, def]));
+  ctx.defineFn("get_network_option", (_netId: any, name: string, def: any = false) => ctx.callFn("get_option", [name, def]));
+  ctx.defineFn("wp_using_ext_object_cache", () => true);
   ctx.defineFn("get_transient", (k: string) => bridge.callHost("get_transient", { key: phpStr(k) }) ?? false);
   ctx.defineFn("set_transient", (k: string, v: any, exp = 0) => Boolean(bridge.callHost("set_transient", { key: phpStr(k), value: v instanceof PhpArray ? v.toPlain() : v, expiration: phpInt(exp) })));
   ctx.defineFn("delete_transient", (k: string) => Boolean(bridge.callHost("delete_transient", { key: phpStr(k) })));
@@ -303,13 +434,89 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     });
     return true;
   });
+  class WP_REST_Server_RT {
+    static READABLE = "GET";
+    static CREATABLE = "POST";
+    static EDITABLE = "POST, PUT, PATCH";
+    static DELETABLE = "DELETE";
+    static ALLMETHODS = "GET, POST, PUT, PATCH, DELETE";
+  }
+  class WP_REST_Response_RT {
+    data: any;
+    status: number;
+    headers: PhpArray = new PhpArray();
+    constructor(data: any = null, status = 200, headers: any = new PhpArray()) {
+      this.data = data;
+      this.status = phpInt(status) || 200;
+      this.headers = PhpArray.from(deref(headers));
+    }
+    get_data() { return this.data; }
+    set_data(d: any) { this.data = d; }
+    get_status() { return this.status; }
+    set_status(s: any) { this.status = phpInt(s) || 200; }
+    header(k: string, v: string) { this.headers.set(phpStr(k), phpStr(v)); }
+  }
+  ctx.defineClass("WP_REST_Server", WP_REST_Server_RT);
+  ctx.defineClass("WP_REST_Response", WP_REST_Response_RT);
+  ctx.defineClass("WP_REST_Request", class WP_REST_Request_RT { [key: string]: any; });
+  ctx.defineFn("rest_ensure_response", (resp: any) =>
+    resp instanceof WP_REST_Response_RT || resp instanceof WP_Error ? resp : new WP_REST_Response_RT(resp)
+  );
   ctx.defineFn("register_rest_route", (ns: string, route: string, args: any) => {
     const a = PhpArray.from(deref(args));
-    const rawMethods = a.get("methods") ?? "GET";
-    const methods = rawMethods instanceof PhpArray ? rawMethods.values().map(phpStr) : phpStr(rawMethods).split(",").map((m) => m.trim());
-    const cbId = bridge.registerRestRoute(phpStr(ns), phpStr(route), methods, a.get("callback"));
-    bridge.callHost("register_rest_route", { namespace: phpStr(ns), route: phpStr(route), methods, callback_id: cbId });
+    const configs: PhpArray[] = a.has("callback") ? [a] : a.values().map((v) => PhpArray.from(deref(v))).filter((c) => c.has("callback"));
+    for (const cfg of configs) {
+      const rawMethods = cfg.get("methods") ?? "GET";
+      const methods = rawMethods instanceof PhpArray
+        ? rawMethods.values().map(phpStr)
+        : phpStr(rawMethods).split(",").map((m) => m.trim()).filter(Boolean);
+      const cbId = bridge.registerRestRoute(phpStr(ns), phpStr(route), methods, cfg.get("callback"));
+      bridge.callHost("register_rest_route", { namespace: phpStr(ns), route: phpStr(route), methods, callback_id: cbId });
+    }
     return true;
+  });
+
+  // HTTP Redirects, Status Headers & JSON Responses
+  const doRedirect = (location: string, status = 302, xRedirectBy: any = "WordPress") => {
+    let loc = phpStr(location);
+    let st = phpInt(status) || 302;
+    loc = phpStr(ctx.callFn("apply_filters", ["wp_redirect", loc, st]));
+    st = phpInt(ctx.callFn("apply_filters", ["wp_redirect_status", st, loc])) || st;
+    if (!loc) return false;
+    const by = ctx.callFn("apply_filters", ["x_redirect_by", xRedirectBy, st, loc]);
+    const hdrs: Record<string, string> = { ...bridge.pendingHeaders, Location: loc };
+    if (by && typeof by === "string") hdrs["X-Redirect-By"] = by;
+    bridge.pendingRedirect = { location: loc, status: st, headers: hdrs };
+    return true;
+  };
+  ctx.defineFn("wp_redirect", doRedirect);
+  ctx.defineFn("wp_safe_redirect", doRedirect);
+  ctx.defineFn("status_header", (code: any) => { ctx.responseStatusCode = phpInt(code) || 200; });
+  ctx.defineFn("nocache_headers", () => {
+    bridge.pendingHeaders["Cache-Control"] = "no-cache, must-revalidate, max-age=0";
+  });
+  ctx.defineFn("wp_die", (msg: any = "", _title = "", args?: any) => {
+    if (msg) ctx.echo(phpStr(msg));
+    if (args instanceof PhpArray && args.has("response")) {
+      ctx.responseStatusCode = phpInt(args.get("response")) || 500;
+    }
+    throw new PhpExitSignal(0);
+  });
+  ctx.defineFn("wp_send_json", (resp: any, statusCode?: any) => {
+    if (statusCode) ctx.responseStatusCode = phpInt(statusCode) || 200;
+    bridge.pendingHeaders["Content-Type"] = "application/json; charset=UTF-8";
+    ctx.echo(ctx.callFn("wp_json_encode", [resp]));
+    throw new PhpExitSignal(0);
+  });
+  ctx.defineFn("wp_send_json_success", (data?: any, statusCode?: any) => {
+    const out = new PhpArray([["success", true]]);
+    if (data !== undefined) out.set("data", data);
+    ctx.callFn("wp_send_json", [out, statusCode]);
+  });
+  ctx.defineFn("wp_send_json_error", (data?: any, statusCode?: any) => {
+    const out = new PhpArray([["success", false]]);
+    if (data !== undefined) out.set("data", data);
+    ctx.callFn("wp_send_json", [out, statusCode]);
   });
 
   // Guarded Outbound HTTP, Mail & Nonces

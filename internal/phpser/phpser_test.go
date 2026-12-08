@@ -91,3 +91,28 @@ func TestSerializationSafeURLReplace(t *testing.T) {
 		t.Fatalf("unexpected replaced values: home=%v logo=%v", home, logo)
 	}
 }
+
+func TestOrderedMapMarshalJSON(t *testing.T) {
+	m := NewOrderedMap()
+	m.Set("database", "4.2")
+	m.Set("og_tags", int64(1))
+	raw, err := m.MarshalJSON()
+	if err != nil {
+		t.Fatalf("MarshalJSON: %v", err)
+	}
+	want := `{"database":"4.2","og_tags":1}`
+	if string(raw) != want {
+		t.Fatalf("OrderedMap MarshalJSON mismatch:\nwant: %s\ngot:  %s", want, string(raw))
+	}
+
+	list := NewOrderedMap()
+	list.Set(int64(0), "a")
+	list.Set(int64(1), "b")
+	rawList, err := list.MarshalJSON()
+	if err != nil {
+		t.Fatalf("MarshalJSON list: %v", err)
+	}
+	if string(rawList) != `["a","b"]` {
+		t.Fatalf("expected JSON array, got %s", string(rawList))
+	}
+}

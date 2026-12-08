@@ -185,6 +185,43 @@ func flattenQuery(r *http.Request) map[string]string {
 	return out
 }
 
+func flattenHeaders(r *http.Request) map[string]string {
+	out := make(map[string]string, len(r.Header)+1)
+	if r.Host != "" {
+		out["host"] = r.Host
+	}
+	for k, vals := range r.Header {
+		if len(vals) > 0 {
+			out[strings.ToLower(k)] = vals[0]
+		}
+	}
+	return out
+}
+
+func flattenCookies(r *http.Request) map[string]string {
+	out := make(map[string]string)
+	for _, c := range r.Cookies() {
+		out[c.Name] = c.Value
+	}
+	return out
+}
+
+func writeRedirectResponse(w http.ResponseWriter, redir *RedirectInfo) {
+	status := redir.Status
+	if status < 300 || status >= 400 {
+		status = http.StatusFound
+	}
+	for k, v := range redir.Headers {
+		if k != "" && v != "" {
+			w.Header().Set(k, v)
+		}
+	}
+	if redir.Location != "" {
+		w.Header().Set("Location", redir.Location)
+	}
+	w.WriteHeader(status)
+}
+
 type statusWriter struct {
 	http.ResponseWriter
 	status int

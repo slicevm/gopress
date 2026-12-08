@@ -94,7 +94,69 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   ctx.defineFn("maybe_unserialize", (v: any) => v);
   ctx.defineFn("maybe_serialize", (v: any) => (typeof v === "string" ? v : JSON.stringify(v instanceof PhpArray ? v.toPlain() : v)));
   ctx.defineFn("is_serialized", (v: any) => typeof v === "string" && /^[aObisd]:\d+:/.test(v));
-  ctx.defineFn("wp_strip_all_tags", (s: any) => phpStr(s).replace(/<[^>]*>/g, "").trim());
+  ctx.defineFn("wp_strip_all_tags", (s: any, removeBreaks = false) => {
+    let out = phpStr(s).replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, "").replace(/<[^>]*>/g, "");
+    if (removeBreaks) out = out.replace(/[\r\n\t ]+/g, " ");
+    return out.trim();
+  });
+  ctx.defineFn("wp_specialchars_decode", (s: any) =>
+    phpStr(s).replace(/&quot;/g, '"').replace(/&#039;|&#x27;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+  );
+  ctx.defineFn("wp_parse_str", (s: any, outRef?: any) => ctx.callFn("parse_str", [s, outRef]));
+  ctx.defineFn("wp_http_validate_url", (u: any) => {
+    try {
+      const parsed = new URL(phpStr(u).trim());
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString() : false;
+    } catch { return false; }
+  });
+  ctx.defineFn("remove_accents", (s: any) => phpStr(s).normalize("NFD").replace(/[\u0300-\u036f]/g, ""));
+  ctx.defineFn("ent2ncr", (s: any) => phpStr(s));
+  ctx.defineFn("convert_chars", (s: any) => phpStr(s));
+  ctx.defineFn("capital_P_dangit", (s: any) => phpStr(s));
+  ctx.defineFn("sanitize_option", (_opt: any, val: any) => val);
+  ctx.defineFn("wp_list_filter", (list: any, args: any = new PhpArray(), operator = "AND") => {
+    const out = new PhpArray();
+    const conds = PhpArray.from(deref(args)).entries();
+    const op = phpStr(operator).toUpperCase();
+    for (const [k, item] of PhpArray.from(deref(list)).entries()) {
+      let matched = 0;
+      for (const [ck, cv] of conds) {
+        const iv = item instanceof PhpArray ? item.get(ck) : item?.[ck];
+        if (iv == cv) matched++;
+      }
+      const keep = op === "OR" ? matched > 0 : op === "NOT" ? matched === 0 : matched === conds.length;
+      if (keep) out.set(k, item);
+    }
+    return out;
+  });
+  ctx.defineFn("wp_filter_object_list", (list: any, args: any = new PhpArray(), operator = "AND", field?: string) => {
+    const filtered = ctx.callFn("wp_list_filter", [list, args, operator]);
+    return field ? ctx.callFn("wp_list_pluck", [filtered, field]) : filtered;
+  });
+  ctx.defineFn("mysql2date", (fmt: string, dateStr: string) => {
+    const raw = phpStr(dateStr);
+    if (!raw || raw.startsWith("0000-00-00")) return false;
+    const d = new Date(raw.replace(" ", "T") + (raw.includes("T") || raw.endsWith("Z") ? "" : "Z"));
+    if (Number.isNaN(d.getTime())) return false;
+    const f = phpStr(fmt);
+    if (f === "U" || f === "G") return Math.floor(d.getTime() / 1000);
+    if (f === "c") return d.toISOString().replace(/\.\d{3}Z$/, "+00:00");
+    return ctx.callFn("gmdate", [f, Math.floor(d.getTime() / 1000)]);
+  });
+  ctx.defineFn("wp_date", (fmt: string, ts?: any) => ctx.callFn("gmdate", ts !== undefined ? [fmt, ts] : [fmt]));
+  ctx.defineFn("current_time", (type: string, gmt = 0) => {
+    const t = phpStr(type);
+    if (t === "timestamp" || t === "U") return Math.floor(Date.now() / 1000);
+    if (t === "mysql") return ctx.callFn(gmt ? "gmdate" : "date", ["Y-m-d H:i:s"]);
+    return ctx.callFn(gmt ? "gmdate" : "date", [t]);
+  });
+  ctx.defineFn("wp_timezone_string", () => phpStr(ctx.callFn("get_option", ["timezone_string", "UTC"])) || "UTC");
+  ctx.defineFn("wp_timezone", () => {
+    const TzCls = ctx.getClass("DateTimeZone");
+    return TzCls ? new TzCls(ctx.callFn("wp_timezone_string")) : { getName: () => "UTC" };
+  });
+  ctx.defineFn("wp_get_environment_type", () => "production");
+  ctx.defineFn("wp_is_mobile", () => false);
   ctx.defineFn("sanitize_text_field", (s: any) => phpStr(s).replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim());
   ctx.defineFn("sanitize_title", (s: any) =>
     phpStr(s).toLowerCase().trim().replace(/[\s_]+/g, "-").replace(/[^a-z0-9-]/g, "").replace(/-+/g, "-").replace(/^-|-$/g, "")
@@ -106,7 +168,13 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   ctx.defineFn("is_wp_error", (v: any) => deref(v) instanceof WP_Error);
   ctx.defineFn("trailingslashit", (s: any) => phpStr(s).replace(/\/+$/, "") + "/");
   ctx.defineFn("untrailingslashit", (s: any) => phpStr(s).replace(/\/+$/, ""));
-  ctx.defineFn("wp_json_encode", (v: any) => ctx.callFn("json_encode", [v]));
+  ctx.defineFn("wp_json_encode", (v: any, flags = 0) => {
+    let s = phpStr(ctx.callFn("json_encode", [v]));
+    const f = phpInt(flags);
+    if (f & 1) s = s.replace(/</g, "\\u003C").replace(/>/g, "\\u003E");
+    if (f & 2) s = s.replace(/&/g, "\\u0026");
+    return s;
+  });
   ctx.defineFn("wptexturize", (s: any) => phpStr(s).replace(/---/g, "&#8212;").replace(/--/g, "&#8211;").replace(/\.\.\./g, "&#8230;"));
   ctx.defineFn("wpautop", (s: any) => {
     const txt = phpStr(s).trim();
@@ -147,10 +215,28 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   ctx.defineFn("determine_locale", () => "en_US");
 
   // Site URLs, Paths & Bloginfo
-  ctx.defineFn("home_url", (path = "") => `${bridge.cfg.homeUrl}/${phpStr(path).replace(/^\/+/, "")}`);
-  ctx.defineFn("site_url", (path = "") => `${bridge.cfg.siteUrl}/${phpStr(path).replace(/^\/+/, "")}`);
+  ctx.defineFn("home_url", (path = "") => {
+    const p = phpStr(path).replace(/^\/+/, "");
+    return p ? `${bridge.cfg.homeUrl}/${p}` : bridge.cfg.homeUrl;
+  });
+  ctx.defineFn("get_home_url", (_blogId?: any, path = "") => ctx.callFn("home_url", [path]));
+  ctx.defineFn("network_home_url", (path = "") => ctx.callFn("home_url", [path]));
+  ctx.defineFn("site_url", (path = "") => {
+    const p = phpStr(path).replace(/^\/+/, "");
+    return p ? `${bridge.cfg.siteUrl}/${p}` : bridge.cfg.siteUrl;
+  });
+  ctx.defineFn("get_site_url", (_blogId?: any, path = "") => ctx.callFn("site_url", [path]));
+  ctx.defineFn("network_site_url", (path = "") => ctx.callFn("site_url", [path]));
   ctx.defineFn("admin_url", (path = "") => `${bridge.cfg.siteUrl}/wp-admin/${phpStr(path).replace(/^\/+/, "")}`);
+  ctx.defineFn("get_admin_url", (_blogId?: any, path = "") => ctx.callFn("admin_url", [path]));
   ctx.defineFn("rest_url", (path = "") => `${bridge.cfg.siteUrl}/wp-json/${phpStr(path).replace(/^\/+/, "")}`);
+  ctx.defineFn("get_rest_url", (_blogId?: any, path = "") => ctx.callFn("rest_url", [path]));
+  ctx.defineFn("user_trailingslashit", (s: any) => {
+    const str = phpStr(s);
+    const struct = phpStr(ctx.callFn("get_option", ["permalink_structure", "/%year%/%monthnum%/%postname%/"]));
+    return struct.endsWith("/") ? str.replace(/\/+$/, "") + "/" : str.replace(/\/+$/, "");
+  });
+  ctx.defineFn("wp_make_link_relative", (link: any) => phpStr(link).replace(/^https?:\/\/[^/]+/i, ""));
   ctx.defineFn("get_template_directory", () => `themes/${state.parentThemeSlug || state.themeSlug}`);
   ctx.defineFn("get_stylesheet_directory", () => `themes/${state.themeSlug}`);
   ctx.defineFn("get_template_directory_uri", () => `${bridge.cfg.siteUrl}/wp-content/themes/${state.parentThemeSlug || state.themeSlug}`);
@@ -182,7 +268,10 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
       case "description": return phpStr(ctx.callFn("get_option", ["blogdescription", ""]));
       case "charset": return "UTF-8";
       case "language": return "en-US";
+      case "html_type": return "text/html";
       case "url": case "wpurl": return bridge.cfg.homeUrl;
+      case "rss2_url": case "rdf_url": case "rss_url": case "atom_url": return `${bridge.cfg.homeUrl}/feed/`;
+      case "pingback_url": return `${bridge.cfg.siteUrl}/xmlrpc.php`;
       case "version": return "7.1.5";
       default: return phpStr(ctx.callFn("get_option", ["blogname", "GoPress"]));
     }

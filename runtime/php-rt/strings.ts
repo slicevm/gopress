@@ -41,6 +41,100 @@ export function buildStringStdlib(): Record<string, (...args: any[]) => any> {
   return {
     strlen: (s) => phpStr(s).length,
     mb_strlen: (s) => Array.from(phpStr(s)).length,
+    mb_strtolower: (s) => phpStr(s).toLowerCase(),
+    mb_strtoupper: (s) => phpStr(s).toUpperCase(),
+    mb_substr: (s, start, len?) => {
+      const chars = Array.from(phpStr(s));
+      let st = phpInt(start);
+      if (st < 0) st = Math.max(0, chars.length + st);
+      if (len === undefined || len === null) return chars.slice(st).join("");
+      const ln = phpInt(len);
+      return (ln < 0 ? chars.slice(st, Math.max(st, chars.length + ln)) : chars.slice(st, st + ln)).join("");
+    },
+    mb_strpos: (hay, needle, offset = 0) => {
+      const idx = phpStr(hay).indexOf(phpStr(needle), phpInt(offset));
+      return idx === -1 ? false : idx;
+    },
+    mb_stripos: (hay, needle, offset = 0) => {
+      const idx = phpStr(hay).toLowerCase().indexOf(phpStr(needle).toLowerCase(), phpInt(offset));
+      return idx === -1 ? false : idx;
+    },
+    mb_strrpos: (hay, needle) => {
+      const idx = phpStr(hay).lastIndexOf(phpStr(needle));
+      return idx === -1 ? false : idx;
+    },
+    strncmp: (a, b, len) => {
+      const n = Math.max(0, phpInt(len));
+      const sa = phpStr(a).slice(0, n);
+      const sb = phpStr(b).slice(0, n);
+      return sa === sb ? 0 : sa < sb ? -1 : 1;
+    },
+    strncasecmp: (a, b, len) => {
+      const n = Math.max(0, phpInt(len));
+      const sa = phpStr(a).slice(0, n).toLowerCase();
+      const sb = phpStr(b).slice(0, n).toLowerCase();
+      return sa === sb ? 0 : sa < sb ? -1 : 1;
+    },
+    strcmp: (a, b) => {
+      const sa = phpStr(a);
+      const sb = phpStr(b);
+      return sa === sb ? 0 : sa < sb ? -1 : 1;
+    },
+    strcasecmp: (a, b) => {
+      const sa = phpStr(a).toLowerCase();
+      const sb = phpStr(b).toLowerCase();
+      return sa === sb ? 0 : sa < sb ? -1 : 1;
+    },
+    substr_count: (hay, needle) => {
+      const n = phpStr(needle);
+      if (!n) return 0;
+      return phpStr(hay).split(n).length - 1;
+    },
+    substr_replace: (str, rep, start, len?) => {
+      const s = phpStr(str);
+      let st = phpInt(start);
+      if (st < 0) st = Math.max(0, s.length + st);
+      let end = s.length;
+      if (len !== undefined && len !== null) {
+        const ln = phpInt(len);
+        end = ln < 0 ? Math.max(st, s.length + ln) : st + ln;
+      }
+      return s.slice(0, st) + phpStr(rep) + s.slice(end);
+    },
+    str_split: (s, len = 1) => {
+      const str = phpStr(s);
+      const n = Math.max(1, phpInt(len));
+      const out: string[] = [];
+      for (let i = 0; i < str.length; i += n) out.push(str.slice(i, i + n));
+      return PhpArray.from(out.length ? out : [""]);
+    },
+    chr: (code) => String.fromCharCode(phpInt(code) & 0xff),
+    ord: (s) => {
+      const str = phpStr(s);
+      return str.length > 0 ? str.charCodeAt(0) : 0;
+    },
+    number_format: (num, dec = 0, decPt = ".", thouSep = ",") => {
+      const n = Number(deref(num)) || 0;
+      const d = Math.max(0, phpInt(dec));
+      const parts = n.toFixed(d).split(".");
+      parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, phpStr(thouSep));
+      return parts.length > 1 ? parts[0] + phpStr(decPt) + parts[1] : parts[0];
+    },
+    parse_str: (str, outRef?) => {
+      const res = new PhpArray();
+      const raw = phpStr(str).replace(/^\?/, "");
+      if (raw) {
+        for (const pair of raw.split("&")) {
+          if (!pair) continue;
+          const eq = pair.indexOf("=");
+          const k = decodeURIComponent((eq >= 0 ? pair.slice(0, eq) : pair).replace(/\+/g, " "));
+          const v = eq >= 0 ? decodeURIComponent(pair.slice(eq + 1).replace(/\+/g, " ")) : "";
+          res.set(k, v);
+        }
+      }
+      if (outRef && typeof outRef === "object" && "value" in outRef) outRef.value = res;
+      return res;
+    },
     substr: (s, start, len?) => {
       const str = phpStr(s);
       let st = phpInt(start);

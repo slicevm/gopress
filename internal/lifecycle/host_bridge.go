@@ -16,6 +16,7 @@ import (
 // HostCallRequest represents a generic WordPress Core RPC invoked by a SliceVM plugin/theme isolate.
 type HostCallRequest struct {
 	Op     string         `json:"op"`
+	ReqID  string         `json:"req_id,omitempty"`
 	Params map[string]any `json:"params"`
 }
 
@@ -293,6 +294,34 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 			rows, err := e.WPDB.GetResults(ctx, sqlStr, args...)
 			return wrapResp(rows, err)
 		}
+
+	case "wpdb_insert":
+		tbl := strArg(p, "table")
+		if !strings.HasPrefix(tbl, e.WPDB.Prefix()) {
+			return HostCallResponse{OK: false, Error: "invalid table prefix"}
+		}
+		data, _ := p["data"].(map[string]any)
+		id, err := e.WPDB.Insert(ctx, tbl, data)
+		return wrapResp(id, err)
+
+	case "wpdb_update":
+		tbl := strArg(p, "table")
+		if !strings.HasPrefix(tbl, e.WPDB.Prefix()) {
+			return HostCallResponse{OK: false, Error: "invalid table prefix"}
+		}
+		data, _ := p["data"].(map[string]any)
+		where, _ := p["where"].(map[string]any)
+		aff, err := e.WPDB.Update(ctx, tbl, data, where)
+		return wrapResp(aff, err)
+
+	case "wpdb_delete":
+		tbl := strArg(p, "table")
+		if !strings.HasPrefix(tbl, e.WPDB.Prefix()) {
+			return HostCallResponse{OK: false, Error: "invalid table prefix"}
+		}
+		where, _ := p["where"].(map[string]any)
+		aff, err := e.WPDB.Delete(ctx, tbl, where)
+		return wrapResp(aff, err)
 
 	case "wp_remote_request":
 		method := strings.ToUpper(strArg(p, "method"))

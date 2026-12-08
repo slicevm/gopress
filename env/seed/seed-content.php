@@ -204,4 +204,39 @@ if (!$about_page) {
     ]);
 }
 
-echo "Seeded posts, pages, ACF fields, and CF7 form #$cf7_id successfully.\n";
+// 7. The SEO Framework (autodescription) custom post SEO meta on welcome-to-gopress
+$welcome_post = get_page_by_path('welcome-to-gopress', OBJECT, 'post');
+if ($welcome_post) {
+    update_post_meta($welcome_post->ID, '_genesis_description', 'GoPress executes WordPress in Go with capability-sandboxed SliceVM isolates and Valkey caching.');
+}
+
+// 8. Redirection custom DB table rules (exact 301 + regex 302)
+if (class_exists('Red_Item')) {
+    global $wpdb;
+    $existing_legacy = $wpdb->get_var($wpdb->prepare("SELECT id FROM {$wpdb->prefix}redirection_items WHERE url = %s LIMIT 1", '/legacy-welcome/'));
+    if (!$existing_legacy) {
+        Red_Item::create([
+            'url'         => '/legacy-welcome/',
+            'action_data' => ['url' => '/2026/12/welcome-to-gopress/'],
+            'regex'       => false,
+            'group_id'    => 1,
+            'match_type'  => 'url',
+            'action_type' => 'url',
+            'action_code' => 301,
+        ]);
+    }
+    $existing_regex = $wpdb->get_var($wpdb->prepare("SELECT id FROM {$wpdb->prefix}redirection_items WHERE url = %s LIMIT 1", '^/docs/([a-z0-9-]+)/?$'));
+    if (!$existing_regex) {
+        Red_Item::create([
+            'url'         => '^/docs/([a-z0-9-]+)/?$',
+            'action_data' => ['url' => '/category/$1/'],
+            'regex'       => true,
+            'group_id'    => 1,
+            'match_type'  => 'url',
+            'action_type' => 'url',
+            'action_code' => 302,
+        ]);
+    }
+}
+
+echo "Seeded posts, pages, ACF fields, CF7 form #$cf7_id, TSF SEO meta, and Redirection rules successfully.\n";

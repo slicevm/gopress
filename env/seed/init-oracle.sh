@@ -27,10 +27,13 @@ wp rewrite flush --hard
 echo "[seed] Activating Twenty Twenty-One GoPress Showcase child theme..."
 wp theme activate twentytwentyone-showcase
 
-echo "[seed] Activating target plugins (Hello Dolly, Akismet, Contact Form 7, ACF Free)..."
-wp plugin activate hello akismet contact-form-7 advanced-custom-fields
+echo "[seed] Activating target plugins (Hello Dolly, Akismet, Contact Form 7, ACF Free, Redirection, The SEO Framework)..."
+wp plugin activate hello akismet contact-form-7 advanced-custom-fields redirection autodescription
 
-echo "[seed] Seeding deterministic categories, tags, posts, pages, ACF fields, and CF7 form..."
+echo "[seed] Installing Redirection custom database tables..."
+wp redirection database install || true
+
+echo "[seed] Seeding deterministic categories, tags, posts, pages, ACF fields, CF7 form, Redirection rules, and TSF SEO meta..."
 wp eval-file /seed/seed-content.php
 
 echo "[seed] Done! Oracle ready at http://localhost:8081"

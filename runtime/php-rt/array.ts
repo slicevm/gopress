@@ -23,12 +23,82 @@ export class Ref<T = any> {
   constructor(public value: T) {}
 }
 
+export class SlotRef<T = any> {
+  readonly __isPhpRef = true;
+  constructor(private readonly obj: any, private readonly key: string) {}
+  get value(): T {
+    return this.obj ? this.obj[this.key] : (undefined as any);
+  }
+  set value(v: T) {
+    if (this.obj) this.obj[this.key] = v;
+  }
+}
+
 export function isRef(v: any): v is Ref {
   return v !== null && typeof v === "object" && v.__isPhpRef === true;
 }
 
 export function deref<T = any>(v: T | Ref<T>): T {
   return isRef(v) ? v.value : v;
+}
+
+export class PhpGenerator {
+  readonly __isPhpGenerator = true;
+  private iter: Generator<[any, any], any, any>;
+  private started = false;
+  private done = false;
+  private curKey: any = null;
+  private curVal: any = null;
+  private nextIntKey = 0;
+
+  constructor(genFn: () => Generator<[any, any], any, any>) {
+    this.iter = genFn();
+  }
+  private ensureStarted(): void {
+    if (!this.started) {
+      this.started = true;
+      this.step(undefined);
+    }
+  }
+  private step(sendVal: any): void {
+    if (this.done) return;
+    const r = this.iter.next(sendVal);
+    if (r.done) {
+      this.done = true;
+      this.curKey = null;
+      this.curVal = null;
+    } else {
+      const [k, v] = r.value;
+      if (k === null || k === undefined) {
+        this.curKey = this.nextIntKey++;
+      } else {
+        this.curKey = k;
+        if (typeof k === "number" && Number.isInteger(k) && k >= this.nextIntKey) {
+          this.nextIntKey = k + 1;
+        }
+      }
+      this.curVal = v;
+    }
+  }
+  valid(): boolean { this.ensureStarted(); return !this.done; }
+  current(): any { this.ensureStarted(); return this.curVal; }
+  key(): any { this.ensureStarted(); return this.curKey; }
+  next(): void { this.ensureStarted(); this.step(undefined); }
+  rewind(): void { this.ensureStarted(); }
+  send(val: any): any {
+    this.ensureStarted();
+    this.step(val);
+    return this.curVal;
+  }
+  entries(): Array<[any, any]> {
+    this.ensureStarted();
+    const out: Array<[any, any]> = [];
+    while (!this.done) {
+      out.push([this.curKey, this.curVal]);
+      this.step(undefined);
+    }
+    return out;
+  }
 }
 
 export class PhpArray {
@@ -52,6 +122,10 @@ export class PhpArray {
     if (val instanceof PhpArray) return val;
     const arr = new PhpArray();
     if (val === null || val === undefined) {
+      return arr;
+    }
+    if (val instanceof PhpGenerator) {
+      for (const [k, v] of val.entries()) arr.set(k, v);
       return arr;
     }
     if (Array.isArray(val)) {

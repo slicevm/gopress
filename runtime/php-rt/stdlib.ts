@@ -75,12 +75,31 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
     json_decode: (s, assoc = false) => {
       try {
         const parsed = JSON.parse(phpStr(s));
-        return assoc ? PhpArray.from(parsed) : parsed;
+        if (!assoc) return parsed;
+        const deepWrap = (val: any): any => {
+          if (val === null || val === undefined || typeof val !== "object") return val;
+          if (Array.isArray(val)) {
+            const out = new PhpArray();
+            for (const item of val) out.push(deepWrap(item));
+            return out;
+          }
+          const out = new PhpArray();
+          for (const [k, item] of Object.entries(val)) out.set(k, deepWrap(item));
+          return out;
+        };
+        return deepWrap(parsed);
       } catch {
         return null;
       }
     },
     time: () => Math.floor(Date.now() / 1000),
+    hrtime: (asNumber = false) => {
+      const ms = Date.now();
+      if (asNumber) return ms * 1_000_000;
+      const sec = Math.floor(ms / 1000);
+      const ns = (ms % 1000) * 1_000_000;
+      return PhpArray.from([sec, ns]);
+    },
     microtime: (asFloat = false) => {
       const now = Date.now() / 1000;
       if (asFloat) return now;
@@ -151,6 +170,40 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
     md5: (s) => simpleHashHex(phpStr(s), 32),
     sha1: (s) => simpleHashHex(phpStr(s), 40),
     hash: (_algo, s) => simpleHashHex(phpStr(s), 64),
+    pathinfo: (p, flags?) => {
+      const norm = phpStr(p).replace(/\\/g, "/");
+      const slash = norm.lastIndexOf("/");
+      const dirname = slash >= 0 ? (slash === 0 ? "/" : norm.slice(0, slash)) : ".";
+      const basename = slash >= 0 ? norm.slice(slash + 1) : norm;
+      const dot = basename.lastIndexOf(".");
+      const extension = dot > 0 ? basename.slice(dot + 1) : "";
+      const filename = dot > 0 ? basename.slice(0, dot) : basename;
+      if (flags !== undefined) {
+        const f = phpInt(flags);
+        if (f === 1) return dirname;
+        if (f === 2) return basename;
+        if (f === 4) return extension;
+        if (f === 8) return filename;
+      }
+      return new PhpArray([["dirname", dirname], ["basename", basename], ["extension", extension], ["filename", filename]]);
+    },
+    realpath: (p) => phpStr(p).replace(/\\/g, "/"),
+    filter_var: (val, filter = 0) => {
+      const s = phpStr(val).trim();
+      const f = phpInt(filter);
+      if (f === 273) {
+        try { new URL(s); return s; } catch { return false; }
+      }
+      if (f === 274) return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) ? s : false;
+      if (f === 275) return /^(\d{1,3}\.){3}\d{1,3}$/.test(s) || s.includes(":") ? s : false;
+      return val;
+    },
+    ctype_digit: (s) => /^\d+$/.test(phpStr(s)),
+    ctype_alpha: (s) => /^[A-Za-z]+$/.test(phpStr(s)),
+    ctype_alnum: (s) => /^[A-Za-z0-9]+$/.test(phpStr(s)),
+    ctype_xdigit: (s) => /^[0-9A-Fa-f]+$/.test(phpStr(s)),
+    json_last_error: () => 0,
+    json_last_error_msg: () => "No error",
   };
 }
 

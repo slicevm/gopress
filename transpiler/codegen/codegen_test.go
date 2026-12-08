@@ -77,14 +77,22 @@ echo $p->greet("GoPress") . "|" . DemoPlugin::$version . "|" . $p->locale() . "|
 	}
 
 	tmpDir := t.TempDir()
-	// Copy php-rt into tmpDir
-	for _, f := range []string{"array.ts", "stdlib.ts", "context.ts"} {
-		data, err := os.ReadFile(filepath.Join(repoRoot, "runtime", "php-rt", f))
-		if err != nil {
-			t.Fatalf("read rt %s: %v", f, err)
+	// Dynamically copy all php-rt TypeScript modules into tmpDir
+	rtSrcDir := filepath.Join(repoRoot, "runtime", "php-rt")
+	entries, err := os.ReadDir(rtSrcDir)
+	if err != nil {
+		t.Fatalf("read php-rt dir: %v", err)
+	}
+	_ = os.MkdirAll(filepath.Join(tmpDir, "php-rt"), 0o755)
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".ts") {
+			continue
 		}
-		_ = os.MkdirAll(filepath.Join(tmpDir, "php-rt"), 0o755)
-		_ = os.WriteFile(filepath.Join(tmpDir, "php-rt", f), data, 0o644)
+		data, err := os.ReadFile(filepath.Join(rtSrcDir, ent.Name()))
+		if err != nil {
+			t.Fatalf("read rt %s: %v", ent.Name(), err)
+		}
+		_ = os.WriteFile(filepath.Join(tmpDir, "php-rt", ent.Name()), data, 0o644)
 	}
 
 	tsCode, rep := EmitFile(*astFile, "demo.php", "./php-rt/context.ts")

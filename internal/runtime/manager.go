@@ -36,6 +36,7 @@ type SandboxManager struct {
 	hostSrv    *http.Server
 
 	routingVer       atomic.Uint64
+	activeReqs       sync.Map // req_id -> *lifecycle.RequestContext for cross-sandbox correlation
 	mu               sync.RWMutex
 	instances        map[string]*SliceInstance // key: "plugin:<slug>" or "theme:<slug>"
 	byToken          map[string]*SliceInstance // authenticates incoming Host RPC calls per sandbox
@@ -53,11 +54,13 @@ type SandboxManager struct {
 }
 
 // isBootOnlyHook returns true for lifecycle hooks already executed during each sandbox's boot + Slice.checkpoint().
-// Skipping these from per-request Engine.BaseHooks avoids 20-40 redundant loopback RPCs per HTTP request.
+// Skipping these from per-request Engine.BaseHooks avoids redundant loopback RPCs per HTTP request.
+// Note: "init" and "template_redirect" are NOT boot-only because real WP plugins (e.g. redirectors, routers,
+// canonical handlers) inspect per-request $_SERVER['REQUEST_URI'] and WP_Query on those hooks!
 func isBootOnlyHook(tag string) bool {
 	switch tag {
 	case "muplugins_loaded", "plugins_loaded", "sanitize_comment_cookies",
-		"setup_theme", "after_setup_theme", "init", "widgets_init",
+		"setup_theme", "after_setup_theme", "widgets_init",
 		"wp_loaded", "rest_api_init", "parse_request", "send_headers", "admin_init":
 		return true
 	}
@@ -67,7 +70,7 @@ func isBootOnlyHook(tag string) bool {
 // isCrossSandboxHook returns true for WordPress render/plugin-extension hooks that bridge across sandboxes,
 // filtering out noisy hot-path micro-filters (gettext, option_*, sanitize_*, etc.).
 func isCrossSandboxHook(tag string) bool {
-	if isBootOnlyHook(tag) {
+	if isBootOnlyHook(tag) || tag == "init" {
 		return false
 	}
 	if strings.HasPrefix(tag, "option_") || strings.HasPrefix(tag, "pre_option_") ||
@@ -78,7 +81,10 @@ func isCrossSandboxHook(tag string) bool {
 		return false
 	}
 	switch tag {
-	case "the_content", "wp_head", "wp_footer", "body_class", "comment_form", "comment_post":
+	case "the_content", "the_title", "wp_head", "wp_footer", "wp_body_open",
+		"body_class", "post_class", "comment_form", "comment_post",
+		"document_title_parts", "pre_get_document_title", "document_title_separator",
+		"wp_robots", "template_redirect":
 		return true
 	}
 	return strings.Contains(tag, "wpcf7_") || strings.Contains(tag, "akismet_") || strings.HasPrefix(tag, "acf/")
