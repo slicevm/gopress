@@ -1,0 +1,378 @@
+package lifecycle
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gopress/gopress/internal/httpapi"
+	"github.com/gopress/gopress/internal/query"
+	"github.com/gopress/gopress/internal/rest"
+)
+
+// HostCallRequest represents a generic WordPress Core RPC invoked by a SliceVM plugin/theme isolate.
+type HostCallRequest struct {
+	Op     string         `json:"op"`
+	Params map[string]any `json:"params"`
+}
+
+// HostCallResponse is returned synchronously to the SliceVM isolate.
+type HostCallResponse struct {
+	OK    bool   `json:"ok"`
+	Data  any    `json:"data,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+// HandleHostCall dispatches generic WordPress Core API calls from SliceVM isolates into GoPress Core.
+// Principle: 100% general WordPress API surface — ZERO plugin- or theme-specific branches.
+func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCallResponse {
+	p := req.Params
+	if p == nil {
+		p = map[string]any{}
+	}
+
+	switch req.Op {
+	case "get_option":
+		val, err := e.Options.Get(ctx, strArg(p, "name"), p["default"])
+		return wrapResp(val, err)
+
+	case "update_option":
+		err := e.Options.Update(ctx, strArg(p, "name"), p["value"])
+		return wrapResp(err == nil, err)
+
+	case "delete_option":
+		err := e.Options.Delete(ctx, strArg(p, "name"))
+		return wrapResp(err == nil, err)
+
+	case "get_transient":
+		key := strArg(p, "key")
+		if e.Cache != nil {
+			if v, ok := e.Cache.Get(key, "transient"); ok {
+				return wrapResp(v, nil)
+			}
+		}
+		val, found, err := e.Options.GetTransient(ctx, key)
+		if !found {
+			return wrapResp(false, err)
+		}
+		if e.Cache != nil {
+			e.Cache.Set(key, "transient", val, 300)
+		}
+		return wrapResp(val, err)
+
+	case "set_transient":
+		key := strArg(p, "key")
+		exp := int64Arg(p, "expiration")
+		if e.Cache != nil {
+			e.Cache.Set(key, "transient", p["value"], exp)
+		}
+		err := e.Options.SetTransient(ctx, key, p["value"], exp)
+		return wrapResp(err == nil, err)
+
+	case "delete_transient":
+		key := strArg(p, "key")
+		if e.Cache != nil {
+			e.Cache.Delete(key, "transient")
+		}
+		_ = e.Options.Delete(ctx, "_transient_"+key)
+		_ = e.Options.Delete(ctx, "_transient_timeout_"+key)
+		return wrapResp(true, nil)
+
+	case "wp_cache_get":
+		if e.Cache == nil {
+			return wrapResp(map[string]any{"found": false, "value": false}, nil)
+		}
+		v, ok := e.Cache.Get(strArg(p, "key"), strArg(p, "group"))
+		return wrapResp(map[string]any{"found": ok, "value": v}, nil)
+
+	case "wp_cache_set":
+		if e.Cache == nil {
+			return wrapResp(false, nil)
+		}
+		return wrapResp(e.Cache.Set(strArg(p, "key"), strArg(p, "group"), p["value"], int64Arg(p, "expire")), nil)
+
+	case "wp_cache_add":
+		if e.Cache == nil {
+			return wrapResp(false, nil)
+		}
+		return wrapResp(e.Cache.Add(strArg(p, "key"), strArg(p, "group"), p["value"], int64Arg(p, "expire")), nil)
+
+	case "wp_cache_replace":
+		if e.Cache == nil {
+			return wrapResp(false, nil)
+		}
+		return wrapResp(e.Cache.Replace(strArg(p, "key"), strArg(p, "group"), p["value"], int64Arg(p, "expire")), nil)
+
+	case "wp_cache_delete":
+		if e.Cache == nil {
+			return wrapResp(false, nil)
+		}
+		return wrapResp(e.Cache.Delete(strArg(p, "key"), strArg(p, "group")), nil)
+
+	case "wp_cache_flush":
+		if e.Cache == nil {
+			return wrapResp(false, nil)
+		}
+		return wrapResp(e.Cache.Flush(), nil)
+
+	case "wp_schedule_event":
+		if e.Cron == nil {
+			return wrapResp(false, nil)
+		}
+		args, _ := p["args"].([]any)
+		err := e.Cron.ScheduleEvent(ctx, int64Arg(p, "timestamp"), strArg(p, "recurrence"), strArg(p, "hook"), args...)
+		return wrapResp(err == nil, err)
+
+	case "wp_schedule_single_event":
+		if e.Cron == nil {
+			return wrapResp(false, nil)
+		}
+		args, _ := p["args"].([]any)
+		err := e.Cron.ScheduleSingleEvent(ctx, int64Arg(p, "timestamp"), strArg(p, "hook"), args...)
+		return wrapResp(err == nil, err)
+
+	case "wp_next_scheduled":
+		if e.Cron == nil {
+			return wrapResp(false, nil)
+		}
+		args, _ := p["args"].([]any)
+		ts := e.Cron.NextScheduled(strArg(p, "hook"), args...)
+		if ts == 0 {
+			return wrapResp(false, nil)
+		}
+		return wrapResp(ts, nil)
+
+	case "wp_unschedule_event":
+		if e.Cron == nil {
+			return wrapResp(false, nil)
+		}
+		args, _ := p["args"].([]any)
+		return wrapResp(e.Cron.UnscheduleEvent(ctx, strArg(p, "hook"), args...), nil)
+
+	case "get_post":
+		post, err := e.Repo.GetPost(ctx, int64Arg(p, "id"))
+		return wrapResp(post, err)
+
+	case "get_posts":
+		var qa query.QueryArgs
+		if raw, err := json.Marshal(p); err == nil {
+			_ = json.Unmarshal(raw, &qa)
+		}
+		if qa.PostsPerPage == 0 {
+			qa.PostsPerPage = 5
+		}
+		wpq, err := e.Repo.Execute(ctx, qa, e.BaseHooks, false)
+		if err != nil {
+			return wrapResp(nil, err)
+		}
+		return wrapResp(wpq.Posts, nil)
+
+	case "wp_insert_post":
+		var post query.Post
+		if raw, err := json.Marshal(p); err == nil {
+			_ = json.Unmarshal(raw, &post)
+		}
+		id, err := e.Repo.InsertPost(ctx, post)
+		return wrapResp(id, err)
+
+	case "get_post_meta":
+		single, _ := p["single"].(bool)
+		val, err := e.Repo.GetPostMeta(ctx, int64Arg(p, "post_id"), strArg(p, "key"), single)
+		return wrapResp(val, err)
+
+	case "update_post_meta":
+		err := e.Repo.UpdatePostMeta(ctx, int64Arg(p, "post_id"), strArg(p, "key"), p["value"])
+		return wrapResp(err == nil, err)
+
+	case "get_terms":
+		terms, err := e.Repo.GetTerms(ctx, strArg(p, "taxonomy"))
+		return wrapResp(terms, err)
+
+	case "wp_get_object_terms":
+		terms, err := e.Repo.GetObjectTerms(ctx, int64Arg(p, "object_id"), strArg(p, "taxonomy"))
+		return wrapResp(terms, err)
+
+	case "get_comments":
+		comments, err := e.Repo.GetComments(ctx, int64Arg(p, "post_id"), true)
+		return wrapResp(comments, err)
+
+	case "register_post_type":
+		var def query.PostTypeDef
+		if raw, err := json.Marshal(p); err == nil {
+			_ = json.Unmarshal(raw, &def)
+		}
+		e.Repo.RegisterPostType(def)
+		return wrapResp(true, nil)
+
+	case "register_taxonomy":
+		var def query.TaxonomyDef
+		if raw, err := json.Marshal(p); err == nil {
+			_ = json.Unmarshal(raw, &def)
+		}
+		e.Repo.RegisterTaxonomy(def)
+		return wrapResp(true, nil)
+
+	case "register_shortcode":
+		tag := strArg(p, "tag")
+		e.Shortcodes.Add(tag, func(scCtx context.Context, atts map[string]string, inner string, scTag string) (string, error) {
+			e.mu.RLock()
+			rt := e.Runtime
+			e.mu.RUnlock()
+			if rt == nil {
+				return "", nil
+			}
+			return rt.InvokeShortcode(scCtx, scTag, atts, inner)
+		})
+		return wrapResp(true, nil)
+
+	case "do_shortcode":
+		out, err := e.Shortcodes.DoShortcode(ctx, strArg(p, "content"))
+		return wrapResp(out, err)
+
+	case "register_rest_route":
+		ns := strArg(p, "namespace")
+		route := strArg(p, "route")
+		cbID := strArg(p, "callback_id")
+		var methods []string
+		if rawM, ok := p["methods"].([]any); ok {
+			for _, m := range rawM {
+				methods = append(methods, fmt.Sprint(m))
+			}
+		}
+		err := e.REST.RegisterRoute(ns, route, methods, func(rCtx context.Context, req *rest.Request) (*rest.Response, error) {
+			e.mu.RLock()
+			rt := e.Runtime
+			e.mu.RUnlock()
+			if rt == nil {
+				return &rest.Response{Status: 503, Data: map[string]any{"error": "runtime unavailable"}}, nil
+			}
+			return rt.InvokeREST(rCtx, cbID, req)
+		})
+		return wrapResp(err == nil, err)
+
+	case "add_hook":
+		tag := strArg(p, "tag")
+		source := strArg(p, "source")
+		cbID := strArg(p, "callback_id")
+		prio := int(int64Arg(p, "priority"))
+		if prio == 0 {
+			prio = 10
+		}
+		accepted := int(int64Arg(p, "accepted_args"))
+		if accepted == 0 {
+			accepted = 1
+		}
+		e.BaseHooks.AddExternalFilter(tag, source, cbID, prio, accepted)
+		return wrapResp(true, nil)
+
+	case "wpdb_query":
+		sqlStr := strArg(p, "sql")
+		var args []any
+		if rawArgs, ok := p["args"].([]any); ok {
+			args = rawArgs
+		}
+		mode := strArg(p, "mode")
+		switch mode {
+		case "var":
+			v, err := e.WPDB.GetVar(ctx, sqlStr, args...)
+			return wrapResp(v, err)
+		case "row":
+			row, err := e.WPDB.GetRow(ctx, sqlStr, args...)
+			return wrapResp(row, err)
+		case "exec":
+			res, err := e.WPDB.Exec(ctx, sqlStr, args...)
+			if err != nil {
+				return wrapResp(nil, err)
+			}
+			aff, _ := res.RowsAffected()
+			return wrapResp(aff, nil)
+		default:
+			rows, err := e.WPDB.GetResults(ctx, sqlStr, args...)
+			return wrapResp(rows, err)
+		}
+
+	case "wp_remote_request":
+		method := strings.ToUpper(strArg(p, "method"))
+		if method == "" {
+			method = "GET"
+		}
+		hdrs := map[string]string{}
+		if rawH, ok := p["headers"].(map[string]any); ok {
+			for k, v := range rawH {
+				hdrs[k] = fmt.Sprint(v)
+			}
+		}
+		resp, err := e.HTTPClient.Request(ctx, method, strArg(p, "url"), hdrs, strArg(p, "body"))
+		return wrapResp(resp, err)
+
+	case "wp_mail":
+		var to []string
+		if rawTo, ok := p["to"].([]any); ok {
+			for _, t := range rawTo {
+				to = append(to, fmt.Sprint(t))
+			}
+		} else if s := strArg(p, "to"); s != "" {
+			to = strings.Split(s, ",")
+		}
+		hdrs := map[string]string{}
+		if rawH, ok := p["headers"].(map[string]any); ok {
+			for k, v := range rawH {
+				hdrs[k] = fmt.Sprint(v)
+			}
+		}
+		err := e.Mailer.Send(httpapi.MailMessage{
+			To:      to,
+			Subject: strArg(p, "subject"),
+			Message: strArg(p, "message"),
+			Headers: hdrs,
+		})
+		return wrapResp(err == nil, err)
+
+	case "wp_create_nonce":
+		nonce := e.Auth.CreateNonce(strArg(p, "action"), int64Arg(p, "uid"), strArg(p, "token"), time.Now())
+		return wrapResp(nonce, nil)
+
+	case "wp_verify_nonce":
+		code := e.Auth.VerifyNonce(strArg(p, "nonce"), strArg(p, "action"), int64Arg(p, "uid"), strArg(p, "token"), time.Now())
+		return wrapResp(code, nil)
+
+	default:
+		return HostCallResponse{OK: false, Error: "unknown host op: " + req.Op}
+	}
+}
+
+func wrapResp(data any, err error) HostCallResponse {
+	if err != nil {
+		return HostCallResponse{OK: false, Error: err.Error()}
+	}
+	return HostCallResponse{OK: true, Data: data}
+}
+
+func strArg(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	return fmt.Sprint(v)
+}
+
+func int64Arg(m map[string]any, key string) int64 {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0
+	}
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case float64:
+		return int64(x)
+	default:
+		n, _ := strconv.ParseInt(fmt.Sprint(v), 10, 64)
+		return n
+	}
+}

@@ -1,0 +1,748 @@
+package query
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gopress/gopress/internal/db"
+	"github.com/gopress/gopress/internal/hooks"
+	"github.com/gopress/gopress/internal/phpser"
+)
+
+// Repo manages posts, postmeta, terms, comments, and registered post types / taxonomies.
+type Repo struct {
+	wpdb      *db.WPDB
+	mu        sync.RWMutex
+	postTypes map[string]PostTypeDef
+	taxos     map[string]TaxonomyDef
+}
+
+// NewRepo constructs a Repo initialized with WordPress's built-in post types and taxonomies.
+func NewRepo(wpdb *db.WPDB) *Repo {
+	r := &Repo{
+		wpdb:      wpdb,
+		postTypes: make(map[string]PostTypeDef),
+		taxos:     make(map[string]TaxonomyDef),
+	}
+	r.registerDefaults()
+	return r
+}
+
+func (r *Repo) registerDefaults() {
+	defaults := []PostTypeDef{
+		{Name: "post", Label: "Posts", Public: true, ShowInRest: true, RestBase: "posts"},
+		{Name: "page", Label: "Pages", Public: true, ShowInRest: true, RestBase: "pages", Hierarchical: true},
+		{Name: "attachment", Label: "Media", Public: true, ShowInRest: true, RestBase: "media"},
+		{Name: "revision", Label: "Revisions", Public: false},
+		{Name: "nav_menu_item", Label: "Navigation Menu Items", Public: false},
+		{Name: "wp_block", Label: "Patterns", Public: false, ShowInRest: true, RestBase: "blocks"},
+		{Name: "wp_template", Label: "Templates", Public: false, ShowInRest: true, RestBase: "templates"},
+		{Name: "wp_navigation", Label: "Navigation", Public: false, ShowInRest: true, RestBase: "navigation"},
+	}
+	for _, pt := range defaults {
+		r.postTypes[pt.Name] = pt
+	}
+	taxDefaults := []TaxonomyDef{
+		{Name: "category", Label: "Categories", ObjectTypes: []string{"post"}, Public: true, ShowInRest: true, RestBase: "categories", Hierarchical: true},
+		{Name: "post_tag", Label: "Tags", ObjectTypes: []string{"post"}, Public: true, ShowInRest: true, RestBase: "tags"},
+		{Name: "nav_menu", Label: "Navigation Menus", ObjectTypes: []string{"nav_menu_item"}, Public: false},
+	}
+	for _, tx := range taxDefaults {
+		r.taxos[tx.Name] = tx
+	}
+}
+
+// RegisterPostType mimics register_post_type().
+func (r *Repo) RegisterPostType(def PostTypeDef) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if def.Label == "" {
+		def.Label = def.Name
+	}
+	if def.RestBase == "" {
+		def.RestBase = def.Name
+	}
+	r.postTypes[def.Name] = def
+}
+
+// RegisterTaxonomy mimics register_taxonomy().
+func (r *Repo) RegisterTaxonomy(def TaxonomyDef) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if def.Label == "" {
+		def.Label = def.Name
+	}
+	if def.RestBase == "" {
+		def.RestBase = def.Name
+	}
+	r.taxos[def.Name] = def
+}
+
+// PostTypes returns all registered post types.
+func (r *Repo) PostTypes() map[string]PostTypeDef {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]PostTypeDef, len(r.postTypes))
+	for k, v := range r.postTypes {
+		out[k] = v
+	}
+	return out
+}
+
+// Taxonomies returns all registered taxonomies.
+func (r *Repo) Taxonomies() map[string]TaxonomyDef {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]TaxonomyDef, len(r.taxos))
+	for k, v := range r.taxos {
+		out[k] = v
+	}
+	return out
+}
+
+// GetPost mimics get_post($id).
+func (r *Repo) GetPost(ctx context.Context, id int64) (*Post, error) {
+	tbl := r.wpdb.MustTable("posts")
+	row, err := r.wpdb.GetRow(ctx, "SELECT * FROM `"+tbl+"` WHERE ID = ? LIMIT 1", id)
+	if err != nil || row == nil {
+		return nil, err
+	}
+	p := rowToPost(row)
+	return &p, nil
+}
+
+// GetPostByPath mimics get_page_by_path($path, OBJECT, $post_type).
+func (r *Repo) GetPostByPath(ctx context.Context, slug, postType string) (*Post, error) {
+	tbl := r.wpdb.MustTable("posts")
+	if postType == "" {
+		postType = "page"
+	}
+	row, err := r.wpdb.GetRow(ctx,
+		"SELECT * FROM `"+tbl+"` WHERE post_name = ? AND post_type = ? AND post_status != 'trash' LIMIT 1",
+		slug, postType)
+	if err != nil || row == nil {
+		return nil, err
+	}
+	p := rowToPost(row)
+	return &p, nil
+}
+
+// InsertPost mimics wp_insert_post().
+func (r *Repo) InsertPost(ctx context.Context, p Post) (int64, error) {
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	if p.PostDate == "" {
+		p.PostDate = now
+	}
+	if p.PostDateGMT == "" {
+		p.PostDateGMT = p.PostDate
+	}
+	if p.PostModified == "" {
+		p.PostModified = p.PostDate
+	}
+	if p.PostStatus == "" {
+		p.PostStatus = "publish"
+	}
+	if p.PostType == "" {
+		p.PostType = "post"
+	}
+	if p.CommentStatus == "" {
+		p.CommentStatus = "open"
+	}
+	if p.PingStatus == "" {
+		p.PingStatus = "open"
+	}
+	tbl := r.wpdb.MustTable("posts")
+	return r.wpdb.Insert(ctx, tbl, map[string]any{
+		"post_author":           p.PostAuthor,
+		"post_date":             p.PostDate,
+		"post_date_gmt":         p.PostDateGMT,
+		"post_content":          p.PostContent,
+		"post_title":            p.PostTitle,
+		"post_excerpt":          p.PostExcerpt,
+		"post_status":           p.PostStatus,
+		"comment_status":        p.CommentStatus,
+		"ping_status":           p.PingStatus,
+		"post_password":         p.PostPassword,
+		"post_name":             p.PostName,
+		"to_ping":               "",
+		"pinged":                "",
+		"post_modified":         p.PostModified,
+		"post_modified_gmt":     p.PostModified,
+		"post_content_filtered": "",
+		"post_parent":           p.PostParent,
+		"guid":                  p.GUID,
+		"menu_order":            p.MenuOrder,
+		"post_type":             p.PostType,
+		"post_mime_type":        p.PostMimeType,
+		"comment_count":         p.CommentCount,
+	})
+}
+
+// GetPostMeta mimics get_post_meta($post_id, $key, $single).
+func (r *Repo) GetPostMeta(ctx context.Context, postID int64, key string, single bool) (any, error) {
+	tbl := r.wpdb.MustTable("postmeta")
+	if key == "" {
+		rows, err := r.wpdb.GetResults(ctx, "SELECT meta_key, meta_value FROM `"+tbl+"` WHERE post_id = ?", postID)
+		if err != nil {
+			return nil, err
+		}
+		all := make(map[string][]any)
+		for _, row := range rows {
+			k := fmt.Sprint(row["meta_key"])
+			v := phpser.MaybeUnserialize(fmt.Sprint(row["meta_value"]))
+			all[k] = append(all[k], v)
+		}
+		return all, nil
+	}
+
+	rows, err := r.wpdb.GetResults(ctx, "SELECT meta_value FROM `"+tbl+"` WHERE post_id = ? AND meta_key = ?", postID, key)
+	if err != nil {
+		return nil, err
+	}
+	if single {
+		if len(rows) == 0 {
+			return "", nil
+		}
+		return phpser.MaybeUnserialize(fmt.Sprint(rows[0]["meta_value"])), nil
+	}
+	vals := make([]any, 0, len(rows))
+	for _, row := range rows {
+		vals = append(vals, phpser.MaybeUnserialize(fmt.Sprint(row["meta_value"])))
+	}
+	return vals, nil
+}
+
+// UpdatePostMeta mimics update_post_meta($post_id, $key, $value).
+func (r *Repo) UpdatePostMeta(ctx context.Context, postID int64, key string, value any) error {
+	raw, err := phpser.MaybeSerialize(value)
+	if err != nil {
+		return err
+	}
+	tbl := r.wpdb.MustTable("postmeta")
+	existing, err := r.wpdb.GetVar(ctx, "SELECT meta_id FROM `"+tbl+"` WHERE post_id = ? AND meta_key = ? LIMIT 1", postID, key)
+	if err != nil {
+		return err
+	}
+	if existing == nil {
+		_, err = r.wpdb.Insert(ctx, tbl, map[string]any{
+			"post_id":    postID,
+			"meta_key":   key,
+			"meta_value": raw,
+		})
+		return err
+	}
+	_, err = r.wpdb.Update(ctx, tbl, map[string]any{"meta_value": raw}, map[string]any{"post_id": postID, "meta_key": key})
+	return err
+}
+
+// GetTerms mimics get_terms(['taxonomy' => ...]).
+func (r *Repo) GetTerms(ctx context.Context, taxonomy string) ([]Term, error) {
+	tTerms := r.wpdb.MustTable("terms")
+	tTax := r.wpdb.MustTable("term_taxonomy")
+	q := fmt.Sprintf(
+		"SELECT t.term_id, tt.term_taxonomy_id, t.name, t.slug, tt.taxonomy, tt.description, tt.parent, tt.count "+
+			"FROM `%s` t INNER JOIN `%s` tt ON t.term_id = tt.term_id WHERE tt.taxonomy = ? ORDER BY t.name ASC",
+		tTerms, tTax,
+	)
+	rows, err := r.wpdb.GetResults(ctx, q, taxonomy)
+	if err != nil {
+		return nil, err
+	}
+	return rowsToTerms(rows), nil
+}
+
+// GetObjectTerms mimics wp_get_object_terms($post_id, $taxonomy).
+func (r *Repo) GetObjectTerms(ctx context.Context, objectID int64, taxonomy string) ([]Term, error) {
+	tTerms := r.wpdb.MustTable("terms")
+	tTax := r.wpdb.MustTable("term_taxonomy")
+	tRel := r.wpdb.MustTable("term_relationships")
+	q := fmt.Sprintf(
+		"SELECT t.term_id, tt.term_taxonomy_id, t.name, t.slug, tt.taxonomy, tt.description, tt.parent, tt.count "+
+			"FROM `%s` t INNER JOIN `%s` tt ON t.term_id = tt.term_id "+
+			"INNER JOIN `%s` tr ON tr.term_taxonomy_id = tt.term_taxonomy_id "+
+			"WHERE tr.object_id = ? AND tt.taxonomy = ? ORDER BY tr.term_order ASC, t.name ASC",
+		tTerms, tTax, tRel,
+	)
+	rows, err := r.wpdb.GetResults(ctx, q, objectID, taxonomy)
+	if err != nil {
+		return nil, err
+	}
+	return rowsToTerms(rows), nil
+}
+
+// GetComments mimics get_comments(['post_id' => ...]).
+func (r *Repo) GetComments(ctx context.Context, postID int64, approvedOnly bool) ([]Comment, error) {
+	tbl := r.wpdb.MustTable("comments")
+	q := "SELECT * FROM `" + tbl + "` WHERE 1=1"
+	var args []any
+	if postID > 0 {
+		q += " AND comment_post_ID = ?"
+		args = append(args, postID)
+	}
+	if approvedOnly {
+		q += " AND comment_approved = '1'"
+	}
+	q += " ORDER BY comment_date ASC"
+	rows, err := r.wpdb.GetResults(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Comment, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, Comment{
+			CommentID:          asInt64(row["comment_ID"]),
+			CommentPostID:      asInt64(row["comment_post_ID"]),
+			CommentAuthor:      asStr(row["comment_author"]),
+			CommentAuthorEmail: asStr(row["comment_author_email"]),
+			CommentAuthorURL:   asStr(row["comment_author_url"]),
+			CommentAuthorIP:    asStr(row["comment_author_IP"]),
+			CommentDate:        asStr(row["comment_date"]),
+			CommentContent:     asStr(row["comment_content"]),
+			CommentApproved:    asStr(row["comment_approved"]),
+			CommentType:        asStr(row["comment_type"]),
+			CommentParent:      asInt64(row["comment_parent"]),
+			UserID:             asInt64(row["user_id"]),
+		})
+	}
+	return out, nil
+}
+
+// InsertComment mimics wp_insert_comment().
+func (r *Repo) InsertComment(ctx context.Context, c Comment) (int64, error) {
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	if c.CommentDate == "" {
+		c.CommentDate = now
+	}
+	if c.CommentApproved == "" {
+		c.CommentApproved = "1"
+	}
+	if c.CommentType == "" {
+		c.CommentType = "comment"
+	}
+	tbl := r.wpdb.MustTable("comments")
+	return r.wpdb.Insert(ctx, tbl, map[string]any{
+		"comment_post_ID":      c.CommentPostID,
+		"comment_author":       c.CommentAuthor,
+		"comment_author_email": c.CommentAuthorEmail,
+		"comment_author_url":   c.CommentAuthorURL,
+		"comment_author_IP":    c.CommentAuthorIP,
+		"comment_date":         c.CommentDate,
+		"comment_date_gmt":     c.CommentDate,
+		"comment_content":      c.CommentContent,
+		"comment_approved":     c.CommentApproved,
+		"comment_type":         c.CommentType,
+		"comment_parent":       c.CommentParent,
+		"user_id":              c.UserID,
+	})
+}
+
+// WPQuery implements WordPress's main/secondary WP_Query engine with The Loop state.
+type WPQuery struct {
+	Args        QueryArgs
+	Posts       []Post
+	PostCount   int
+	FoundPosts  int
+	MaxNumPages int
+	CurrentIdx  int
+
+	// Conditional tags mirroring WP_Query flags
+	IsHome      bool
+	IsFrontPage bool
+	IsSingle    bool
+	IsPage      bool
+	IsSingular  bool
+	IsArchive   bool
+	IsCategory  bool
+	IsTag       bool
+	IsSearch    bool
+	Is404       bool
+	IsFeed      bool
+	IsMainQuery bool
+}
+
+// Execute runs WP_Query against Repo, firing parse_query, pre_get_posts, and the_posts hooks.
+func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, isMain bool) (*WPQuery, error) {
+	q := &WPQuery{
+		Args:        args,
+		CurrentIdx:  -1,
+		IsMainQuery: isMain,
+	}
+
+	if h != nil {
+		if err := h.DoAction(ctx, "parse_query", q); err != nil {
+			return nil, err
+		}
+		if err := h.DoAction(ctx, "pre_get_posts", q); err != nil {
+			return nil, err
+		}
+	}
+
+	q.classifyFlags()
+
+	tPosts := r.wpdb.MustTable("posts")
+	tMeta := r.wpdb.MustTable("postmeta")
+	tRel := r.wpdb.MustTable("term_relationships")
+	tTax := r.wpdb.MustTable("term_taxonomy")
+	tTerms := r.wpdb.MustTable("terms")
+
+	var joins []string
+	var wheres []string
+	var sqlArgs []any
+
+	// Post type filter
+	postTypes := q.Args.PostType
+	if len(postTypes) == 0 {
+		if q.Args.PageName != "" || q.Args.PageID > 0 {
+			postTypes = []string{"page"}
+		} else {
+			postTypes = []string{"post"}
+		}
+	}
+	if !(len(postTypes) == 1 && postTypes[0] == "any") {
+		ph := make([]string, len(postTypes))
+		for i, pt := range postTypes {
+			ph[i] = "?"
+			sqlArgs = append(sqlArgs, pt)
+		}
+		wheres = append(wheres, "p.post_type IN ("+strings.Join(ph, ",")+")")
+	}
+
+	// Post status filter
+	statuses := q.Args.PostStatus
+	if len(statuses) == 0 {
+		statuses = []string{"publish"}
+	}
+	if !(len(statuses) == 1 && statuses[0] == "any") {
+		ph := make([]string, len(statuses))
+		for i, st := range statuses {
+			ph[i] = "?"
+			sqlArgs = append(sqlArgs, st)
+		}
+		wheres = append(wheres, "p.post_status IN ("+strings.Join(ph, ",")+")")
+	}
+
+	if q.Args.P > 0 {
+		wheres = append(wheres, "p.ID = ?")
+		sqlArgs = append(sqlArgs, q.Args.P)
+	}
+	if q.Args.PageID > 0 {
+		wheres = append(wheres, "p.ID = ?")
+		sqlArgs = append(sqlArgs, q.Args.PageID)
+	}
+	if q.Args.Name != "" {
+		wheres = append(wheres, "p.post_name = ?")
+		sqlArgs = append(sqlArgs, q.Args.Name)
+	}
+	if q.Args.PageName != "" {
+		slug := q.Args.PageName
+		if idx := strings.LastIndex(slug, "/"); idx >= 0 {
+			slug = slug[idx+1:]
+		}
+		wheres = append(wheres, "p.post_name = ?")
+		sqlArgs = append(sqlArgs, slug)
+	}
+	if q.Args.Author > 0 {
+		wheres = append(wheres, "p.post_author = ?")
+		sqlArgs = append(sqlArgs, q.Args.Author)
+	}
+	if q.Args.PostParent != nil {
+		wheres = append(wheres, "p.post_parent = ?")
+		sqlArgs = append(sqlArgs, *q.Args.PostParent)
+	}
+	if q.Args.Search != "" {
+		like := "%" + q.Args.Search + "%"
+		wheres = append(wheres, "(p.post_title LIKE ? OR p.post_content LIKE ? OR p.post_excerpt LIKE ?)")
+		sqlArgs = append(sqlArgs, like, like, like)
+	}
+	if q.Args.Year > 0 {
+		wheres = append(wheres, "p.post_date LIKE ?")
+		if q.Args.MonthNum > 0 && q.Args.Day > 0 {
+			sqlArgs = append(sqlArgs, fmt.Sprintf("%04d-%02d-%02d%%", q.Args.Year, q.Args.MonthNum, q.Args.Day))
+		} else if q.Args.MonthNum > 0 {
+			sqlArgs = append(sqlArgs, fmt.Sprintf("%04d-%02d-%%", q.Args.Year, q.Args.MonthNum))
+		} else {
+			sqlArgs = append(sqlArgs, fmt.Sprintf("%04d-%%", q.Args.Year))
+		}
+	}
+
+	// Category / Tag shortcuts mapped to TaxQuery
+	taxClauses := append([]TaxClause{}, q.Args.TaxQuery...)
+	if q.Args.CategoryName != "" {
+		taxClauses = append(taxClauses, TaxClause{Taxonomy: "category", Field: "slug", Terms: []string{q.Args.CategoryName}})
+	}
+	if q.Args.Tag != "" {
+		taxClauses = append(taxClauses, TaxClause{Taxonomy: "post_tag", Field: "slug", Terms: []string{q.Args.Tag}})
+	}
+	for i, tc := range taxClauses {
+		if len(tc.Terms) == 0 {
+			continue
+		}
+		trA := fmt.Sprintf("tr%d", i)
+		ttA := fmt.Sprintf("tt%d", i)
+		tA := fmt.Sprintf("t%d", i)
+		joins = append(joins,
+			fmt.Sprintf("INNER JOIN `%s` %s ON %s.object_id = p.ID", tRel, trA, trA),
+			fmt.Sprintf("INNER JOIN `%s` %s ON %s.term_taxonomy_id = %s.term_taxonomy_id", tTax, ttA, ttA, trA),
+			fmt.Sprintf("INNER JOIN `%s` %s ON %s.term_id = %s.term_id", tTerms, tA, tA, ttA),
+		)
+		ph := make([]string, len(tc.Terms))
+		for j, term := range tc.Terms {
+			ph[j] = "?"
+			sqlArgs = append(sqlArgs, term)
+		}
+		col := tA + ".slug"
+		if tc.Field == "term_id" {
+			col = tA + ".term_id"
+		}
+		wheres = append(wheres, fmt.Sprintf("%s.taxonomy = ? AND %s IN (%s)", ttA, col, strings.Join(ph, ",")))
+		// Prepend taxonomy arg before the term args we just pushed
+		nTerms := len(tc.Terms)
+		insertAt := len(sqlArgs) - nTerms
+		sqlArgs = append(sqlArgs[:insertAt], append([]any{tc.Taxonomy}, sqlArgs[insertAt:]...)...)
+	}
+
+	// MetaQuery clauses (strict operator allowlist)
+	for i, mc := range q.Args.MetaQuery {
+		if mc.Key == "" {
+			continue
+		}
+		mA := fmt.Sprintf("pm%d", i)
+		joins = append(joins, fmt.Sprintf("INNER JOIN `%s` %s ON %s.post_id = p.ID", tMeta, mA, mA))
+		op := safeMetaCompare(mc.Compare)
+		if op == "EXISTS" {
+			wheres = append(wheres, fmt.Sprintf("%s.meta_key = ?", mA))
+			sqlArgs = append(sqlArgs, mc.Key)
+		} else {
+			wheres = append(wheres, fmt.Sprintf("(%s.meta_key = ? AND %s.meta_value %s ?)", mA, mA, op))
+			val := mc.Value
+			if op == "LIKE" && !strings.Contains(val, "%") {
+				val = "%" + val + "%"
+			}
+			sqlArgs = append(sqlArgs, mc.Key, val)
+		}
+	}
+
+	whereSQL := "1=1"
+	if len(wheres) > 0 {
+		whereSQL = strings.Join(wheres, " AND ")
+	}
+	joinSQL := strings.Join(joins, " ")
+
+	// Count total matching posts
+	countQ := fmt.Sprintf("SELECT COUNT(DISTINCT p.ID) FROM `%s` p %s WHERE %s", tPosts, joinSQL, whereSQL)
+	cntRaw, err := r.wpdb.GetVar(ctx, countQ, sqlArgs...)
+	if err != nil {
+		return nil, err
+	}
+	q.FoundPosts = int(asInt64(cntRaw))
+
+	// Ordering (strict column allowlist)
+	orderCol := safeOrderBy(q.Args.OrderBy)
+	orderDir := "DESC"
+	if strings.EqualFold(q.Args.Order, "ASC") {
+		orderDir = "ASC"
+	}
+
+	perPage := q.Args.PostsPerPage
+	if perPage == 0 {
+		perPage = 10
+	}
+	paged := q.Args.Paged
+	if paged < 1 {
+		paged = 1
+	}
+
+	limitSQL := ""
+	queryArgs := append([]any{}, sqlArgs...)
+	if perPage > 0 {
+		offset := (paged - 1) * perPage
+		limitSQL = " LIMIT ? OFFSET ?"
+		queryArgs = append(queryArgs, perPage, offset)
+		q.MaxNumPages = (q.FoundPosts + perPage - 1) / perPage
+	} else {
+		q.MaxNumPages = 1
+	}
+
+	selectQ := fmt.Sprintf("SELECT DISTINCT p.* FROM `%s` p %s WHERE %s ORDER BY %s %s%s",
+		tPosts, joinSQL, whereSQL, orderCol, orderDir, limitSQL)
+	rows, err := r.wpdb.GetResults(ctx, selectQ, queryArgs...)
+	if err != nil {
+		return nil, err
+	}
+	q.Posts = make([]Post, 0, len(rows))
+	for _, row := range rows {
+		q.Posts = append(q.Posts, rowToPost(row))
+	}
+	q.PostCount = len(q.Posts)
+
+	if h != nil {
+		filtered, err := h.ApplyFilters(ctx, "the_posts", q.Posts, q)
+		if err != nil {
+			return nil, err
+		}
+		if ps, ok := filtered.([]Post); ok {
+			q.Posts = ps
+			q.PostCount = len(ps)
+		}
+	}
+
+	if q.PostCount == 0 && (q.IsSingle || q.IsPage || q.IsCategory || q.IsTag) {
+		q.Is404 = true
+		q.IsSingle = false
+		q.IsPage = false
+		q.IsSingular = false
+	}
+	return q, nil
+}
+
+func (q *WPQuery) classifyFlags() {
+	if q.Args.Feed != "" {
+		q.IsFeed = true
+	}
+	switch {
+	case q.Args.Search != "":
+		q.IsSearch = true
+	case q.Args.P > 0 || q.Args.Name != "":
+		q.IsSingle = true
+		q.IsSingular = true
+	case q.Args.PageID > 0 || q.Args.PageName != "":
+		q.IsPage = true
+		q.IsSingular = true
+	case q.Args.CategoryName != "":
+		q.IsCategory = true
+		q.IsArchive = true
+	case q.Args.Tag != "":
+		q.IsTag = true
+		q.IsArchive = true
+	case q.Args.Year > 0 || q.Args.Author > 0:
+		q.IsArchive = true
+	default:
+		q.IsHome = true
+		q.IsFrontPage = true
+	}
+}
+
+// HavePosts mimics WP_Query::have_posts().
+func (q *WPQuery) HavePosts() bool {
+	return q.CurrentIdx+1 < len(q.Posts)
+}
+
+// ThePost advances The Loop cursor and returns the current Post.
+func (q *WPQuery) ThePost() *Post {
+	if q.CurrentIdx+1 >= len(q.Posts) {
+		return nil
+	}
+	q.CurrentIdx++
+	return &q.Posts[q.CurrentIdx]
+}
+
+// CurrentPost returns the current Post in The Loop (or first post if not started).
+func (q *WPQuery) CurrentPost() *Post {
+	if q.CurrentIdx >= 0 && q.CurrentIdx < len(q.Posts) {
+		return &q.Posts[q.CurrentIdx]
+	}
+	if len(q.Posts) > 0 {
+		return &q.Posts[0]
+	}
+	return nil
+}
+
+// RewindPosts resets The Loop cursor.
+func (q *WPQuery) RewindPosts() { q.CurrentIdx = -1 }
+
+func safeOrderBy(ob string) string {
+	switch strings.ToLower(ob) {
+	case "id":
+		return "p.ID"
+	case "title":
+		return "p.post_title"
+	case "name":
+		return "p.post_name"
+	case "menu_order":
+		return "p.menu_order"
+	case "modified":
+		return "p.post_modified"
+	default:
+		return "p.post_date"
+	}
+}
+
+func safeMetaCompare(c string) string {
+	switch strings.ToUpper(strings.TrimSpace(c)) {
+	case "!=", "<>", ">", ">=", "<", "<=", "LIKE", "NOT LIKE", "EXISTS":
+		return strings.ToUpper(strings.TrimSpace(c))
+	default:
+		return "="
+	}
+}
+
+func rowToPost(row map[string]any) Post {
+	return Post{
+		ID:            asInt64(row["ID"]),
+		PostAuthor:    asInt64(row["post_author"]),
+		PostDate:      asStr(row["post_date"]),
+		PostDateGMT:   asStr(row["post_date_gmt"]),
+		PostContent:   asStr(row["post_content"]),
+		PostTitle:     asStr(row["post_title"]),
+		PostExcerpt:   asStr(row["post_excerpt"]),
+		PostStatus:    asStr(row["post_status"]),
+		CommentStatus: asStr(row["comment_status"]),
+		PingStatus:    asStr(row["ping_status"]),
+		PostPassword:  asStr(row["post_password"]),
+		PostName:      asStr(row["post_name"]),
+		PostModified:  asStr(row["post_modified"]),
+		PostParent:    asInt64(row["post_parent"]),
+		GUID:          asStr(row["guid"]),
+		MenuOrder:     int(asInt64(row["menu_order"])),
+		PostType:      asStr(row["post_type"]),
+		PostMimeType:  asStr(row["post_mime_type"]),
+		CommentCount:  asInt64(row["comment_count"]),
+	}
+}
+
+func rowsToTerms(rows []map[string]any) []Term {
+	out := make([]Term, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, Term{
+			TermID:         asInt64(row["term_id"]),
+			TermTaxonomyID: asInt64(row["term_taxonomy_id"]),
+			Name:           asStr(row["name"]),
+			Slug:           asStr(row["slug"]),
+			Taxonomy:       asStr(row["taxonomy"]),
+			Description:    asStr(row["description"]),
+			Parent:         asInt64(row["parent"]),
+			Count:          asInt64(row["count"]),
+		})
+	}
+	return out
+}
+
+func asInt64(v any) int64 {
+	if v == nil {
+		return 0
+	}
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case uint64:
+		return int64(x)
+	case float64:
+		return int64(x)
+	default:
+		n, _ := strconv.ParseInt(fmt.Sprint(v), 10, 64)
+		return n
+	}
+}
+
+func asStr(v any) string {
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprint(v)
+}

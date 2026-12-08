@@ -1,0 +1,168 @@
+/**
+ * @gopress/php-rt — PHP Ordered HashMap (PhpArray) & Reference Box (Ref<T>)
+ * Faithfully models PHP's hybrid list/map semantics, integer-string key coercion,
+ * auto-increment indexing, and copy-on-write cloning.
+ */
+
+export type PhpKey = string | number;
+
+export function normalizePhpKey(k: any): PhpKey {
+  if (typeof k === "number") return Math.trunc(k);
+  if (typeof k === "boolean") return k ? 1 : 0;
+  if (k === null || k === undefined) return "";
+  const s = String(k);
+  if (/^(0|-?[1-9]\d*)$/.test(s)) {
+    const n = Number(s);
+    if (Number.isSafeInteger(n)) return n;
+  }
+  return s;
+}
+
+export class Ref<T = any> {
+  readonly __isPhpRef = true;
+  constructor(public value: T) {}
+}
+
+export function isRef(v: any): v is Ref {
+  return v !== null && typeof v === "object" && v.__isPhpRef === true;
+}
+
+export function deref<T = any>(v: T | Ref<T>): T {
+  return isRef(v) ? v.value : v;
+}
+
+export class PhpArray {
+  readonly __isPhpArray = true;
+  private map: Map<PhpKey, any> = new Map();
+  private nextInt = 0;
+
+  constructor(entries?: Array<[PhpKey | null, any]>) {
+    if (entries) {
+      for (const [k, v] of entries) {
+        if (k === null || k === undefined) {
+          this.push(v);
+        } else {
+          this.set(k, v);
+        }
+      }
+    }
+  }
+
+  static from(val: any): PhpArray {
+    if (val instanceof PhpArray) return val;
+    const arr = new PhpArray();
+    if (val === null || val === undefined) {
+      return arr;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) arr.push(item);
+      return arr;
+    }
+    if (typeof val === "object") {
+      for (const [k, v] of Object.entries(val)) {
+        arr.set(k, v);
+      }
+      return arr;
+    }
+    // Exact PHP (array) cast semantics for scalars: (array)"foo" === [0 => "foo"]
+    arr.push(val);
+    return arr;
+  }
+
+  get length(): number {
+    return this.map.size;
+  }
+
+  get(key: any): any {
+    const k = normalizePhpKey(key);
+    return this.map.get(k);
+  }
+
+  has(key: any): boolean {
+    return this.map.has(normalizePhpKey(key));
+  }
+
+  set(key: any, value: any): any {
+    if (key === null || key === undefined) {
+      return this.push(value);
+    }
+    const k = normalizePhpKey(key);
+    if (typeof k === "number" && k >= this.nextInt) {
+      this.nextInt = k + 1;
+    }
+    this.map.set(k, value);
+    return value;
+  }
+
+  push(...values: any[]): number {
+    for (const v of values) {
+      this.map.set(this.nextInt, v);
+      this.nextInt++;
+    }
+    return this.map.size;
+  }
+
+  unset(key: any): void {
+    this.map.delete(normalizePhpKey(key));
+  }
+
+  keys(): PhpKey[] {
+    return Array.from(this.map.keys());
+  }
+
+  values(): any[] {
+    return Array.from(this.map.values());
+  }
+
+  entries(): Array<[PhpKey, any]> {
+    return Array.from(this.map.entries());
+  }
+
+  clone(): PhpArray {
+    const copy = new PhpArray();
+    copy.nextInt = this.nextInt;
+    for (const [k, v] of this.map.entries()) {
+      copy.map.set(k, v instanceof PhpArray ? v.clone() : v);
+    }
+    return copy;
+  }
+
+  isList(): boolean {
+    let i = 0;
+    for (const k of this.map.keys()) {
+      if (k !== i) return false;
+      i++;
+    }
+    return true;
+  }
+
+  toPlain(): any {
+    if (this.isList()) {
+      return this.values().map((v) => (v instanceof PhpArray ? v.toPlain() : v));
+    }
+    const obj: Record<string, any> = {};
+    for (const [k, v] of this.map.entries()) {
+      obj[String(k)] = v instanceof PhpArray ? v.toPlain() : v;
+    }
+    return obj;
+  }
+
+  [Symbol.iterator](): Iterator<any> {
+    return this.map.values();
+  }
+}
+
+export function phpArr(...entries: Array<[PhpKey | null, any]>): PhpArray {
+  return new PhpArray(entries);
+}
+
+export function phpList(...items: any[]): PhpArray {
+  const a = new PhpArray();
+  for (const item of items) a.push(item);
+  return a;
+}
+
+export function phpClone(v: any): any {
+  if (v instanceof PhpArray) return v.clone();
+  return v;
+}

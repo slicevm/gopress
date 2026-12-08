@@ -1,0 +1,42 @@
+services:
+  db:
+    image: mariadb:11.4
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${GOPRESS_DB_NAME:-wordpress}
+      MARIADB_USER: ${GOPRESS_DB_USER:-wordpress}
+      MARIADB_PASSWORD: ${GOPRESS_DB_PASS:?set GOPRESS_DB_PASS}
+      MARIADB_ROOT_PASSWORD: ${GOPRESS_DB_ROOT_PASS:?set GOPRESS_DB_ROOT_PASS}
+    volumes:
+      - gopress_db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  gopress:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${GOPRESS_PORT:-8080}:8080"
+    environment:
+      GOPRESS_ADDR: ":8080"
+      GOPRESS_SITE_URL: ${GOPRESS_SITE_URL:-http://localhost:8080}
+      GOPRESS_DB_DRIVER: "mysql"
+      GOPRESS_DB_DSN: "${GOPRESS_DB_USER:-wordpress}:${GOPRESS_DB_PASS}@tcp(db:3306)/${GOPRESS_DB_NAME:-wordpress}?parseTime=false"
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-openai/gpt-4o-mini}
+    volumes:
+      - ../bundles:/app/bundles
+      - gopress_uploads:/app/reference/wordpress/wp-content/uploads
+
+volumes:
+  gopress_db_data:
+  gopress_uploads:

@@ -1,0 +1,193 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api } from './api/client';
+import type { AgentMode, BootstrapData, PostItem } from './api/types';
+import { AppShell, type NavSection } from './design-system/patterns/AppShell';
+import { CommandPalette, type CommandAction } from './design-system/patterns/CommandPalette';
+import { ToastStack, type ToastMsg } from './design-system/primitives/Toast';
+import { AgentDrawer } from './features/AgentDrawer';
+import { AppearanceView } from './features/AppearanceView';
+import { CommentsView } from './features/CommentsView';
+import { ContentView } from './features/ContentView';
+import { DashboardView } from './features/DashboardView';
+import { MediaView } from './features/MediaView';
+import { PluginsView } from './features/PluginsView';
+import { SettingsView, UsersView } from './features/UsersSettingsView';
+
+export function App() {
+  const [boot, setBoot] = useState<BootstrapData | null>(null);
+  const [error, setError] = useState('');
+  const [activeNav, setActiveNav] = useState<NavSection>('dashboard');
+  const [darkMode, setDarkMode] = useState(() => localStorage.getItem('gp_theme') === 'dark');
+  const [copilotOpen, setCopilotOpen] = useState(true);
+  const [agentMode, setAgentMode] = useState<AgentMode>('admin');
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [activePost, setActivePost] = useState<PostItem | null>(null);
+  const [toasts, setToasts] = useState<ToastMsg[]>([]);
+
+  const pushToast = useCallback((tone: 'success' | 'error', text: string) => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev, { id, tone, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4000);
+  }, []);
+
+  const loadBootstrap = useCallback(async () => {
+    try {
+      const data = await api.bootstrap();
+      setBoot(data);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadBootstrap();
+  }, [loadBootstrap]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', darkMode ? 'dark' : 'light');
+    localStorage.setItem('gp_theme', darkMode ? 'dark' : 'light');
+  }, [darkMode]);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const commands: CommandAction[] = [
+    { id: 'dash', label: 'Go to Dashboard', group: 'Navigate', onSelect: () => setActiveNav('dashboard') },
+    { id: 'posts', label: 'Posts (Kanban Board & Table)', group: 'Content', onSelect: () => setActiveNav('posts') },
+    { id: 'pages', label: 'Pages', group: 'Content', onSelect: () => setActiveNav('pages') },
+    { id: 'media', label: 'Media Library & Upload', group: 'Content', onSelect: () => setActiveNav('media') },
+    { id: 'comments', label: 'Comments & Akismet Moderation', group: 'Content', onSelect: () => setActiveNav('comments') },
+    { id: 'themes', label: 'Themes & Child Themes', group: 'Extend', onSelect: () => setActiveNav('themes') },
+    { id: 'plugins', label: 'Plugins & SliceVM X-Ray', group: 'Extend', onSelect: () => setActiveNav('plugins') },
+    { id: 'settings', label: 'Settings & OpenRouter / OpenAI Key', group: 'System', onSelect: () => setActiveNav('settings') },
+    {
+      id: 'ai-import',
+      label: 'Launch AI Mode 1: Site Importer (FTP + DB)',
+      group: 'AI Agent',
+      onSelect: () => {
+        setAgentMode('importer');
+        setCopilotOpen(true);
+      },
+    },
+    {
+      id: 'ai-editor',
+      label: 'Launch AI Mode 2: Content Editor',
+      group: 'AI Agent',
+      onSelect: () => {
+        setAgentMode('editor');
+        setCopilotOpen(true);
+      },
+    },
+    {
+      id: 'ai-admin',
+      label: 'Launch AI Mode 3: Site Admin',
+      group: 'AI Agent',
+      onSelect: () => {
+        setAgentMode('admin');
+        setCopilotOpen(true);
+      },
+    },
+    {
+      id: 'dark',
+      label: darkMode ? 'Switch to Light Workspace' : 'Switch to Full Dark Mode',
+      group: 'Appearance',
+      onSelect: () => setDarkMode((d) => !d),
+    },
+  ];
+
+  if (error) {
+    return (
+      <div style={{ padding: 48, textAlign: 'center' }}>
+        <h2>Unable to load GoPress Admin</h2>
+        <p style={{ color: 'var(--gp-text-muted)' }}>{error}</p>
+        <a href="/wp-login.php">Sign in at /wp-login.php</a>
+      </div>
+    );
+  }
+
+  if (!boot) {
+    return (
+      <div
+        style={{
+          height: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          color: 'var(--gp-text-muted)',
+          fontWeight: 600,
+        }}
+      >
+        Booting GoPress 2026 Workspace...
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <AppShell
+        boot={boot}
+        activeNav={activeNav}
+        onNavigate={setActiveNav}
+        darkMode={darkMode}
+        onToggleDark={() => setDarkMode((d) => !d)}
+        copilotOpen={copilotOpen}
+        onToggleCopilot={() => setCopilotOpen((v) => !v)}
+        agentMode={agentMode}
+        onSelectAgentMode={setAgentMode}
+        onOpenPalette={() => setPaletteOpen(true)}
+        copilotPane={
+          <AgentDrawer
+            mode={agentMode}
+            onModeChange={setAgentMode}
+            activePost={activePost}
+            onClose={() => setCopilotOpen(false)}
+            onToast={pushToast}
+            onRefreshBoot={loadBootstrap}
+          />
+        }
+      >
+        {activeNav === 'dashboard' && (
+          <DashboardView
+            boot={boot}
+            onNavigate={setActiveNav}
+            onToast={pushToast}
+            onRefreshBoot={loadBootstrap}
+          />
+        )}
+        {(activeNav === 'posts' || activeNav === 'pages') && (
+          <ContentView
+            key={activeNav}
+            postType={activeNav === 'pages' ? 'page' : 'post'}
+            onToast={pushToast}
+            onRefreshBoot={loadBootstrap}
+            onActivePostChange={setActivePost}
+            onAskEditorAI={(post) => {
+              setActivePost(post);
+              setAgentMode('editor');
+              setCopilotOpen(true);
+            }}
+          />
+        )}
+        {activeNav === 'media' && <MediaView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
+        {activeNav === 'comments' && <CommentsView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
+        {activeNav === 'themes' && <AppearanceView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
+        {activeNav === 'plugins' && <PluginsView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
+        {activeNav === 'users' && <UsersView onToast={pushToast} />}
+        {activeNav === 'settings' && <SettingsView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
+      </AppShell>
+
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} actions={commands} />
+      <ToastStack toasts={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
+    </>
+  );
+}

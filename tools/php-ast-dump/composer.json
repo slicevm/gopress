@@ -1,0 +1,13 @@
+{
+  "name": "gopress/php-ast-dump",
+  "description": "Canonical PHP 7.0-8.4 AST JSON dumper using nikic/PHP-Parser v5 with NameResolver",
+  "type": "project",
+  "require": {
+    "php": ">=8.1",
+    "nikic/php-parser": "^5.4"
+  },
+  "config": {
+    "optimize-autoloader": true,
+    "sort-packages": true
+  }
+}

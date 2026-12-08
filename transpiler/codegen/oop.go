@@ -1,0 +1,238 @@
+package codegen
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/gopress/gopress/transpiler/astbridge"
+)
+
+func (e *Emitter) emitClass(n astbridge.Node) {
+	fullName := e.resolveDeclName(n)
+	isAnon := fullName == ""
+	if isAnon {
+		fullName = e.nextTmp("AnonClass")
+	} else {
+		e.fileRep.ClassesDefined = append(e.fileRep.ClassesDefined, fullName)
+	}
+	jsCls := phpClassIdent(fullName)
+
+	parentName := strings.TrimLeft(extractName(n["extends"]), `\`)
+	extendsClause := ""
+	if parentName != "" {
+		extendsClause = fmt.Sprintf(" extends ($ctx.getClass(%s) || class {})", jsStr(parentName))
+	}
+
+	var propNames []string
+	var propInits []string
+	var staticProps []string
+	var constDefs []string
+	var traitUses []string
+	var methods []astbridge.Node
+
+	for _, st := range asNodeSlice(n["stmts"]) {
+		switch st.Type() {
+		case "Stmt_Property":
+			flags := asInt(st["flags"])
+			isStatic := (flags & 8) != 0 // nikic Modifiers::STATIC = 8
+			for _, p := range asNodeSlice(st["props"]) {
+				pname := extractName(p["name"])
+				propNames = append(propNames, jsStr(pname))
+				defExpr := "null"
+				if d := asNode(p["default"]); d != nil {
+					defExpr = e.emitExpr(d)
+				}
+				if isStatic {
+					staticProps = append(staticProps, fmt.Sprintf("  static %s: any = %s;", safePropIdent(pname), defExpr))
+				} else {
+					propInits = append(propInits, fmt.Sprintf("  %s: any = %s;", safePropIdent(pname), defExpr))
+				}
+			}
+		case "Stmt_ClassConst":
+			for _, c := range asNodeSlice(st["consts"]) {
+				cname := extractName(c["name"])
+				val := e.emitExpr(asNode(c["value"]))
+				constDefs = append(constDefs, fmt.Sprintf("  static %s: any = %s;", safePropIdent(cname), val))
+			}
+		case "Stmt_TraitUse":
+			for _, tr := range asNodeSlice(st["traits"]) {
+				tname := strings.TrimLeft(extractName(tr), `\`)
+				if tname != "" {
+					traitUses = append(traitUses, tname)
+				}
+			}
+		case "Stmt_ClassMethod":
+			methods = append(methods, st)
+		}
+	}
+
+	e.line("class %s%s {", jsCls, extendsClause)
+	e.indent++
+	if len(propNames) > 0 {
+		e.line("static __php_props: string[] = [%s];", strings.Join(propNames, ", "))
+	}
+	for _, c := range constDefs {
+		e.buf.WriteString(strings.Repeat("  ", e.indent-1) + c + "\n")
+	}
+	for _, sp := range staticProps {
+		e.buf.WriteString(strings.Repeat("  ", e.indent-1) + sp + "\n")
+	}
+	for _, pi := range propInits {
+		e.buf.WriteString(strings.Repeat("  ", e.indent-1) + pi + "\n")
+	}
+
+	hasCtor := false
+	for _, m := range methods {
+		mName := extractName(m["name"])
+		if strings.EqualFold(mName, "__construct") {
+			hasCtor = true
+		}
+		e.emitClassMethod(m, fullName, parentName)
+	}
+	if !hasCtor && parentName != "" {
+		e.line("constructor(...__args: any[]) { super(...__args); }")
+	}
+	// Index signature helper so dynamic PHP properties ($this->foo = 1) satisfy strict TS
+	e.line("[key: string]: any;")
+
+	e.indent--
+	e.line("}")
+
+	// Apply any traits used by this class
+	for _, tr := range traitUses {
+		e.line("Object.assign(%s.prototype, $ctx.getClass(%s) || {});", jsCls, jsStr(tr))
+	}
+
+	if !isAnon {
+		e.line("$ctx.defineClass(%s, %s);", jsStr(fullName), jsCls)
+		// Also register short class name if namespaced for compatibility
+		if idx := strings.LastIndex(fullName, `\`); idx >= 0 {
+			short := fullName[idx+1:]
+			e.line("if (!$ctx.getClass(%s)) { $ctx.defineClass(%s, %s); }", jsStr(short), jsStr(short), jsCls)
+		}
+	}
+}
+
+func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName string) {
+	mName := extractName(m["name"])
+	if mName == "" {
+		return
+	}
+	flags := asInt(m["flags"])
+	isStatic := (flags & 8) != 0
+	isAbstract := (flags & 16) != 0
+	if isAbstract || m["stmts"] == nil {
+		return
+	}
+
+	mScope := newScope()
+	mScope.inClass = className
+	mScope.parentCls = parentName
+	mScope.inMethod = mName
+	mScope.isStatic = isStatic
+
+	paramsSig, paramSetup := e.buildParams(asNodeSlice(m["params"]), mScope)
+
+	e.pushScope(mScope)
+	body := e.captureStmts(asNodeSlice(m["stmts"]))
+	e.popScope()
+
+	var hoisted strings.Builder
+	e.writeHoistedVars(&hoisted, mScope, e.indent+1)
+
+	isCtor := strings.EqualFold(mName, "__construct")
+	if isCtor {
+		e.line("constructor(%s) {", paramsSig)
+		if parentName != "" {
+			e.line("  super();")
+		}
+		e.buf.WriteString(paramSetup)
+		e.buf.WriteString(hoisted.String())
+		e.buf.WriteString(body)
+		e.line("}")
+		// Also expose __m___construct so parent::__construct() works cleanly
+		e.line("\"__m___construct\"(%s): any {", paramsSig)
+		e.buf.WriteString(paramSetup)
+		e.buf.WriteString(hoisted.String())
+		e.buf.WriteString(body)
+		e.line("}")
+		return
+	}
+
+	prefix := ""
+	if isStatic {
+		prefix = "static "
+	}
+	e.line("%s%s(%s): any {", prefix, safeMethodIdent(mName), paramsSig)
+	if mScope.isGenerator {
+		e.line("  const __yields = new PhpArray();")
+	}
+	e.buf.WriteString(paramSetup)
+	e.buf.WriteString(hoisted.String())
+	e.buf.WriteString(body)
+	if mScope.isGenerator {
+		e.line("  return __yields;")
+	}
+	e.line("}")
+}
+
+func (e *Emitter) emitTrait(n astbridge.Node) {
+	fullName := e.resolveDeclName(n)
+	if fullName == "" {
+		return
+	}
+	e.line("$ctx.defineClass(%s, {", jsStr(fullName))
+	e.indent++
+	for _, st := range asNodeSlice(n["stmts"]) {
+		if st.Type() != "Stmt_ClassMethod" || st["stmts"] == nil {
+			continue
+		}
+		mName := extractName(st["name"])
+		mScope := newScope()
+		mScope.inClass = fullName
+		mScope.inMethod = mName
+		paramsSig, paramSetup := e.buildParams(asNodeSlice(st["params"]), mScope)
+		e.pushScope(mScope)
+		body := e.captureStmts(asNodeSlice(st["stmts"]))
+		e.popScope()
+		var hoisted strings.Builder
+		e.writeHoistedVars(&hoisted, mScope, e.indent+1)
+		e.line("%s(%s): any {", safeMethodIdent(mName), paramsSig)
+		e.buf.WriteString(paramSetup)
+		e.buf.WriteString(hoisted.String())
+		e.buf.WriteString(body)
+		e.line("},")
+	}
+	e.indent--
+	e.line("});")
+}
+
+func (e *Emitter) emitEnum(n astbridge.Node) {
+	fullName := e.resolveDeclName(n)
+	if fullName == "" {
+		return
+	}
+	e.line("$ctx.defineClass(%s, {", jsStr(fullName))
+	e.indent++
+	for _, st := range asNodeSlice(n["stmts"]) {
+		if st.Type() == "Stmt_EnumCase" {
+			cname := extractName(st["name"])
+			val := jsStr(cname)
+			if ex := asNode(st["expr"]); ex != nil {
+				val = e.emitExpr(ex)
+			}
+			e.line("%s: { name: %s, value: %s },", safePropIdent(cname), jsStr(cname), val)
+		}
+	}
+	e.indent--
+	e.line("});")
+}
+
+func safePropIdent(name string) string {
+	return jsStr(name)
+}
+
+func safeMethodIdent(name string) string {
+	// Prefix all PHP class methods with __m_ so PHP's dual property/method namespaces never collide in JS!
+	return jsStr("__m_" + name)
+}

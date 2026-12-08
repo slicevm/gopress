@@ -1,0 +1,196 @@
+package options
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/gopress/gopress/internal/db"
+	"github.com/gopress/gopress/internal/hooks"
+	"github.com/gopress/gopress/internal/phpser"
+)
+
+// Store manages wp_options and WordPress transients with autoload caching and hooks.
+type Store struct {
+	wpdb  *db.WPDB
+	hooks *hooks.Registry
+	mu    sync.RWMutex
+	cache map[string]string
+	miss  map[string]bool
+}
+
+// NewStore creates a Store backed by WPDB and hooks.
+func NewStore(wpdb *db.WPDB, h *hooks.Registry) *Store {
+	return &Store{
+		wpdb:  wpdb,
+		hooks: h,
+		cache: make(map[string]string),
+		miss:  make(map[string]bool),
+	}
+}
+
+// LoadAutoload populates the in-memory cache with all autoloaded wp_options (matching wp_load_alloptions).
+func (s *Store) LoadAutoload(ctx context.Context) error {
+	table := s.wpdb.MustTable("options")
+	rows, err := s.wpdb.GetResults(ctx,
+		"SELECT option_name, option_value FROM `"+table+"` WHERE autoload IN ('yes', 'on', 'auto', 'auto-on')")
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range rows {
+		name := fmt.Sprint(r["option_name"])
+		val := fmt.Sprint(r["option_value"])
+		s.cache[name] = val
+		delete(s.miss, name)
+	}
+	return nil
+}
+
+// Snapshot returns a flat copy of cached raw options for zero-IPC pre-seeding into SliceVM.
+func (s *Store) Snapshot() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]string, len(s.cache))
+	for k, v := range s.cache {
+		out[k] = v
+	}
+	return out
+}
+
+// Get mimics WordPress's get_option($option, $default).
+func (s *Store) Get(ctx context.Context, name string, defaultVal any) (any, error) {
+	if s.hooks != nil {
+		pre, err := s.hooks.ApplyFilters(ctx, "pre_option_"+name, false, name, defaultVal)
+		if err != nil {
+			return nil, err
+		}
+		if b, isBool := pre.(bool); !isBool || b {
+			return pre, nil
+		}
+	}
+
+	s.mu.RLock()
+	raw, ok := s.cache[name]
+	knownMiss := s.miss[name]
+	s.mu.RUnlock()
+
+	if !ok && !knownMiss {
+		table := s.wpdb.MustTable("options")
+		v, err := s.wpdb.GetVar(ctx, "SELECT option_value FROM `"+table+"` WHERE option_name = ? LIMIT 1", name)
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		if v == nil {
+			s.miss[name] = true
+			s.mu.Unlock()
+			return defaultVal, nil
+		}
+		raw = fmt.Sprint(v)
+		s.cache[name] = raw
+		s.mu.Unlock()
+	} else if knownMiss {
+		return defaultVal, nil
+	}
+
+	decoded := phpser.MaybeUnserialize(raw)
+	if s.hooks != nil {
+		var err error
+		decoded, err = s.hooks.ApplyFilters(ctx, "option_"+name, decoded, name)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return decoded, nil
+}
+
+// GetString is a typed convenience wrapper around Get.
+func (s *Store) GetString(ctx context.Context, name, fallback string) string {
+	v, err := s.Get(ctx, name, fallback)
+	if err != nil || v == nil {
+		return fallback
+	}
+	return fmt.Sprint(v)
+}
+
+// Update mimics WordPress's update_option($option, $value).
+func (s *Store) Update(ctx context.Context, name string, value any) error {
+	raw, err := phpser.MaybeSerialize(value)
+	if err != nil {
+		return err
+	}
+	table := s.wpdb.MustTable("options")
+	existing, err := s.wpdb.GetVar(ctx, "SELECT option_id FROM `"+table+"` WHERE option_name = ? LIMIT 1", name)
+	if err != nil {
+		return err
+	}
+	if existing == nil {
+		_, err = s.wpdb.Insert(ctx, table, map[string]any{
+			"option_name":  name,
+			"option_value": raw,
+			"autoload":     "yes",
+		})
+	} else {
+		_, err = s.wpdb.Update(ctx, table, map[string]any{"option_value": raw}, map[string]any{"option_name": name})
+	}
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.cache[name] = raw
+	delete(s.miss, name)
+	s.mu.Unlock()
+
+	if s.hooks != nil {
+		_ = s.hooks.DoAction(ctx, "update_option_"+name, value)
+	}
+	return nil
+}
+
+// Delete mimics delete_option($option).
+func (s *Store) Delete(ctx context.Context, name string) error {
+	table := s.wpdb.MustTable("options")
+	_, err := s.wpdb.Delete(ctx, table, map[string]any{"option_name": name})
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.cache, name)
+	s.miss[name] = true
+	s.mu.Unlock()
+	return nil
+}
+
+// GetTransient mimics get_transient($transient).
+func (s *Store) GetTransient(ctx context.Context, key string) (any, bool, error) {
+	timeoutRaw, err := s.Get(ctx, "_transient_timeout_"+key, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if timeoutRaw != nil {
+		if ts, err := strconv.ParseInt(fmt.Sprint(timeoutRaw), 10, 64); err == nil && ts > 0 && ts < time.Now().Unix() {
+			_ = s.Delete(ctx, "_transient_"+key)
+			_ = s.Delete(ctx, "_transient_timeout_"+key)
+			return nil, false, nil
+		}
+	}
+	val, err := s.Get(ctx, "_transient_"+key, nil)
+	if err != nil || val == nil {
+		return nil, false, err
+	}
+	return val, true, nil
+}
+
+// SetTransient mimics set_transient($transient, $value, $expiration).
+func (s *Store) SetTransient(ctx context.Context, key string, value any, expirationSeconds int64) error {
+	if expirationSeconds > 0 {
+		if err := s.Update(ctx, "_transient_timeout_"+key, time.Now().Unix()+expirationSeconds); err != nil {
+			return err
+		}
+	}
+	return s.Update(ctx, "_transient_"+key, value)
+}

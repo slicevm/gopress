@@ -1,0 +1,46 @@
+# GoPress .gitignore
+
+# Reference WordPress & downloaded upstream themes/plugins (fetched by scripts)
+reference/
+!reference/.gitkeep
+
+# Build outputs & binaries
+/bin/
+/dist/
+web/admin/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.html
+
+# Generated transpiled bundles & SliceVM .cas caches
+bundles/
+*.cas
+.slice/
+
+# Local runtime & database state
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+env/data/
+env/.env
+
+# Node / TypeScript / Rust / Composer artifacts
+node_modules/
+**/node_modules/
+*.tsbuildinfo
+runtime/slice-host/target/
+tools/php-ast-dump/vendor/
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.log

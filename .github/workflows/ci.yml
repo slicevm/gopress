@@ -1,0 +1,45 @@
+name: GoPress CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  build-and-test:
+    name: Admin SPA + Go Core + Security + Transpiler
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/admin/package-lock.json
+
+      - name: Build React 19 Admin SPA (typecheck + bundle)
+        working-directory: web/admin
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Run Go unit, security, cache, cron, agent & transpiler tests
+        run: go test -race -count=1 ./internal/... ./transpiler/...
+
+      - name: Build production binaries
+        run: |
+          go build -o bin/gopress ./cmd/gopress
+          go build -o bin/gopress-transpile ./cmd/gopress-transpile

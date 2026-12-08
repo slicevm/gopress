@@ -1,0 +1,194 @@
+import type {
+  AgentChatResponse,
+  AgentMode,
+  AuditEntry,
+  BootstrapData,
+  CommentItem,
+  MediaItem,
+  ModuleSourceView,
+  PluginItem,
+  PostItem,
+  RevisionItem,
+  SandboxTelemetry,
+  SettingsData,
+  ThemeItem,
+  TraceItem,
+  UserRow,
+} from './types';
+
+let csrfNonce = '';
+
+export function setNonce(nonce: string) {
+  csrfNonce = nonce;
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (csrfNonce) {
+    headers.set('X-WP-Nonce', csrfNonce);
+  }
+  if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(`/wp-json/gopress/v1${path}`, {
+    ...init,
+    credentials: 'same-origin',
+    headers,
+  });
+
+  if (res.status === 401) {
+    window.location.href = `/wp-login.php?redirect_to=${encodeURIComponent(window.location.pathname)}`;
+    throw new Error('Authentication required');
+  }
+
+  const text = await res.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { error: text };
+  }
+
+  if (!res.ok) {
+    const errObj = data as { error?: string; message?: string } | null;
+    throw new Error(errObj?.error || errObj?.message || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export const api = {
+  async bootstrap(): Promise<BootstrapData> {
+    const data = await apiFetch<BootstrapData>('/bootstrap');
+    if (data.nonce) setNonce(data.nonce);
+    return data;
+  },
+
+  listPosts(postType = 'post', status = 'any', search = ''): Promise<PostItem[]> {
+    const params = new URLSearchParams({ post_type: postType, status });
+    if (search) params.set('search', search);
+    return apiFetch<PostItem[]>(`/posts?${params.toString()}`);
+  },
+
+  createPost(payload: Partial<PostItem>): Promise<PostItem> {
+    return apiFetch<PostItem>('/posts', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  updatePost(id: number, payload: Partial<PostItem>): Promise<PostItem> {
+    return apiFetch<PostItem>(`/posts/${id}`, { method: 'PUT', body: JSON.stringify(payload) });
+  },
+
+  trashPost(id: number): Promise<{ id: number; status: string }> {
+    return apiFetch(`/posts/${id}`, { method: 'DELETE' });
+  },
+
+  getRevisions(id: number): Promise<RevisionItem[]> {
+    return apiFetch<RevisionItem[]>(`/posts/${id}/revisions`);
+  },
+
+  listComments(): Promise<CommentItem[]> {
+    return apiFetch<CommentItem[]>('/comments');
+  },
+
+  moderateComment(id: number, action: 'approve' | 'hold' | 'spam' | 'delete'): Promise<unknown> {
+    return apiFetch(`/comments/${id}/status`, { method: 'POST', body: JSON.stringify({ action }) });
+  },
+
+  listMedia(): Promise<MediaItem[]> {
+    return apiFetch<MediaItem[]>('/media');
+  },
+
+  uploadMedia(file: File): Promise<MediaItem> {
+    const fd = new FormData();
+    fd.append('file', file);
+    return apiFetch<MediaItem>('/media/upload', { method: 'POST', body: fd });
+  },
+
+  listThemes(): Promise<ThemeItem[]> {
+    return apiFetch<ThemeItem[]>('/themes');
+  },
+
+  activateTheme(slug: string, parent: string): Promise<unknown> {
+    return apiFetch('/themes/activate', { method: 'POST', body: JSON.stringify({ slug, parent }) });
+  },
+
+  listPlugins(): Promise<PluginItem[]> {
+    return apiFetch<PluginItem[]>('/plugins');
+  },
+
+  togglePlugin(file: string, active: boolean): Promise<unknown> {
+    return apiFetch('/plugins/toggle', { method: 'POST', body: JSON.stringify({ file, active }) });
+  },
+
+  listSandboxes(): Promise<SandboxTelemetry[]> {
+    return apiFetch<SandboxTelemetry[]>('/sandboxes');
+  },
+
+  toggleSandbox(slug: string, entryFile: string, active: boolean): Promise<unknown> {
+    return apiFetch('/sandboxes/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ slug, entry_file: entryFile, active }),
+    });
+  },
+
+  getSandboxSource(kind: string, slug: string, file = ''): Promise<ModuleSourceView> {
+    const params = new URLSearchParams({ kind, slug });
+    if (file) params.set('file', file);
+    return apiFetch<ModuleSourceView>(`/sandboxes/source?${params.toString()}`);
+  },
+
+  uploadPluginZip(file: File): Promise<{ ok: boolean; duration_ms: number; manifest: { slug: string; name: string } }> {
+    const fd = new FormData();
+    fd.append('file', file);
+    return apiFetch('/plugins/upload', { method: 'POST', body: fd });
+  },
+
+  getPluginScreen(page: string): Promise<{ page: string; html: string }> {
+    return apiFetch(`/plugin-screen?page=${encodeURIComponent(page)}`);
+  },
+
+  listUsers(): Promise<UserRow[]> {
+    return apiFetch<UserRow[]>('/users');
+  },
+
+  getSettings(): Promise<SettingsData> {
+    return apiFetch<SettingsData>('/settings');
+  },
+
+  saveSettings(payload: Partial<SettingsData> & { ai_api_key?: string }): Promise<SettingsData> {
+    return apiFetch<SettingsData>('/settings', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  getTraces(): Promise<TraceItem[]> {
+    return apiFetch<TraceItem[]>('/traces');
+  },
+
+  getTranspilerReport(): Promise<Record<string, unknown>> {
+    return apiFetch<Record<string, unknown>>('/transpiler-report');
+  },
+
+  agentChat(mode: AgentMode, message: string, context: Record<string, unknown> = {}): Promise<AgentChatResponse> {
+    return apiFetch<AgentChatResponse>('/agent/chat', {
+      method: 'POST',
+      body: JSON.stringify({ mode, message, context }),
+    });
+  },
+
+  agentApprove(approvalId: string, decision: 'approve' | 'reject'): Promise<{ status: string; summary?: string }> {
+    return apiFetch('/agent/approve', {
+      method: 'POST',
+      body: JSON.stringify({ approval_id: approvalId, decision }),
+    });
+  },
+
+  createImportSession(payload: Record<string, unknown>): Promise<{ job_id: string; protocol: string; message: string }> {
+    return apiFetch('/agent/import/session', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getAgentAudit(): Promise<AuditEntry[]> {
+    return apiFetch<AuditEntry[]>('/agent/audit');
+  },
+};

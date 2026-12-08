@@ -1,0 +1,188 @@
+package assets
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/gopress/gopress/internal/content"
+)
+
+// Asset represents an enqueued WordPress script or stylesheet (WP_Scripts / WP_Styles).
+type Asset struct {
+	Handle   string
+	Src      string
+	Deps     []string
+	Version  string
+	Media    string // styles only
+	InFooter bool   // scripts only
+	Inline   []string
+	Localized map[string]any
+}
+
+// Queue manages registered and enqueued styles and scripts with topological dependency sorting.
+type Queue struct {
+	mu             sync.RWMutex
+	styles         map[string]*Asset
+	scripts        map[string]*Asset
+	enqueuedStyles []string
+	enqueuedScript []string
+}
+
+// NewQueue creates an empty asset queue.
+func NewQueue() *Queue {
+	return &Queue{
+		styles:  make(map[string]*Asset),
+		scripts: make(map[string]*Asset),
+	}
+}
+
+// RegisterStyle mimics wp_register_style().
+func (q *Queue) RegisterStyle(handle, src string, deps []string, ver, media string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if media == "" {
+		media = "all"
+	}
+	q.styles[handle] = &Asset{Handle: handle, Src: src, Deps: deps, Version: ver, Media: media}
+}
+
+// EnqueueStyle mimics wp_enqueue_style().
+func (q *Queue) EnqueueStyle(handle, src string, deps []string, ver, media string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if src != "" || q.styles[handle] == nil {
+		if media == "" {
+			media = "all"
+		}
+		q.styles[handle] = &Asset{Handle: handle, Src: src, Deps: deps, Version: ver, Media: media}
+	}
+	for _, h := range q.enqueuedStyles {
+		if h == handle {
+			return
+		}
+	}
+	q.enqueuedStyles = append(q.enqueuedStyles, handle)
+}
+
+// RegisterScript mimics wp_register_script().
+func (q *Queue) RegisterScript(handle, src string, deps []string, ver string, inFooter bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.scripts[handle] = &Asset{
+		Handle: handle, Src: src, Deps: deps, Version: ver, InFooter: inFooter,
+		Localized: make(map[string]any),
+	}
+}
+
+// EnqueueScript mimics wp_enqueue_script().
+func (q *Queue) EnqueueScript(handle, src string, deps []string, ver string, inFooter bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if src != "" || q.scripts[handle] == nil {
+		q.scripts[handle] = &Asset{
+			Handle: handle, Src: src, Deps: deps, Version: ver, InFooter: inFooter,
+			Localized: make(map[string]any),
+		}
+	}
+	for _, h := range q.enqueuedScript {
+		if h == handle {
+			return
+		}
+	}
+	q.enqueuedScript = append(q.enqueuedScript, handle)
+}
+
+// LocalizeScript mimics wp_localize_script($handle, $object_name, $l10n).
+func (q *Queue) LocalizeScript(handle, objectName string, data any) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	sc, ok := q.scripts[handle]
+	if !ok {
+		return false
+	}
+	if sc.Localized == nil {
+		sc.Localized = make(map[string]any)
+	}
+	sc.Localized[objectName] = data
+	return true
+}
+
+// RenderStyles returns HTML <link> tags in dependency order for wp_head.
+func (q *Queue) RenderStyles() string {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	ordered := resolveOrder(q.enqueuedStyles, q.styles)
+	var b strings.Builder
+	for _, a := range ordered {
+		if a.Src == "" {
+			continue
+		}
+		href := withVersion(a.Src, a.Version)
+		fmt.Fprintf(&b, "<link rel='stylesheet' id='%s-css' href='%s' media='%s' />\n",
+			content.EscAttr(a.Handle), content.EscURL(href), content.EscAttr(a.Media))
+	}
+	return b.String()
+}
+
+// RenderScripts returns HTML <script> tags for header (inFooter=false) or footer (inFooter=true).
+func (q *Queue) RenderScripts(inFooter bool) string {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	ordered := resolveOrder(q.enqueuedScript, q.scripts)
+	var b strings.Builder
+	for _, a := range ordered {
+		if a.InFooter != inFooter {
+			continue
+		}
+		for objName, data := range a.Localized {
+			encoded, err := json.Marshal(data)
+			if err == nil {
+				fmt.Fprintf(&b, "<script id='%s-js-extra'>var %s = %s;</script>\n",
+					content.EscAttr(a.Handle), objName, string(encoded))
+			}
+		}
+		if a.Src != "" {
+			src := withVersion(a.Src, a.Version)
+			fmt.Fprintf(&b, "<script src='%s' id='%s-js'></script>\n",
+				content.EscURL(src), content.EscAttr(a.Handle))
+		}
+	}
+	return b.String()
+}
+
+func resolveOrder(enqueued []string, reg map[string]*Asset) []*Asset {
+	visited := make(map[string]bool)
+	var out []*Asset
+	var visit func(string)
+	visit = func(h string) {
+		if visited[h] {
+			return
+		}
+		visited[h] = true
+		a, ok := reg[h]
+		if !ok {
+			return
+		}
+		for _, dep := range a.Deps {
+			visit(dep)
+		}
+		out = append(out, a)
+	}
+	for _, h := range enqueued {
+		visit(h)
+	}
+	return out
+}
+
+func withVersion(raw, ver string) string {
+	if ver == "" {
+		return raw
+	}
+	sep := "?"
+	if strings.Contains(raw, "?") {
+		sep = "&"
+	}
+	return raw + sep + "ver=" + ver
+}

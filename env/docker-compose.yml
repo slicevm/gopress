@@ -1,0 +1,94 @@
+services:
+  db:
+    image: mariadb:11.4
+    container_name: gopress-db
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: wordpress_dev_pass
+      MARIADB_ROOT_PASSWORD: root_dev_pass
+    ports:
+      - "3307:3306"
+    volumes:
+      - db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: gopress-mailpit
+    restart: unless-stopped
+    ports:
+      - "8025:8025"
+      - "1025:1025"
+
+  wp-php:
+    image: wordpress:php8.4-apache
+    container_name: gopress-wp-oracle
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    ports:
+      - "8081:80"
+    environment:
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: wordpress_dev_pass
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_TABLE_PREFIX: wp_
+      WORDPRESS_AUTH_KEY: "gopress-dev-auth-key-0123456789abcdef"
+      WORDPRESS_SECURE_AUTH_KEY: "gopress-dev-secure-auth-key-0123456789abcdef"
+      WORDPRESS_LOGGED_IN_KEY: "gopress-dev-logged-in-key-0123456789abcdef"
+      WORDPRESS_NONCE_KEY: "gopress-dev-nonce-key-0123456789abcdef"
+      WORDPRESS_AUTH_SALT: "gopress-dev-auth-salt-0123456789abcdef"
+      WORDPRESS_SECURE_AUTH_SALT: "gopress-dev-secure-auth-salt-0123456789abcdef"
+      WORDPRESS_LOGGED_IN_SALT: "gopress-dev-logged-in-salt-0123456789abcdef"
+      WORDPRESS_NONCE_SALT: "gopress-dev-nonce-salt-0123456789abcdef"
+      WORDPRESS_CONFIG_EXTRA: |
+        define('WP_DEBUG', true);
+        define('WP_DEBUG_LOG', true);
+        define('WP_DEBUG_DISPLAY', false);
+        define('GOPRESS_MAILPIT_HOST', 'mailpit');
+        define('GOPRESS_MAILPIT_PORT', 1025);
+    volumes:
+      - wp_html:/var/www/html
+      - ../reference/themes/twentytwentyone:/var/www/html/wp-content/themes/twentytwentyone:ro
+      - ../themes/twentytwentyone-showcase:/var/www/html/wp-content/themes/twentytwentyone-showcase:ro
+      - ../reference/plugins/contact-form-7:/var/www/html/wp-content/plugins/contact-form-7:ro
+      - ../reference/plugins/advanced-custom-fields:/var/www/html/wp-content/plugins/advanced-custom-fields:ro
+      - ./mu-plugins/mailpit-smtp.php:/var/www/html/wp-content/mu-plugins/mailpit-smtp.php:ro
+
+  wp-seed:
+    image: wordpress:cli-php8.4
+    container_name: gopress-wp-seed
+    profiles: ["seed"]
+    depends_on:
+      db:
+        condition: service_healthy
+      wp-php:
+        condition: service_started
+    user: "33:33"
+    environment:
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: wordpress_dev_pass
+      WORDPRESS_DB_NAME: wordpress
+    volumes:
+      - wp_html:/var/www/html
+      - ../reference/themes/twentytwentyone:/var/www/html/wp-content/themes/twentytwentyone:ro
+      - ../themes/twentytwentyone-showcase:/var/www/html/wp-content/themes/twentytwentyone-showcase:ro
+      - ../reference/plugins/contact-form-7:/var/www/html/wp-content/plugins/contact-form-7:ro
+      - ../reference/plugins/advanced-custom-fields:/var/www/html/wp-content/plugins/advanced-custom-fields:ro
+      - ./seed:/seed:ro
+    entrypoint: ["sh", "/seed/init-oracle.sh"]
+
+volumes:
+  db_data:
+  wp_html:

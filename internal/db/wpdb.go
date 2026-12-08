@@ -1,0 +1,407 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+	_ "modernc.org/sqlite"
+
+	"github.com/gopress/gopress/internal/security"
+)
+
+// QueryTrace captures a single SQL query execution for diagnostics and waterfall visualization.
+type QueryTrace struct {
+	SQL        string        `json:"sql"`
+	ArgCount   int           `json:"arg_count"`
+	DurationMs float64       `json:"duration_ms"`
+	Error      string        `json:"error,omitempty"`
+}
+
+// TraceFunc receives query trace notifications.
+type TraceFunc func(QueryTrace)
+
+// WPDB mirrors WordPress's $wpdb database abstraction with strict parameterized queries.
+type WPDB struct {
+	db      *sql.DB
+	driver  string // "mysql" or "sqlite"
+	prefix  string
+	mu      sync.RWMutex
+	onTrace TraceFunc
+}
+
+// Open connects to MariaDB/MySQL or SQLite and validates table prefix safety.
+func Open(driver, dsn, prefix string) (*WPDB, error) {
+	if err := security.ValidateSQLIdentifier(prefix); err != nil {
+		return nil, fmt.Errorf("db: invalid table prefix %q: %w", prefix, err)
+	}
+	sqlDriver := driver
+	if driver == "sqlite3" {
+		sqlDriver = "sqlite"
+	}
+	conn, err := sql.Open(sqlDriver, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("db: open %s: %w", driver, err)
+	}
+	if sqlDriver == "mysql" {
+		conn.SetMaxOpenConns(25)
+		conn.SetMaxIdleConns(10)
+		conn.SetConnMaxLifetime(5 * time.Minute)
+	} else {
+		// SQLite works best with serialized writes in-process.
+		conn.SetMaxOpenConns(1)
+	}
+	if err := conn.Ping(); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("db: ping %s: %w", driver, err)
+	}
+	return &WPDB{db: conn, driver: sqlDriver, prefix: prefix}, nil
+}
+
+// Close closes the underlying connection pool.
+func (w *WPDB) Close() error { return w.db.Close() }
+
+// Driver returns "mysql" or "sqlite".
+func (w *WPDB) Driver() string { return w.driver }
+
+// Prefix returns the configured table prefix (e.g. "wp_").
+func (w *WPDB) Prefix() string { return w.prefix }
+
+// RawDB exposes the underlying *sql.DB for advanced migrations/tests.
+func (w *WPDB) RawDB() *sql.DB { return w.db }
+
+// SetTracer registers an optional query trace hook.
+func (w *WPDB) SetTracer(fn TraceFunc) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.onTrace = fn
+}
+
+func (w *WPDB) recordTrace(q string, argc int, start time.Time, err error) {
+	w.mu.RLock()
+	fn := w.onTrace
+	w.mu.RUnlock()
+	if fn == nil {
+		return
+	}
+	t := QueryTrace{
+		SQL:        q,
+		ArgCount:   argc,
+		DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+	}
+	if err != nil {
+		t.Error = err.Error()
+	}
+	fn(t)
+}
+
+// Table safely builds "<prefix><name>" after validating name as a strict SQL identifier.
+func (w *WPDB) Table(name string) (string, error) {
+	if err := security.ValidateSQLIdentifier(name); err != nil {
+		return "", fmt.Errorf("db: invalid table name %q: %w", name, err)
+	}
+	return w.prefix + name, nil
+}
+
+// MustTable returns "<prefix><name>" for known static core table names.
+func (w *WPDB) MustTable(name string) string {
+	t, err := w.Table(name)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+// Prepare safely converts a WordPress $wpdb->prepare() template (%s, %d, %f, %i, %%)
+// into a parameterized SQL statement and bound args slice.
+// Security: NEVER interpolates user values into SQL strings — always emits `?` placeholders.
+func (w *WPDB) Prepare(format string, args ...any) (string, []any, error) {
+	var b strings.Builder
+	b.Grow(len(format))
+	bound := make([]any, 0, len(args))
+	argIdx := 0
+
+	for i := 0; i < len(format); i++ {
+		if format[i] != '%' {
+			b.WriteByte(format[i])
+			continue
+		}
+		if i+1 >= len(format) {
+			return "", nil, errors.New("db: trailing '%' in prepare template")
+		}
+		i++
+		spec := format[i]
+		if spec == '%' {
+			b.WriteByte('%')
+			continue
+		}
+		if argIdx >= len(args) {
+			return "", nil, fmt.Errorf("db: not enough arguments for placeholder %%%c at offset %d", spec, i)
+		}
+		val := args[argIdx]
+		argIdx++
+
+		switch spec {
+		case 's':
+			b.WriteByte('?')
+			bound = append(bound, fmt.Sprint(val))
+		case 'd':
+			b.WriteByte('?')
+			n, err := toInt64(val)
+			if err != nil {
+				return "", nil, fmt.Errorf("db: %%d expects integer: %w", err)
+			}
+			bound = append(bound, n)
+		case 'f':
+			b.WriteByte('?')
+			f, err := toFloat64(val)
+			if err != nil {
+				return "", nil, fmt.Errorf("db: %%f expects float: %w", err)
+			}
+			bound = append(bound, f)
+		case 'i':
+			ident := fmt.Sprint(val)
+			if err := security.ValidateSQLIdentifier(ident); err != nil {
+				return "", nil, fmt.Errorf("db: %%i invalid identifier %q: %w", ident, err)
+			}
+			b.WriteByte('`')
+			b.WriteString(ident)
+			b.WriteByte('`')
+		default:
+			return "", nil, fmt.Errorf("db: unsupported placeholder %%%c", spec)
+		}
+	}
+	return b.String(), bound, nil
+}
+
+// GetResults executes a parameterized query and returns all rows as maps.
+func (w *WPDB) GetResults(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
+	start := time.Now()
+	rows, err := w.db.QueryContext(ctx, query, args...)
+	w.recordTrace(query, len(args), start, err)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	var results []map[string]any
+	for rows.Next() {
+		raw := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range raw {
+			ptrs[i] = &raw[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		row := make(map[string]any, len(cols))
+		for i, col := range cols {
+			row[col] = normalizeDriverValue(raw[i])
+		}
+		results = append(results, row)
+	}
+	return results, rows.Err()
+}
+
+// GetRow executes a query and returns the first row or nil if none.
+func (w *WPDB) GetRow(ctx context.Context, query string, args ...any) (map[string]any, error) {
+	rows, err := w.GetResults(ctx, query, args...)
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	return rows[0], nil
+}
+
+// GetVar executes a query and returns the first column of the first row.
+func (w *WPDB) GetVar(ctx context.Context, query string, args ...any) (any, error) {
+	start := time.Now()
+	rows, err := w.db.QueryContext(ctx, query, args...)
+	w.recordTrace(query, len(args), start, err)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, rows.Err()
+	}
+	var val any
+	if err := rows.Scan(&val); err != nil {
+		return nil, err
+	}
+	return normalizeDriverValue(val), nil
+}
+
+// GetCol executes a query and returns the first column of every row.
+func (w *WPDB) GetCol(ctx context.Context, query string, args ...any) ([]any, error) {
+	start := time.Now()
+	rows, err := w.db.QueryContext(ctx, query, args...)
+	w.recordTrace(query, len(args), start, err)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []any
+	for rows.Next() {
+		var val any
+		if err := rows.Scan(&val); err != nil {
+			return nil, err
+		}
+		out = append(out, normalizeDriverValue(val))
+	}
+	return out, rows.Err()
+}
+
+// Exec executes an INSERT/UPDATE/DELETE statement with bound parameters.
+func (w *WPDB) Exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	start := time.Now()
+	res, err := w.db.ExecContext(ctx, query, args...)
+	w.recordTrace(query, len(args), start, err)
+	return res, err
+}
+
+// Insert safely inserts a map of column->value into a validated table name.
+func (w *WPDB) Insert(ctx context.Context, table string, data map[string]any) (int64, error) {
+	if err := security.ValidateSQLIdentifier(table); err != nil {
+		return 0, err
+	}
+	if len(data) == 0 {
+		return 0, errors.New("db: insert requires at least one column")
+	}
+	cols := make([]string, 0, len(data))
+	placeholders := make([]string, 0, len(data))
+	args := make([]any, 0, len(data))
+	for col, val := range data {
+		if err := security.ValidateSQLIdentifier(col); err != nil {
+			return 0, err
+		}
+		cols = append(cols, "`"+col+"`")
+		placeholders = append(placeholders, "?")
+		args = append(args, val)
+	}
+	q := fmt.Sprintf("INSERT INTO `%s` (%s) VALUES (%s)", table, strings.Join(cols, ", "), strings.Join(placeholders, ", "))
+	res, err := w.Exec(ctx, q, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// Update safely updates validated columns in table matching validated where clauses.
+func (w *WPDB) Update(ctx context.Context, table string, data map[string]any, where map[string]any) (int64, error) {
+	if err := security.ValidateSQLIdentifier(table); err != nil {
+		return 0, err
+	}
+	if len(data) == 0 || len(where) == 0 {
+		return 0, errors.New("db: update requires non-empty data and where clauses")
+	}
+	sets := make([]string, 0, len(data))
+	args := make([]any, 0, len(data)+len(where))
+	for col, val := range data {
+		if err := security.ValidateSQLIdentifier(col); err != nil {
+			return 0, err
+		}
+		sets = append(sets, "`"+col+"` = ?")
+		args = append(args, val)
+	}
+	conds := make([]string, 0, len(where))
+	for col, val := range where {
+		if err := security.ValidateSQLIdentifier(col); err != nil {
+			return 0, err
+		}
+		conds = append(conds, "`"+col+"` = ?")
+		args = append(args, val)
+	}
+	q := fmt.Sprintf("UPDATE `%s` SET %s WHERE %s", table, strings.Join(sets, ", "), strings.Join(conds, " AND "))
+	res, err := w.Exec(ctx, q, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// Delete safely deletes rows matching validated where clauses.
+func (w *WPDB) Delete(ctx context.Context, table string, where map[string]any) (int64, error) {
+	if err := security.ValidateSQLIdentifier(table); err != nil {
+		return 0, err
+	}
+	if len(where) == 0 {
+		return 0, errors.New("db: delete requires non-empty where clause")
+	}
+	conds := make([]string, 0, len(where))
+	args := make([]any, 0, len(where))
+	for col, val := range where {
+		if err := security.ValidateSQLIdentifier(col); err != nil {
+			return 0, err
+		}
+		conds = append(conds, "`"+col+"` = ?")
+		args = append(args, val)
+	}
+	q := fmt.Sprintf("DELETE FROM `%s` WHERE %s", table, strings.Join(conds, " AND "))
+	res, err := w.Exec(ctx, q, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func normalizeDriverValue(v any) any {
+	switch x := v.(type) {
+	case []byte:
+		return string(x)
+	case time.Time:
+		return x.Format("2006-01-02 15:04:05")
+	default:
+		return x
+	}
+}
+
+func toInt64(v any) (int64, error) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), nil
+	case int64:
+		return x, nil
+	case int32:
+		return int64(x), nil
+	case uint64:
+		return int64(x), nil
+	case float64:
+		return int64(x), nil
+	case string:
+		return strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+	case bool:
+		if x {
+			return 1, nil
+		}
+		return 0, nil
+	default:
+		return strconv.ParseInt(fmt.Sprint(v), 10, 64)
+	}
+}
+
+func toFloat64(v any) (float64, error) {
+	switch x := v.(type) {
+	case float64:
+		return x, nil
+	case float32:
+		return float64(x), nil
+	case int:
+		return float64(x), nil
+	case int64:
+		return float64(x), nil
+	case string:
+		return strconv.ParseFloat(strings.TrimSpace(x), 64)
+	default:
+		return strconv.ParseFloat(fmt.Sprint(v), 64)
+	}
+}

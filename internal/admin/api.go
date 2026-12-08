@@ -1,0 +1,582 @@
+package admin
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gopress/gopress/internal/auth"
+	"github.com/gopress/gopress/internal/content"
+	"github.com/gopress/gopress/internal/lifecycle"
+	"github.com/gopress/gopress/internal/media"
+	"github.com/gopress/gopress/internal/query"
+	"github.com/gopress/gopress/internal/rest"
+)
+
+// API registers authenticated, CSRF-protected /wp-json/gopress/v1/* Admin REST endpoints
+// powering the modern Slack+Asana+2026 WordPress Admin SPA and AI Agent.
+type API struct {
+	engine   *lifecycle.Engine
+	mediaSvc *media.Service
+}
+
+// NewAPI constructs an Admin REST API controller.
+func NewAPI(eng *lifecycle.Engine, mediaSvc *media.Service) *API {
+	return &API{engine: eng, mediaSvc: mediaSvc}
+}
+
+// RegisterREST mounts all /wp-json/gopress/v1/* endpoints on the WordPress REST server.
+func (a *API) RegisterREST(srv *rest.Server) {
+	_ = srv.RegisterRoute("gopress/v1", "/bootstrap", []string{"GET"}, a.requireAuth("read", a.handleBootstrap))
+	_ = srv.RegisterRoute("gopress/v1", "/posts", []string{"GET"}, a.requireAuth("edit_posts", a.handleListPosts))
+	_ = srv.RegisterRoute("gopress/v1", "/posts", []string{"POST"}, a.requireWrite("edit_posts", a.handleCreatePost))
+	_ = srv.RegisterRoute("gopress/v1", `/posts/(?P<id>\d+)`, []string{"GET"}, a.requireAuth("edit_posts", a.handleGetPost))
+	_ = srv.RegisterRoute("gopress/v1", `/posts/(?P<id>\d+)`, []string{"PUT", "POST"}, a.requireWrite("edit_posts", a.handleUpdatePost))
+	_ = srv.RegisterRoute("gopress/v1", `/posts/(?P<id>\d+)`, []string{"DELETE"}, a.requireWrite("edit_posts", a.handleTrashPost))
+	_ = srv.RegisterRoute("gopress/v1", `/posts/(?P<id>\d+)/revisions`, []string{"GET"}, a.requireAuth("edit_posts", a.handlePostRevisions))
+	_ = srv.RegisterRoute("gopress/v1", "/comments", []string{"GET"}, a.requireAuth("moderate_comments", a.handleListComments))
+	_ = srv.RegisterRoute("gopress/v1", `/comments/(?P<id>\d+)/status`, []string{"POST"}, a.requireWrite("moderate_comments", a.handleModerateComment))
+	_ = srv.RegisterRoute("gopress/v1", "/media", []string{"GET"}, a.requireAuth("upload_files", a.handleListMedia))
+	_ = srv.RegisterRoute("gopress/v1", "/themes", []string{"GET"}, a.requireAuth("switch_themes", a.handleListThemes))
+	_ = srv.RegisterRoute("gopress/v1", "/themes/activate", []string{"POST"}, a.requireWrite("switch_themes", a.handleActivateTheme))
+	_ = srv.RegisterRoute("gopress/v1", "/plugins", []string{"GET"}, a.requireAuth("activate_plugins", a.handleListPlugins))
+	_ = srv.RegisterRoute("gopress/v1", "/plugins/toggle", []string{"POST"}, a.requireWrite("activate_plugins", a.handleTogglePlugin))
+	_ = srv.RegisterRoute("gopress/v1", "/users", []string{"GET"}, a.requireAuth("list_users", a.handleListUsers))
+	_ = srv.RegisterRoute("gopress/v1", "/settings", []string{"GET"}, a.requireAuth("manage_options", a.handleGetSettings))
+	_ = srv.RegisterRoute("gopress/v1", "/settings", []string{"POST", "PUT"}, a.requireWrite("manage_options", a.handleSaveSettings))
+	_ = srv.RegisterRoute("gopress/v1", "/plugin-screen", []string{"GET"}, a.requireAuth("manage_options", a.handlePluginScreen))
+	_ = srv.RegisterRoute("gopress/v1", "/traces", []string{"GET"}, a.requireAuth("manage_options", a.handleTraces))
+	_ = srv.RegisterRoute("gopress/v1", "/transpiler-report", []string{"GET"}, a.requireAuth("manage_options", a.handleTranspilerReport))
+}
+
+// ServeMediaUpload handles multipart/form-data file uploads at POST /wp-json/gopress/v1/media/upload.
+func (a *API) ServeMediaUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
+	user := a.authUserFromHTTP(r)
+	if user == nil || !user.Can("upload_files") {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+	nonce := r.Header.Get("X-WP-Nonce")
+	if a.engine.Auth.VerifyNonce(nonce, "wp_rest", user.ID, "", time.Now()) == 0 {
+		http.Error(w, `{"error":"invalid CSRF nonce"}`, http.StatusForbidden)
+		return
+	}
+	if err := r.ParseMultipartForm(media.MaxUploadBytes); err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+		return
+	}
+	file, hdr, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, `{"error":"missing file field"}`, http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+	item, err := a.mediaSvc.HandleUpload(r.Context(), user.ID, hdr.Filename, file)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(item)
+}
+
+func (a *API) authUserFromHTTP(r *http.Request) *auth.User {
+	c, err := r.Cookie(a.engine.Auth.LoggedInCookieName())
+	if err != nil || c.Value == "" {
+		return nil
+	}
+	u, _, ok := a.engine.Auth.ValidateAuthCookie(r.Context(), c.Value, "logged_in", time.Now())
+	if !ok {
+		return nil
+	}
+	return u
+}
+
+func (a *API) requireAuth(cap string, fn rest.HandlerFunc) rest.HandlerFunc {
+	return func(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+		if req.User == nil {
+			return &rest.Response{Status: 401, Data: map[string]any{"code": "rest_not_logged_in", "message": "Authentication required."}}, nil
+		}
+		if cap != "" && cap != "read" && !req.User.Can(cap) {
+			return &rest.Response{Status: 403, Data: map[string]any{"code": "rest_forbidden", "message": "Insufficient capability: " + cap}}, nil
+		}
+		return fn(ctx, req)
+	}
+}
+
+func (a *API) requireWrite(cap string, fn rest.HandlerFunc) rest.HandlerFunc {
+	return a.requireAuth(cap, func(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+		nonce := req.Headers["x-wp-nonce"]
+		if a.engine.Auth.VerifyNonce(nonce, "wp_rest", req.User.ID, "", time.Now()) == 0 {
+			return &rest.Response{Status: 403, Data: map[string]any{"code": "rest_cookie_invalid_nonce", "message": "Invalid X-WP-Nonce CSRF token."}}, nil
+		}
+		return fn(ctx, req)
+	})
+}
+
+func (a *API) handleBootstrap(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	postsQ, _ := a.engine.Repo.Execute(ctx, query.QueryArgs{PostType: []string{"post"}, PostStatus: []string{"publish", "draft", "pending"}, PostsPerPage: 100}, nil, false)
+	pagesQ, _ := a.engine.Repo.Execute(ctx, query.QueryArgs{PostType: []string{"page"}, PostStatus: []string{"publish", "draft"}, PostsPerPage: 100}, nil, false)
+	comments, _ := a.engine.Repo.GetComments(ctx, 0, false)
+	mediaItems, _ := a.mediaSvc.List(ctx, 100)
+
+	themeSlug, _ := a.engine.ActiveTheme()
+	noticesHTML := ""
+	var rtStats map[string]any
+	if a.engine.Runtime != nil {
+		rtStats = a.engine.Runtime.Stats()
+		if n, err := a.engine.Runtime.InvokeAdminNotices(ctx); err == nil {
+			noticesHTML = n
+		}
+	}
+
+	// Extract plain text quote from Hello Dolly notice if present (strip <style> blocks first)
+	dollyQuote := ""
+	if idx := strings.Index(noticesHTML, "dolly"); idx >= 0 {
+		cleaned := noticesHTML
+		for {
+			s := strings.Index(strings.ToLower(cleaned), "<style")
+			if s < 0 {
+				break
+			}
+			e := strings.Index(strings.ToLower(cleaned[s:]), "</style>")
+			if e < 0 {
+				break
+			}
+			cleaned = cleaned[:s] + cleaned[s+e+len("</style>"):]
+		}
+		stripped := strings.TrimSpace(content.StripTags(cleaned))
+		if colon := strings.Index(stripped, ":"); colon >= 0 && strings.Contains(strings.ToLower(stripped[:colon]), "hello dolly") {
+			stripped = strings.TrimSpace(stripped[colon+1:])
+		}
+		dollyQuote = stripped
+	}
+
+	nonce := a.engine.Auth.CreateNonce("wp_rest", req.User.ID, "", time.Now())
+
+	return &rest.Response{
+		Status: 200,
+		Data: map[string]any{
+			"nonce":           nonce,
+			"user":            req.User,
+			"site_name":       a.engine.Options.GetString(ctx, "blogname", "GoPress"),
+			"site_desc":       a.engine.Options.GetString(ctx, "blogdescription", ""),
+			"site_url":        a.engine.Cfg.SiteURL,
+			"oracle_url":      a.engine.Cfg.OracleURL,
+			"active_theme":    themeSlug,
+			"active_plugins":  a.engine.ActivePlugins(),
+			"shortcodes":      a.engine.Shortcodes.Tags(),
+			"rest_namespaces": a.engine.REST.Namespaces(),
+			"dolly_quote":     dollyQuote,
+			"slicevm":         rtStats,
+			"object_cache":    a.engine.Cache.Stats(),
+			"wp_cron":         a.engine.Cron.Stats(),
+			"counts": map[string]int{
+				"posts":    postsQ.FoundPosts,
+				"pages":    pagesQ.FoundPosts,
+				"comments": len(comments),
+				"media":    len(mediaItems),
+			},
+			"ai_configured": os.Getenv("OPENAI_API_KEY") != "" || a.engine.Options.GetString(ctx, "gopress_ai_api_key", "") != "",
+		},
+	}, nil
+}
+
+func (a *API) handleListPosts(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	pt := req.Query["post_type"]
+	if pt == "" {
+		pt = "post"
+	}
+	statuses := []string{"publish", "draft", "pending", "private"}
+	if st := req.Query["status"]; st != "" && st != "any" {
+		statuses = []string{st}
+	}
+	q, err := a.engine.Repo.Execute(ctx, query.QueryArgs{
+		PostType:     []string{pt},
+		PostStatus:   statuses,
+		Search:       req.Query["search"],
+		PostsPerPage: 100,
+	}, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(q.Posts))
+	for _, p := range q.Posts {
+		out = append(out, a.enrichPost(ctx, p))
+	}
+	return &rest.Response{Status: 200, Data: out}, nil
+}
+
+func (a *API) handleGetPost(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	id, _ := strconv.ParseInt(req.Params["id"], 10, 64)
+	p, err := a.engine.Repo.GetPost(ctx, id)
+	if err != nil || p == nil {
+		return &rest.Response{Status: 404, Data: map[string]any{"error": "post not found"}}, nil
+	}
+	return &rest.Response{Status: 200, Data: a.enrichPost(ctx, *p)}, nil
+}
+
+func (a *API) handleCreatePost(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	title := content.SanitizeTextField(fmt.Sprint(req.Body["title"]))
+	if title == "" {
+		title = "Untitled"
+	}
+	pt := fmt.Sprint(req.Body["post_type"])
+	if pt != "page" {
+		pt = "post"
+	}
+	status := safePostStatus(fmt.Sprint(req.Body["status"]))
+	slug := content.SanitizeTitle(fmt.Sprint(req.Body["slug"]))
+	if slug == "" {
+		slug = content.SanitizeTitle(title)
+	}
+	bodyStr := ""
+	if v, ok := req.Body["content"]; ok && v != nil {
+		bodyStr = fmt.Sprint(v)
+	}
+	excerpt := ""
+	if v, ok := req.Body["excerpt"]; ok && v != nil {
+		excerpt = fmt.Sprint(v)
+	}
+
+	id, err := a.engine.Repo.InsertPost(ctx, query.Post{
+		PostAuthor:  req.User.ID,
+		PostTitle:   title,
+		PostName:    slug,
+		PostContent: bodyStr,
+		PostExcerpt: excerpt,
+		PostStatus:  status,
+		PostType:    pt,
+	})
+	if err != nil {
+		return nil, err
+	}
+	a.savePostMetaMap(ctx, id, req.Body["meta"])
+	p, _ := a.engine.Repo.GetPost(ctx, id)
+	return &rest.Response{Status: 201, Data: a.enrichPost(ctx, *p)}, nil
+}
+
+func (a *API) handleUpdatePost(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	id, _ := strconv.ParseInt(req.Params["id"], 10, 64)
+	existing, err := a.engine.Repo.GetPost(ctx, id)
+	if err != nil || existing == nil {
+		return &rest.Response{Status: 404, Data: map[string]any{"error": "post not found"}}, nil
+	}
+
+	// Save a native WordPress revision snapshot before updating!
+	_, _ = a.engine.Repo.InsertPost(ctx, query.Post{
+		PostAuthor:  req.User.ID,
+		PostTitle:   existing.PostTitle,
+		PostName:    fmt.Sprintf("%d-revision-v1", existing.ID),
+		PostContent: existing.PostContent,
+		PostExcerpt: existing.PostExcerpt,
+		PostStatus:  "inherit",
+		PostType:    "revision",
+		PostParent:  existing.ID,
+	})
+
+	updates := map[string]any{
+		"post_modified":     time.Now().UTC().Format("2006-01-02 15:04:05"),
+		"post_modified_gmt": time.Now().UTC().Format("2006-01-02 15:04:05"),
+	}
+	if v, ok := req.Body["title"]; ok && v != nil {
+		updates["post_title"] = content.SanitizeTextField(fmt.Sprint(v))
+	}
+	if v, ok := req.Body["slug"]; ok && v != nil && fmt.Sprint(v) != "" {
+		updates["post_name"] = content.SanitizeTitle(fmt.Sprint(v))
+	}
+	if v, ok := req.Body["content"]; ok && v != nil {
+		updates["post_content"] = fmt.Sprint(v)
+	}
+	if v, ok := req.Body["excerpt"]; ok && v != nil {
+		updates["post_excerpt"] = fmt.Sprint(v)
+	}
+	if v, ok := req.Body["status"]; ok && v != nil {
+		updates["post_status"] = safePostStatus(fmt.Sprint(v))
+	}
+
+	if _, err := a.engine.WPDB.Update(ctx, a.engine.WPDB.MustTable("posts"), updates, map[string]any{"ID": id}); err != nil {
+		return nil, err
+	}
+	a.savePostMetaMap(ctx, id, req.Body["meta"])
+	updated, _ := a.engine.Repo.GetPost(ctx, id)
+	return &rest.Response{Status: 200, Data: a.enrichPost(ctx, *updated)}, nil
+}
+
+func (a *API) handleTrashPost(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	id, _ := strconv.ParseInt(req.Params["id"], 10, 64)
+	_, err := a.engine.WPDB.Update(ctx, a.engine.WPDB.MustTable("posts"), map[string]any{"post_status": "trash"}, map[string]any{"ID": id})
+	if err != nil {
+		return nil, err
+	}
+	return &rest.Response{Status: 200, Data: map[string]any{"id": id, "status": "trash"}}, nil
+}
+
+func (a *API) handlePostRevisions(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	id, _ := strconv.ParseInt(req.Params["id"], 10, 64)
+	q, err := a.engine.Repo.Execute(ctx, query.QueryArgs{
+		PostType:     []string{"revision"},
+		PostStatus:   []string{"inherit"},
+		PostParent:   &id,
+		PostsPerPage: 20,
+	}, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	return &rest.Response{Status: 200, Data: q.Posts}, nil
+}
+
+func (a *API) handleListComments(ctx context.Context, _ *rest.Request) (*rest.Response, error) {
+	comments, err := a.engine.Repo.GetComments(ctx, 0, false)
+	if err != nil {
+		return nil, err
+	}
+	return &rest.Response{Status: 200, Data: comments}, nil
+}
+
+func (a *API) handleModerateComment(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	id, _ := strconv.ParseInt(req.Params["id"], 10, 64)
+	act := fmt.Sprint(req.Body["action"])
+	tbl := a.engine.WPDB.MustTable("comments")
+	switch act {
+	case "approve":
+		_, _ = a.engine.WPDB.Update(ctx, tbl, map[string]any{"comment_approved": "1"}, map[string]any{"comment_ID": id})
+	case "hold":
+		_, _ = a.engine.WPDB.Update(ctx, tbl, map[string]any{"comment_approved": "0"}, map[string]any{"comment_ID": id})
+	case "spam":
+		_, _ = a.engine.WPDB.Update(ctx, tbl, map[string]any{"comment_approved": "spam"}, map[string]any{"comment_ID": id})
+	case "delete":
+		_, _ = a.engine.WPDB.Delete(ctx, tbl, map[string]any{"comment_ID": id})
+	default:
+		return &rest.Response{Status: 400, Data: map[string]any{"error": "unknown action"}}, nil
+	}
+	return &rest.Response{Status: 200, Data: map[string]any{"id": id, "action": act}}, nil
+}
+
+func (a *API) handleListMedia(ctx context.Context, _ *rest.Request) (*rest.Response, error) {
+	items, err := a.mediaSvc.List(ctx, 100)
+	if err != nil {
+		return nil, err
+	}
+	return &rest.Response{Status: 200, Data: items}, nil
+}
+
+func (a *API) handleListThemes(_ context.Context, _ *rest.Request) (*rest.Response, error) {
+	activeSlug, _ := a.engine.ActiveTheme()
+	discovered := discoverThemes(a.engine.Cfg.ContentDir)
+	out := make([]map[string]any, 0, len(discovered))
+	for _, th := range discovered {
+		out = append(out, map[string]any{
+			"slug":   th.Slug,
+			"name":   th.Name,
+			"parent": th.Parent,
+			"active": th.Slug == activeSlug,
+		})
+	}
+	return &rest.Response{Status: 200, Data: out}, nil
+}
+
+func (a *API) handleActivateTheme(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	slug := content.SanitizeTitle(fmt.Sprint(req.Body["slug"]))
+	parent := content.SanitizeTitle(fmt.Sprint(req.Body["parent"]))
+	if parent == "" {
+		parent = slug
+	}
+	if slug == "" {
+		return &rest.Response{Status: 400, Data: map[string]any{"error": "missing slug"}}, nil
+	}
+	_ = a.engine.Options.Update(ctx, "stylesheet", slug)
+	_ = a.engine.Options.Update(ctx, "template", parent)
+	a.engine.ReloadSiteState(ctx)
+	return &rest.Response{Status: 200, Data: map[string]any{"active_theme": slug, "parent": parent}}, nil
+}
+
+func (a *API) handleListPlugins(_ context.Context, _ *rest.Request) (*rest.Response, error) {
+	activeMap := map[string]bool{}
+	for _, p := range a.engine.ActivePlugins() {
+		activeMap[p] = true
+	}
+	known := []map[string]any{
+		{"file": "hello.php", "slug": "hello", "name": "Hello Dolly", "version": "1.7.2", "category": "Bundled", "description": "Ambient lyric quotes in the Admin bar via SliceVM admin_notices/admin_head."},
+		{"file": "akismet/akismet.php", "slug": "akismet", "name": "Akismet Anti-Spam", "version": "5.3", "category": "Bundled", "description": "Anti-spam protection, /wp-json/akismet/v1/ REST routes, and Contact Form 7 honeypot hooks."},
+		{"file": "contact-form-7/wp-contact-form-7.php", "slug": "contact-form-7", "name": "Contact Form 7", "version": "6.2.6", "category": "Challenging", "description": "CPTs, [contact-form-7] shortcode, PHP generators HTML formatter, /wp-json/contact-form-7/v1/ REST API."},
+		{"file": "advanced-custom-fields/acf.php", "slug": "advanced-custom-fields", "name": "Advanced Custom Fields (ACF Free)", "version": "6.3", "category": "Challenging", "description": "Custom field groups, [acf] shortcode, get_field() template integration, serialized postmeta."},
+	}
+	for _, p := range known {
+		p["active"] = activeMap[p["file"].(string)]
+		p["sandbox"] = "SliceVM OCap (.cas)"
+	}
+	return &rest.Response{Status: 200, Data: known}, nil
+}
+
+func (a *API) handleTogglePlugin(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	file := fmt.Sprint(req.Body["file"])
+	active, _ := req.Body["active"].(bool)
+	cur := a.engine.ActivePlugins()
+	var next []string
+	found := false
+	for _, p := range cur {
+		if p == file {
+			found = true
+			if !active {
+				continue
+			}
+		}
+		next = append(next, p)
+	}
+	if active && !found && file != "" {
+		next = append(next, file)
+	}
+	sort.Strings(next)
+	_ = a.engine.Options.Update(ctx, "active_plugins", next)
+	a.engine.ReloadSiteState(ctx)
+	return &rest.Response{Status: 200, Data: map[string]any{"active_plugins": next}}, nil
+}
+
+func (a *API) handleListUsers(ctx context.Context, _ *rest.Request) (*rest.Response, error) {
+	rows, err := a.engine.WPDB.GetResults(ctx, "SELECT ID, user_login, display_name, user_email, user_registered FROM `"+a.engine.WPDB.MustTable("users")+"` ORDER BY ID ASC")
+	if err != nil {
+		return nil, err
+	}
+	return &rest.Response{Status: 200, Data: rows}, nil
+}
+
+func (a *API) handleGetSettings(ctx context.Context, _ *rest.Request) (*rest.Response, error) {
+	apiKeySet := os.Getenv("OPENAI_API_KEY") != "" || a.engine.Options.GetString(ctx, "gopress_ai_api_key", "") != ""
+	baseURL := a.engine.Options.GetString(ctx, "gopress_ai_base_url", os.Getenv("OPENAI_BASE_URL"))
+	if baseURL == "" {
+		baseURL = "https://openrouter.ai/api/v1"
+	}
+	model := a.engine.Options.GetString(ctx, "gopress_ai_model", os.Getenv("OPENAI_MODEL"))
+	if model == "" {
+		model = "openai/gpt-4o-mini"
+	}
+	return &rest.Response{
+		Status: 200,
+		Data: map[string]any{
+			"blogname":            a.engine.Options.GetString(ctx, "blogname", "GoPress"),
+			"blogdescription":     a.engine.Options.GetString(ctx, "blogdescription", ""),
+			"permalink_structure": a.engine.Options.GetString(ctx, "permalink_structure", "/%year%/%monthnum%/%postname%/"),
+			"posts_per_page":      a.engine.Options.GetString(ctx, "posts_per_page", "10"),
+			"ai_base_url":         baseURL,
+			"ai_model":            model,
+			"ai_api_key_set":      apiKeySet,
+		},
+	}, nil
+}
+
+func (a *API) handleSaveSettings(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	strKeys := []string{"blogname", "blogdescription", "posts_per_page", "gopress_ai_base_url", "gopress_ai_model"}
+	mapAliases := map[string]string{
+		"ai_base_url": "gopress_ai_base_url",
+		"ai_model":    "gopress_ai_model",
+	}
+	for k, optName := range mapAliases {
+		if v, ok := req.Body[k]; ok && v != nil {
+			_ = a.engine.Options.Update(ctx, optName, strings.TrimSpace(fmt.Sprint(v)))
+		}
+	}
+	for _, k := range strKeys {
+		if v, ok := req.Body[k]; ok && v != nil {
+			_ = a.engine.Options.Update(ctx, k, content.SanitizeTextField(fmt.Sprint(v)))
+		}
+	}
+	if key, ok := req.Body["ai_api_key"]; ok && key != nil && strings.TrimSpace(fmt.Sprint(key)) != "" {
+		_ = a.engine.Options.Update(ctx, "gopress_ai_api_key", strings.TrimSpace(fmt.Sprint(key)))
+	}
+	return a.handleGetSettings(ctx, req)
+}
+
+func (a *API) handlePluginScreen(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	slug := req.Query["page"]
+	html := "<p>Select a plugin screen from the sidebar.</p>"
+	if a.engine.Runtime != nil && slug != "" {
+		if rendered, err := a.engine.Runtime.InvokeAdminPage(ctx, slug); err == nil && rendered != "" {
+			html = rendered
+		}
+	}
+	return &rest.Response{Status: 200, Data: map[string]any{"page": slug, "html": html}}, nil
+}
+
+func (a *API) handleTraces(_ context.Context, _ *rest.Request) (*rest.Response, error) {
+	return &rest.Response{Status: 200, Data: a.engine.RecentTraces()}, nil
+}
+
+func (a *API) handleTranspilerReport(_ context.Context, _ *rest.Request) (*rest.Response, error) {
+	raw, err := os.ReadFile(filepath.Join(a.engine.Cfg.BundleDir, "report.json"))
+	if err != nil {
+		return &rest.Response{Status: 200, Data: map[string]any{"error": "No report found"}}, nil
+	}
+	var parsed any
+	_ = json.Unmarshal(raw, &parsed)
+	return &rest.Response{Status: 200, Data: parsed}, nil
+}
+
+func (a *API) enrichPost(ctx context.Context, p query.Post) map[string]any {
+	sub, _ := a.engine.Repo.GetPostMeta(ctx, p.ID, "article_subtitle", true)
+	mins, _ := a.engine.Repo.GetPostMeta(ctx, p.ID, "reading_minutes", true)
+	url := "/" + p.PostName + "/"
+	if p.PostType == "post" && len(p.PostDate) >= 7 {
+		url = fmt.Sprintf("/%s/%s/%s/", p.PostDate[0:4], p.PostDate[5:7], p.PostName)
+	}
+	return map[string]any{
+		"id":        p.ID,
+		"title":     p.PostTitle,
+		"slug":      p.PostName,
+		"content":   p.PostContent,
+		"excerpt":   p.PostExcerpt,
+		"status":    p.PostStatus,
+		"post_type": p.PostType,
+		"date":      p.PostDate,
+		"modified":  p.PostModified,
+		"url":       url,
+		"meta": map[string]any{
+			"article_subtitle": cleanMetaStr(sub),
+			"reading_minutes":  cleanMetaStr(mins),
+		},
+	}
+}
+
+func (a *API) savePostMetaMap(ctx context.Context, postID int64, raw any) {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return
+	}
+	for k, v := range m {
+		if k == "" || strings.HasPrefix(k, "_wp_") {
+			continue
+		}
+		_ = a.engine.Repo.UpdatePostMeta(ctx, postID, k, fmt.Sprint(v))
+	}
+}
+
+func safePostStatus(s string) string {
+	switch s {
+	case "publish", "draft", "pending", "private", "trash":
+		return s
+	default:
+		return "draft"
+	}
+}
+
+func cleanMetaStr(v any) string {
+	if v == nil {
+		return ""
+	}
+	s := fmt.Sprint(v)
+	if s == "<nil>" {
+		return ""
+	}
+	return s
+}

@@ -1,0 +1,323 @@
+package auth
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/md5"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/gopress/gopress/internal/config"
+	"github.com/gopress/gopress/internal/db"
+	"github.com/gopress/gopress/internal/options"
+	"github.com/gopress/gopress/internal/phpser"
+	"github.com/gopress/gopress/internal/security"
+)
+
+const itoa64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+// User mirrors WordPress's WP_User.
+type User struct {
+	ID           int64           `json:"id"`
+	Login        string          `json:"login"`
+	Nicename     string          `json:"nicename"`
+	Email        string          `json:"email"`
+	URL          string          `json:"url"`
+	DisplayName  string          `json:"display_name"`
+	PasswordHash string          `json:"-"`
+	Roles        []string        `json:"roles"`
+	Capabilities map[string]bool `json:"capabilities"`
+}
+
+// Can mimics WP_User::has_cap / current_user_can.
+func (u *User) Can(cap string) bool {
+	if u == nil || u.ID == 0 {
+		return false
+	}
+	if u.Capabilities[cap] {
+		return true
+	}
+	// Administrators hold all standard capabilities unless explicitly revoked.
+	for _, r := range u.Roles {
+		if r == "administrator" {
+			if val, exists := u.Capabilities[cap]; exists {
+				return val
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// Service handles WordPress password hashing, cookies, nonces, and user/role loading.
+type Service struct {
+	wpdb    *db.WPDB
+	opts    *options.Store
+	salts   config.Salts
+	siteURL string
+}
+
+// NewService constructs an Auth service.
+func NewService(wpdb *db.WPDB, opts *options.Store, cfg *config.Config) *Service {
+	return &Service{
+		wpdb:    wpdb,
+		opts:    opts,
+		salts:   cfg.Salts,
+		siteURL: cfg.SiteURL,
+	}
+}
+
+// CheckPassword verifies a plaintext password against WordPress 6.8+ ($wp$2y$) or legacy phpass ($P$ / $H$) hashes.
+func CheckPassword(password, storedHash string) bool {
+	if storedHash == "" {
+		return false
+	}
+	// WordPress 6.8+ bcrypt format: "$wp$2y$10$..." with base64(hmac_sha384("wp-sha384", trim(password)))
+	if strings.HasPrefix(storedHash, "$wp$") {
+		mac := hmac.New(sha512.New384, []byte("wp-sha384"))
+		mac.Write([]byte(strings.TrimSpace(password)))
+		prehashed := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		bcryptHash := "$" + strings.TrimPrefix(storedHash, "$wp$")
+		return bcrypt.CompareHashAndPassword([]byte(bcryptHash), []byte(prehashed)) == nil
+	}
+	// Standard bcrypt ($2y$ / $2a$ / $2b$)
+	if strings.HasPrefix(storedHash, "$2y$") || strings.HasPrefix(storedHash, "$2a$") || strings.HasPrefix(storedHash, "$2b$") {
+		return bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(password)) == nil
+	}
+	// Legacy WordPress phpass portable MD5 ($P$ / $H$)
+	if (strings.HasPrefix(storedHash, "$P$") || strings.HasPrefix(storedHash, "$H$")) && len(storedHash) == 34 {
+		computed := cryptPhpass(password, storedHash)
+		return security.ConstantTimeEqual(computed, storedHash)
+	}
+	// Legacy raw MD5 fallback (very old WordPress DB imports)
+	if len(storedHash) == 32 {
+		sum := md5.Sum([]byte(password))
+		return security.ConstantTimeEqual(hex.EncodeToString(sum[:]), strings.ToLower(storedHash))
+	}
+	return false
+}
+
+// HashPassword hashes a password using WordPress 6.8+ $wp$2y$ format.
+func HashPassword(password string) (string, error) {
+	mac := hmac.New(sha512.New384, []byte("wp-sha384"))
+	mac.Write([]byte(strings.TrimSpace(password)))
+	prehashed := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	h, err := bcrypt.GenerateFromPassword([]byte(prehashed), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	// Go outputs $2a$, convert prefix to $wp$2y$ for PHP parity
+	s := string(h)
+	if strings.HasPrefix(s, "$2a$") {
+		s = "$2y$" + s[4:]
+	}
+	return "$wp" + s, nil
+}
+
+func cryptPhpass(password, setting string) string {
+	countLog2 := strings.IndexByte(itoa64, setting[3])
+	if countLog2 < 7 || countLog2 > 30 {
+		return "*0"
+	}
+	count := 1 << countLog2
+	salt := setting[4:12]
+	h := md5.Sum([]byte(salt + password))
+	digest := h[:]
+	for i := 0; i < count; i++ {
+		next := md5.Sum(append(digest, []byte(password)...))
+		digest = next[:]
+	}
+	return setting[:12] + encode64(digest, 16)
+}
+
+func encode64(input []byte, count int) string {
+	var out strings.Builder
+	i := 0
+	for i < count {
+		val := int(input[i])
+		i++
+		out.WriteByte(itoa64[val&0x3f])
+		if i < count {
+			val |= int(input[i]) << 8
+		}
+		out.WriteByte(itoa64[(val>>6)&0x3f])
+		if i >= count {
+			break
+		}
+		i++
+		if i < count {
+			val |= int(input[i]) << 16
+		}
+		out.WriteByte(itoa64[(val>>12)&0x3f])
+		if i >= count {
+			break
+		}
+		i++
+		out.WriteByte(itoa64[(val>>18)&0x3f])
+	}
+	return out.String()
+}
+
+// Salt returns the combined key+salt string for WordPress scheme ("auth", "secure_auth", "logged_in", "nonce").
+func (s *Service) Salt(scheme string) string {
+	switch scheme {
+	case "auth":
+		return s.salts.AuthKey + s.salts.AuthSalt
+	case "secure_auth":
+		return s.salts.SecureAuthKey + s.salts.SecureAuthSalt
+	case "logged_in":
+		return s.salts.LoggedInKey + s.salts.LoggedInSalt
+	case "nonce":
+		return s.salts.NonceKey + s.salts.NonceSalt
+	default:
+		return s.salts.AuthKey + s.salts.AuthSalt
+	}
+}
+
+// WPHash mimics WordPress's wp_hash($data, $scheme) (HMAC-MD5).
+func (s *Service) WPHash(data, scheme string) string {
+	mac := hmac.New(md5.New, []byte(s.Salt(scheme)))
+	mac.Write([]byte(data))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// NonceTick returns WordPress's current 12-hour nonce tick (ceil(time / (DAY_IN_SECONDS / 2))).
+func NonceTick(now time.Time) int64 {
+	const halfDay = 43200
+	return (now.Unix() + halfDay - 1) / halfDay
+}
+
+// CreateNonce mimics wp_create_nonce($action).
+func (s *Service) CreateNonce(action string, uid int64, sessionToken string, now time.Time) string {
+	tick := NonceTick(now)
+	payload := fmt.Sprintf("%d|%s|%d|%s", tick, action, uid, sessionToken)
+	h := s.WPHash(payload, "nonce")
+	return h[len(h)-12 : len(h)-2]
+}
+
+// VerifyNonce mimics wp_verify_nonce($nonce, $action). Returns 1 (first 12h), 2 (12-24h), or 0 (invalid).
+func (s *Service) VerifyNonce(nonce, action string, uid int64, sessionToken string, now time.Time) int {
+	if len(nonce) != 10 {
+		return 0
+	}
+	tick := NonceTick(now)
+	for offset, code := range []int{0: 1, 1: 2} {
+		payload := fmt.Sprintf("%d|%s|%d|%s", tick-int64(offset), action, uid, sessionToken)
+		h := s.WPHash(payload, "nonce")
+		expected := h[len(h)-12 : len(h)-2]
+		if security.ConstantTimeEqual(expected, nonce) {
+			return code
+		}
+	}
+	return 0
+}
+
+// LoggedInCookieName returns the WordPress logged-in cookie name: wordpress_logged_in_<md5(siteurl)>.
+func (s *Service) LoggedInCookieName() string {
+	sum := md5.Sum([]byte(s.siteURL))
+	return "wordpress_logged_in_" + hex.EncodeToString(sum[:])
+}
+
+// GenerateAuthCookie mimics wp_generate_auth_cookie for scheme "logged_in" or "auth".
+func (s *Service) GenerateAuthCookie(user *User, expiration int64, token, scheme string) string {
+	passFrag := ""
+	if len(user.PasswordHash) >= 12 {
+		passFrag = user.PasswordHash[8:12]
+	}
+	keyData := fmt.Sprintf("%s|%s|%d|%s", user.Login, passFrag, expiration, token)
+	key := s.WPHash(keyData, scheme)
+
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte(fmt.Sprintf("%s|%d|%s", user.Login, expiration, token)))
+	hash := hex.EncodeToString(mac.Sum(nil))
+
+	return fmt.Sprintf("%s|%d|%s|%s", user.Login, expiration, token, hash)
+}
+
+// ValidateAuthCookie validates a WordPress cookie value and loads the authenticated User.
+func (s *Service) ValidateAuthCookie(ctx context.Context, cookieVal, scheme string, now time.Time) (*User, string, bool) {
+	parts := strings.Split(cookieVal, "|")
+	if len(parts) != 4 {
+		return nil, "", false
+	}
+	username, expStr, token, gotHMAC := parts[0], parts[1], parts[2], parts[3]
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || exp < now.Unix() {
+		return nil, "", false
+	}
+	user, err := s.GetUserByLogin(ctx, username)
+	if err != nil || user == nil {
+		return nil, "", false
+	}
+	expectedCookie := s.GenerateAuthCookie(user, exp, token, scheme)
+	expectedParts := strings.Split(expectedCookie, "|")
+	if len(expectedParts) != 4 || !security.ConstantTimeEqual(expectedParts[3], gotHMAC) {
+		return nil, "", false
+	}
+	return user, token, true
+}
+
+// GetUserByLogin loads a WordPress user and their roles/capabilities from wp_users + wp_usermeta.
+func (s *Service) GetUserByLogin(ctx context.Context, login string) (*User, error) {
+	usersTable := s.wpdb.MustTable("users")
+	row, err := s.wpdb.GetRow(ctx,
+		"SELECT ID, user_login, user_pass, user_nicename, user_email, user_url, display_name FROM `"+usersTable+"` WHERE user_login = ? LIMIT 1",
+		login)
+	if err != nil || row == nil {
+		return nil, err
+	}
+	return s.hydrateUser(ctx, row)
+}
+
+// GetUserByID loads a WordPress user by ID.
+func (s *Service) GetUserByID(ctx context.Context, id int64) (*User, error) {
+	usersTable := s.wpdb.MustTable("users")
+	row, err := s.wpdb.GetRow(ctx,
+		"SELECT ID, user_login, user_pass, user_nicename, user_email, user_url, display_name FROM `"+usersTable+"` WHERE ID = ? LIMIT 1",
+		id)
+	if err != nil || row == nil {
+		return nil, err
+	}
+	return s.hydrateUser(ctx, row)
+}
+
+func (s *Service) hydrateUser(ctx context.Context, row map[string]any) (*User, error) {
+	id, _ := strconv.ParseInt(fmt.Sprint(row["ID"]), 10, 64)
+	u := &User{
+		ID:           id,
+		Login:        fmt.Sprint(row["user_login"]),
+		PasswordHash: fmt.Sprint(row["user_pass"]),
+		Nicename:     fmt.Sprint(row["user_nicename"]),
+		Email:        fmt.Sprint(row["user_email"]),
+		URL:          fmt.Sprint(row["user_url"]),
+		DisplayName:  fmt.Sprint(row["display_name"]),
+		Capabilities: make(map[string]bool),
+	}
+
+	metaTable := s.wpdb.MustTable("usermeta")
+	capKey := s.wpdb.Prefix() + "capabilities"
+	rawCaps, err := s.wpdb.GetVar(ctx,
+		"SELECT meta_value FROM `"+metaTable+"` WHERE user_id = ? AND meta_key = ? LIMIT 1",
+		u.ID, capKey)
+	if err == nil && rawCaps != nil {
+		decoded := phpser.MaybeUnserialize(fmt.Sprint(rawCaps))
+		if om, ok := decoded.(*phpser.OrderedMap); ok {
+			for _, e := range om.Entries {
+				k := fmt.Sprint(e.Key)
+				if b, isBool := e.Value.(bool); isBool && b {
+					u.Roles = append(u.Roles, k)
+					u.Capabilities[k] = true
+				}
+			}
+		}
+	}
+	return u, nil
+}

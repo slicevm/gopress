@@ -1,0 +1,43 @@
+/*
+Theme Name:   Twenty Twenty-One GoPress Showcase
+Description:  Standard WordPress Child Theme of Twenty Twenty-One demonstrating ACF Free fields, Contact Form 7, Akismet, and Hello Dolly identically on PHP WordPress and GoPress + SliceVM.
+Template:     twentytwentyone
+Version:      1.0.0
+Text Domain:  twentytwentyone-showcase
+*/
+
+.gopress-acf-card {
+  margin: 0.75rem 0 1.25rem;
+  padding: 0.85rem 1.15rem;
+  background: rgba(255, 255, 255, 0.72);
+  border-left: 4px solid #28303d;
+  font-size: 0.95rem;
+}
+.gopress-acf-card .acf-subtitle {
+  margin: 0 0 0.25rem;
+  font-weight: 600;
+  color: #28303d;
+}
+.gopress-acf-card .acf-meta {
+  margin: 0;
+  font-size: 0.85rem;
+  color: #39414d;
+}
+.gopress-akismet-badge {
+  margin-top: 1.5rem;
+  padding: 0.6rem 1rem;
+  background: rgba(40, 48, 61, 0.08);
+  font-size: 0.85rem;
+  border-radius: 3px;
+}
+.wpcf7-form label {
+  display: block;
+  margin-bottom: 1rem;
+}
+.wpcf7-form input[type="text"],
+.wpcf7-form input[type="email"],
+.wpcf7-form textarea {
+  width: 100%;
+  max-width: 560px;
+  margin-top: 0.35rem;
+}

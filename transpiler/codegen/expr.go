@@ -1,0 +1,582 @@
+package codegen
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/gopress/gopress/transpiler/astbridge"
+)
+
+func (e *Emitter) emitExprList(nodes []astbridge.Node) []string {
+	out := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, e.emitExpr(n))
+	}
+	return out
+}
+
+func (e *Emitter) emitArgs(args []astbridge.Node) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == nil {
+			continue
+		}
+		val := e.emitExpr(asNode(a["value"]))
+		if asBool(a["unpack"]) {
+			out = append(out, fmt.Sprintf("...PhpArray.from(deref(%s)).values()", val))
+		} else {
+			out = append(out, val)
+		}
+	}
+	return out
+}
+
+func (e *Emitter) emitExpr(n astbridge.Node) string {
+	if n == nil {
+		return "null"
+	}
+	switch n.Type() {
+	// --- Scalars & Magic Constants ---
+	case "Scalar_String":
+		return jsStr(asString(n["value"]))
+	case "Scalar_Int":
+		return fmt.Sprintf("%v", n["value"])
+	case "Scalar_Float":
+		return fmt.Sprintf("%v", n["value"])
+	case "Scalar_InterpolatedString":
+		parts := asNodeSlice(n["parts"])
+		if len(parts) == 0 {
+			return `""`
+		}
+		exprs := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p.Type() == "InterpolatedStringPart" {
+				exprs = append(exprs, jsStr(asString(p["value"])))
+			} else {
+				exprs = append(exprs, fmt.Sprintf("phpStr(%s)", e.emitExpr(p)))
+			}
+		}
+		return "(" + strings.Join(exprs, " + ") + ")"
+	case "Scalar_MagicConst_Dir":
+		return "__DIR__"
+	case "Scalar_MagicConst_File":
+		return "__FILE__"
+	case "Scalar_MagicConst_Line":
+		if attrs := asNode(n["attributes"]); attrs != nil {
+			return fmt.Sprintf("%d", asInt(attrs["startLine"]))
+		}
+		return "0"
+	case "Scalar_MagicConst_Class":
+		return jsStr(e.curScope().inClass)
+	case "Scalar_MagicConst_Function":
+		return jsStr(e.curScope().inFunction)
+	case "Scalar_MagicConst_Method":
+		sc := e.curScope()
+		if sc.inClass != "" && sc.inMethod != "" {
+			return jsStr(sc.inClass + "::" + sc.inMethod)
+		}
+		return jsStr(sc.inMethod)
+	case "Scalar_MagicConst_Namespace":
+		return `""`
+
+	// --- Constants & Variables ---
+	case "Expr_ConstFetch":
+		name := strings.TrimLeft(extractName(n["name"]), `\`)
+		switch strings.ToLower(name) {
+		case "true":
+			return "true"
+		case "false":
+			return "false"
+		case "null":
+			return "null"
+		default:
+			return fmt.Sprintf("$ctx.getConst(%s)", jsStr(name))
+		}
+
+	case "Expr_Variable":
+		if name, ok := n["name"].(string); ok {
+			if name == "this" {
+				return "this"
+			}
+			if isSuperglobal(name) {
+				return fmt.Sprintf("$ctx.getGlobal(%s)", jsStr(name))
+			}
+			sc := e.curScope()
+			if sc.globals[name] || sc.statics[name] {
+				return phpVarIdent(name) + ".value"
+			}
+			sc.locals[name] = true
+			return phpVarIdent(name)
+		}
+		// Dynamic variable-variable $$x
+		return fmt.Sprintf("$ctx.getGlobal(phpStr(%s))", e.emitExpr(asNode(n["name"])))
+
+	// --- Arrays & Access ---
+	case "Expr_Array":
+		items := asNodeSlice(n["items"])
+		if len(items) == 0 {
+			return "new PhpArray()"
+		}
+		var pairs []string
+		for _, item := range items {
+			if item == nil {
+				continue
+			}
+			vCode := e.emitExpr(asNode(item["value"]))
+			if asBool(item["unpack"]) {
+				pairs = append(pairs, fmt.Sprintf("...PhpArray.from(deref(%s)).entries()", vCode))
+				continue
+			}
+			kCode := "null"
+			if k := asNode(item["key"]); k != nil {
+				kCode = e.emitExpr(k)
+			}
+			pairs = append(pairs, fmt.Sprintf("[%s, %s]", kCode, vCode))
+		}
+		return fmt.Sprintf("new PhpArray([%s])", strings.Join(pairs, ", "))
+
+	case "Expr_ArrayDimFetch":
+		target := e.emitExpr(asNode(n["var"]))
+		if d := asNode(n["dim"]); d != nil {
+			return fmt.Sprintf("phpGet(%s, %s)", target, e.emitExpr(d))
+		}
+		return target
+
+	// --- Assignments ---
+	case "Expr_Assign", "Expr_AssignRef":
+		return e.emitAssignExpr(asNode(n["var"]), e.emitExpr(asNode(n["expr"])))
+	case "Expr_AssignOp_Concat":
+		return e.emitCompoundAssign(asNode(n["var"]), asNode(n["expr"]), "phpConcat")
+	case "Expr_AssignOp_Plus":
+		return e.emitCompoundAssign(asNode(n["var"]), asNode(n["expr"]), "phpAdd")
+	case "Expr_AssignOp_Minus":
+		return e.emitCompoundOp(asNode(n["var"]), asNode(n["expr"]), "-")
+	case "Expr_AssignOp_Mul":
+		return e.emitCompoundOp(asNode(n["var"]), asNode(n["expr"]), "*")
+	case "Expr_AssignOp_Div":
+		return e.emitCompoundOp(asNode(n["var"]), asNode(n["expr"]), "/")
+	case "Expr_AssignOp_Mod":
+		return e.emitCompoundOp(asNode(n["var"]), asNode(n["expr"]), "%")
+	case "Expr_AssignOp_BitwiseOr":
+		return e.emitCompoundOp(asNode(n["var"]), asNode(n["expr"]), "|")
+	case "Expr_AssignOp_BitwiseAnd":
+		return e.emitCompoundOp(asNode(n["var"]), asNode(n["expr"]), "&")
+	case "Expr_AssignOp_Coalesce":
+		lhs := asNode(n["var"])
+		cur := e.emitExpr(lhs)
+		rhs := e.emitExpr(asNode(n["expr"]))
+		return fmt.Sprintf("((%s) !== null && (%s) !== undefined ? (%s) : (%s))", cur, cur, cur, e.emitAssignExpr(lhs, rhs))
+
+	// --- Binary Operators ---
+	case "Expr_BinaryOp_Concat":
+		return fmt.Sprintf("phpConcat(%s, %s)", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_Plus":
+		return fmt.Sprintf("phpAdd(%s, %s)", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_Minus":
+		return fmt.Sprintf("(phpNum(%s) - phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_Mul":
+		return fmt.Sprintf("(phpNum(%s) * phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_Div":
+		return fmt.Sprintf("(phpNum(%s) / phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_Mod":
+		return fmt.Sprintf("(phpInt(%s) %% phpInt(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_Pow":
+		return fmt.Sprintf("Math.pow(phpNum(%s), phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_Equal":
+		return fmt.Sprintf("phpEq(%s, %s)", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_NotEqual":
+		return fmt.Sprintf("!phpEq(%s, %s)", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_Identical":
+		return fmt.Sprintf("(deref(%s) === deref(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_NotIdentical":
+		return fmt.Sprintf("(deref(%s) !== deref(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_Smaller":
+		return fmt.Sprintf("(phpNum(%s) < phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_SmallerOrEqual":
+		return fmt.Sprintf("(phpNum(%s) <= phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_Greater":
+		return fmt.Sprintf("(phpNum(%s) > phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_GreaterOrEqual":
+		return fmt.Sprintf("(phpNum(%s) >= phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_Spaceship":
+		l, r := e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"]))
+		return fmt.Sprintf("((%s) < (%s) ? -1 : ((%s) > (%s) ? 1 : 0))", l, r, l, r)
+	case "Expr_BinaryOp_BooleanAnd", "Expr_BinaryOp_LogicalAnd":
+		return fmt.Sprintf("(phpBool(%s) && phpBool(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_BooleanOr", "Expr_BinaryOp_LogicalOr":
+		return fmt.Sprintf("(phpBool(%s) || phpBool(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_LogicalXor":
+		return fmt.Sprintf("(phpBool(%s) !== phpBool(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_Coalesce":
+		return fmt.Sprintf("((%s) ?? (%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_BitwiseAnd":
+		return fmt.Sprintf("(phpInt(%s) & phpInt(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_BitwiseOr":
+		return fmt.Sprintf("(phpInt(%s) | phpInt(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_BitwiseXor":
+		return fmt.Sprintf("(phpInt(%s) ^ phpInt(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_ShiftLeft":
+		return fmt.Sprintf("(phpInt(%s) << phpInt(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+	case "Expr_BinaryOp_ShiftRight":
+		return fmt.Sprintf("(phpInt(%s) >> phpInt(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+
+	// --- Unary, Inc/Dec, Casts ---
+	case "Expr_BooleanNot":
+		return fmt.Sprintf("!phpBool(%s)", e.emitExpr(asNode(n["expr"])))
+	case "Expr_UnaryMinus":
+		return fmt.Sprintf("(-phpNum(%s))", e.emitExpr(asNode(n["expr"])))
+	case "Expr_UnaryPlus":
+		return fmt.Sprintf("(+phpNum(%s))", e.emitExpr(asNode(n["expr"])))
+	case "Expr_BitwiseNot":
+		return fmt.Sprintf("(~phpInt(%s))", e.emitExpr(asNode(n["expr"])))
+	case "Expr_ErrorSuppress":
+		return fmt.Sprintf("(() => { try { return %s; } catch { return null; } })()", e.emitExpr(asNode(n["expr"])))
+	case "Expr_PreInc":
+		v := asNode(n["var"])
+		return e.emitAssignExpr(v, fmt.Sprintf("(phpNum(%s) + 1)", e.emitExpr(v)))
+	case "Expr_PostInc":
+		v := asNode(n["var"])
+		cur := e.emitExpr(v)
+		return fmt.Sprintf("((__o) => { %s; return __o; })(%s)", e.emitAssignExpr(v, "phpNum(__o) + 1"), cur)
+	case "Expr_PreDec":
+		v := asNode(n["var"])
+		return e.emitAssignExpr(v, fmt.Sprintf("(phpNum(%s) - 1)", e.emitExpr(v)))
+	case "Expr_PostDec":
+		v := asNode(n["var"])
+		cur := e.emitExpr(v)
+		return fmt.Sprintf("((__o) => { %s; return __o; })(%s)", e.emitAssignExpr(v, "phpNum(__o) - 1"), cur)
+	case "Expr_Cast_Int":
+		return fmt.Sprintf("phpInt(%s)", e.emitExpr(asNode(n["expr"])))
+	case "Expr_Cast_Double":
+		return fmt.Sprintf("phpFloat(%s)", e.emitExpr(asNode(n["expr"])))
+	case "Expr_Cast_String":
+		return fmt.Sprintf("phpStr(%s)", e.emitExpr(asNode(n["expr"])))
+	case "Expr_Cast_Bool":
+		return fmt.Sprintf("phpBool(%s)", e.emitExpr(asNode(n["expr"])))
+	case "Expr_Cast_Array":
+		return fmt.Sprintf("PhpArray.from(deref(%s))", e.emitExpr(asNode(n["expr"])))
+	case "Expr_Cast_Object":
+		return fmt.Sprintf("(deref(%s) instanceof PhpArray ? deref(%s).toPlain() : (deref(%s) ?? {}))",
+			e.emitExpr(asNode(n["expr"])), e.emitExpr(asNode(n["expr"])), e.emitExpr(asNode(n["expr"])))
+	case "Expr_Cast_Unset":
+		return "null"
+
+	// --- Ternary & Match ---
+	case "Expr_Ternary":
+		cond := e.emitExpr(asNode(n["cond"]))
+		elseE := e.emitExpr(asNode(n["else"]))
+		if ifNode := asNode(n["if"]); ifNode != nil {
+			return fmt.Sprintf("(phpBool(%s) ? (%s) : (%s))", cond, e.emitExpr(ifNode), elseE)
+		}
+		// Elvis operator: $a ?: $b
+		return fmt.Sprintf("((__t) => phpBool(__t) ? __t : (%s))(%s)", elseE, cond)
+
+	case "Expr_Match":
+		cond := e.emitExpr(asNode(n["cond"]))
+		var parts []string
+		for _, arm := range asNodeSlice(n["arms"]) {
+			body := e.emitExpr(asNode(arm["body"]))
+			conds := asNodeSlice(arm["conds"])
+			if len(conds) == 0 {
+				parts = append(parts, fmt.Sprintf("return %s;", body))
+			} else {
+				var checks []string
+				for _, c := range conds {
+					checks = append(checks, fmt.Sprintf("__m === (%s)", e.emitExpr(c)))
+				}
+				parts = append(parts, fmt.Sprintf("if (%s) return %s;", strings.Join(checks, " || "), body))
+			}
+		}
+		return fmt.Sprintf("((__m: any): any => { %s return null; })(%s)", strings.Join(parts, " "), cond)
+
+	// --- Calls, Objects, Properties ---
+	case "Expr_FuncCall":
+		args := e.emitArgs(asNodeSlice(n["args"]))
+		nameNode := asNode(n["name"])
+		if nameNode != nil && strings.HasPrefix(nameNode.Type(), "Name") {
+			fnName := strings.TrimLeft(extractName(nameNode), `\`)
+			e.recordCall(fnName)
+			// Special case: preg_match / preg_match_all pass matches as 3rd ref arg (preserving optional 4th flags & 5th offset args!)
+			if (strings.EqualFold(fnName, "preg_match") || strings.EqualFold(fnName, "preg_match_all")) && len(asNodeSlice(n["args"])) >= 3 {
+				argNodes := asNodeSlice(n["args"])
+				matchVar := asNode(argNodes[2]["value"])
+				if matchVar != nil && matchVar.Type() == "Expr_Variable" {
+					mRef := e.nextTmp("mref")
+					callArgs := []string{args[0], args[1], mRef}
+					if len(args) > 3 {
+						callArgs = append(callArgs, args[3:]...)
+					}
+					return fmt.Sprintf("(() => { const %s = new Ref<any>(new PhpArray()); const __r = $ctx.callFn(%s, [%s]); %s; return __r; })()",
+						mRef, jsStr(fnName), strings.Join(callArgs, ", "), e.emitAssignExpr(matchVar, mRef+".value"))
+				}
+			}
+			return fmt.Sprintf("$ctx.callFn(%s, [%s])", jsStr(fnName), strings.Join(args, ", "))
+		}
+		// Dynamic callable $fn($a, $b)
+		return fmt.Sprintf("$ctx.callCallable(%s, [%s])", e.emitExpr(nameNode), strings.Join(args, ", "))
+
+	case "Expr_MethodCall", "Expr_NullsafeMethodCall":
+		obj := e.emitExpr(asNode(n["var"]))
+		mName := e.emitPropName(n["name"])
+		args := e.emitArgs(asNodeSlice(n["args"]))
+		return fmt.Sprintf("phpMethod(%s, %s, [%s])", obj, mName, strings.Join(args, ", "))
+
+	case "Expr_StaticCall":
+		clsExpr := e.emitClassRef(asNode(n["class"]))
+		mName := e.emitPropName(n["name"])
+		args := e.emitArgs(asNodeSlice(n["args"]))
+		if strings.EqualFold(extractName(n["class"]), "parent") {
+			rawName := extractName(n["name"])
+			return fmt.Sprintf("super[%s]?.(%s)", jsStr("__m_"+rawName), strings.Join(args, ", "))
+		}
+		return fmt.Sprintf("phpMethod(%s, %s, [%s])", clsExpr, mName, strings.Join(args, ", "))
+
+	case "Expr_PropertyFetch", "Expr_NullsafePropertyFetch":
+		obj := e.emitExpr(asNode(n["var"]))
+		prop := e.emitPropName(n["name"])
+		return fmt.Sprintf("(%s)?.[%s]", obj, prop)
+
+	case "Expr_StaticPropertyFetch":
+		clsExpr := e.emitClassRef(asNode(n["class"]))
+		prop := e.emitPropName(n["name"])
+		return fmt.Sprintf("(%s)?.[%s]", clsExpr, prop)
+
+	case "Expr_ClassConstFetch":
+		cname := extractName(n["name"])
+		rawCls := strings.TrimLeft(extractName(n["class"]), `\`)
+		if strings.EqualFold(cname, "class") {
+			if rawCls == "self" || rawCls == "static" {
+				return jsStr(e.curScope().inClass)
+			}
+			return jsStr(rawCls)
+		}
+		return fmt.Sprintf("(%s)?.[%s]", e.emitClassRef(asNode(n["class"])), jsStr(cname))
+
+	case "Expr_New":
+		clsNode := asNode(n["class"])
+		args := e.emitArgs(asNodeSlice(n["args"]))
+		if clsNode != nil && clsNode.Type() == "Stmt_Class" {
+			return "{}"
+		}
+		clsExpr := e.emitClassRef(clsNode)
+		return fmt.Sprintf("((__C: any) => __C ? new __C(%s) : {})(%s)", strings.Join(args, ", "), clsExpr)
+
+	case "Expr_Clone":
+		return fmt.Sprintf("phpClone(%s)", e.emitExpr(asNode(n["expr"])))
+
+	case "Expr_Instanceof":
+		lhs := e.emitExpr(asNode(n["expr"]))
+		clsExpr := e.emitClassRef(asNode(n["class"]))
+		return fmt.Sprintf("((__C: any) => Boolean(__C && (%s) instanceof __C))(%s)", lhs, clsExpr)
+
+	// --- Closures & Arrow Functions ---
+	case "Expr_Closure":
+		return e.emitClosure(n)
+	case "Expr_ArrowFunction":
+		return e.emitArrowFunction(n)
+
+	// --- Language Constructs ---
+	case "Expr_Isset":
+		vars := asNodeSlice(n["vars"])
+		parts := make([]string, 0, len(vars))
+		for _, v := range vars {
+			parts = append(parts, e.emitExpr(v))
+		}
+		return fmt.Sprintf("phpIsset(%s)", strings.Join(parts, ", "))
+
+	case "Expr_Empty":
+		return fmt.Sprintf("phpEmpty(%s)", e.emitExpr(asNode(n["expr"])))
+
+	case "Expr_Include":
+		incType := asInt(n["type"])
+		// nikic Include types: 1=INCLUDE, 2=INCLUDE_ONCE, 3=REQUIRE, 4=REQUIRE_ONCE
+		once := incType == 2 || incType == 4
+		optional := incType == 1 || incType == 2
+		return fmt.Sprintf("$ctx.requireFile(phpStr(%s), %v, %v)", e.emitExpr(asNode(n["expr"])), once, optional)
+
+	case "Expr_Print":
+		return fmt.Sprintf("($ctx.echo(%s), 1)", e.emitExpr(asNode(n["expr"])))
+
+	case "Expr_Exit":
+		if ex := asNode(n["expr"]); ex != nil {
+			return fmt.Sprintf("($ctx.echo(%s), null)", e.emitExpr(ex))
+		}
+		return "null"
+
+	case "Expr_Eval":
+		// Security: never execute dynamic eval() inside GoPress!
+		e.recordUnsupported("Expr_Eval")
+		return "null"
+
+	case "Expr_Throw":
+		return fmt.Sprintf("(() => { throw %s; })()", e.emitExpr(asNode(n["expr"])))
+
+	case "Expr_Yield":
+		e.curScope().isGenerator = true
+		valCode := "null"
+		if v := asNode(n["value"]); v != nil {
+			valCode = e.emitExpr(v)
+		}
+		if k := asNode(n["key"]); k != nil {
+			return fmt.Sprintf("__yields.set(%s, %s)", e.emitExpr(k), valCode)
+		}
+		return fmt.Sprintf("__yields.push(%s)", valCode)
+
+	case "Expr_YieldFrom":
+		e.curScope().isGenerator = true
+		ex := e.emitExpr(asNode(n["expr"]))
+		return fmt.Sprintf("(() => { for (const [__yk, __yv] of PhpArray.from(deref(%s)).entries()) { __yields.push(__yv); } })()", ex)
+
+	default:
+		e.recordUnsupported(n.Type())
+		return "null"
+	}
+}
+
+func (e *Emitter) emitAssignExpr(lhs astbridge.Node, rhsCode string) string {
+	if lhs == nil {
+		return rhsCode
+	}
+	switch lhs.Type() {
+	case "Expr_Variable":
+		if name, ok := lhs["name"].(string); ok {
+			if isSuperglobal(name) {
+				return fmt.Sprintf("($ctx.setGlobal(%s, %s), $ctx.getGlobal(%s))", jsStr(name), rhsCode, jsStr(name))
+			}
+			sc := e.curScope()
+			if sc.globals[name] || sc.statics[name] {
+				return fmt.Sprintf("(%s.value = %s)", phpVarIdent(name), rhsCode)
+			}
+			sc.locals[name] = true
+			return fmt.Sprintf("(%s = %s)", phpVarIdent(name), rhsCode)
+		}
+		// Dynamic variable-variable assignment: $$key = $val
+		nameExpr := e.emitExpr(asNode(lhs["name"]))
+		return fmt.Sprintf("($ctx.setGlobal(phpStr(%s), %s), $ctx.getGlobal(phpStr(%s)))", nameExpr, rhsCode, nameExpr)
+	case "Expr_ArrayDimFetch":
+		target := e.emitExpr(asNode(lhs["var"]))
+		dim := "null"
+		if d := asNode(lhs["dim"]); d != nil {
+			dim = e.emitExpr(d)
+		}
+		return fmt.Sprintf("phpSet(%s, %s, %s)", target, dim, rhsCode)
+	case "Expr_PropertyFetch":
+		obj := e.emitExpr(asNode(lhs["var"]))
+		prop := e.emitPropName(lhs["name"])
+		return fmt.Sprintf("((%s)[%s] = %s)", obj, prop, rhsCode)
+	case "Expr_StaticPropertyFetch":
+		cls := e.emitClassRef(asNode(lhs["class"]))
+		prop := e.emitPropName(lhs["name"])
+		return fmt.Sprintf("((%s)[%s] = %s)", cls, prop, rhsCode)
+	case "Expr_List", "Expr_Array":
+		tmp := e.nextTmp("lst")
+		var parts []string
+		parts = append(parts, fmt.Sprintf("const %s = PhpArray.from(deref(%s));", tmp, rhsCode))
+		for i, item := range asNodeSlice(lhs["items"]) {
+			if item == nil {
+				continue
+			}
+			valTarget := asNode(item["value"])
+			keyCode := fmt.Sprintf("%d", i)
+			if k := asNode(item["key"]); k != nil {
+				keyCode = e.emitExpr(k)
+			}
+			parts = append(parts, e.emitAssignExpr(valTarget, fmt.Sprintf("%s.get(%s)", tmp, keyCode))+";")
+		}
+		parts = append(parts, "return "+tmp+";")
+		return fmt.Sprintf("(() => { %s })()", strings.Join(parts, " "))
+	}
+	return fmt.Sprintf("(%s = %s)", e.emitExpr(lhs), rhsCode)
+}
+
+func (e *Emitter) emitCompoundAssign(lhs, rhs astbridge.Node, fn string) string {
+	return e.emitAssignExpr(lhs, fmt.Sprintf("%s(%s, %s)", fn, e.emitExpr(lhs), e.emitExpr(rhs)))
+}
+
+func (e *Emitter) emitCompoundOp(lhs, rhs astbridge.Node, op string) string {
+	return e.emitAssignExpr(lhs, fmt.Sprintf("(phpNum(%s) %s phpNum(%s))", e.emitExpr(lhs), op, e.emitExpr(rhs)))
+}
+
+func (e *Emitter) emitPropName(v any) string {
+	n := asNode(v)
+	if n == nil {
+		return jsStr(asString(v))
+	}
+	if n.Type() == "Identifier" || n.Type() == "VarLikeIdentifier" {
+		return jsStr(extractName(n))
+	}
+	return fmt.Sprintf("phpStr(%s)", e.emitExpr(n))
+}
+
+func (e *Emitter) emitClassRef(n astbridge.Node) string {
+	if n == nil {
+		return "null"
+	}
+	if strings.HasPrefix(n.Type(), "Name") {
+		raw := strings.TrimLeft(extractName(n), `\`)
+		sc := e.curScope()
+		switch strings.ToLower(raw) {
+		case "self":
+			if sc.inClass != "" {
+				return fmt.Sprintf("$ctx.getClass(%s)", jsStr(sc.inClass))
+			}
+		case "static":
+			if sc.isStatic {
+				return "this"
+			}
+			if sc.inClass != "" {
+				return fmt.Sprintf("$ctx.getClass(%s)", jsStr(sc.inClass))
+			}
+		case "parent":
+			if sc.parentCls != "" {
+				return fmt.Sprintf("$ctx.getClass(%s)", jsStr(sc.parentCls))
+			}
+		case "stdclass":
+			return "Object"
+		}
+		return fmt.Sprintf("$ctx.getClass(%s)", jsStr(raw))
+	}
+	// Dynamic class name $cls::foo() or new $cls()
+	return fmt.Sprintf("$ctx.getClass(phpStr(%s))", e.emitExpr(n))
+}
+
+func (e *Emitter) emitClosure(n astbridge.Node) string {
+	cScope := newScope()
+	parent := e.curScope()
+	cScope.inClass = parent.inClass
+	cScope.parentCls = parent.parentCls
+	// Captured `use ($x)` vars are already visible in outer JS lexical scope; register them as params so we don't shadow them!
+	for _, u := range asNodeSlice(n["uses"]) {
+		if v := asNode(u["var"]); v != nil {
+			if name, ok := v["name"].(string); ok {
+				cScope.params[name] = true
+			}
+		}
+	}
+	paramsSig, paramSetup := e.buildParams(asNodeSlice(n["params"]), cScope)
+	e.pushScope(cScope)
+	body := e.captureStmts(asNodeSlice(n["stmts"]))
+	e.popScope()
+
+	var hoisted strings.Builder
+	e.writeHoistedVars(&hoisted, cScope, e.indent+1)
+	return fmt.Sprintf("((%s): any => {\n%s%s%s})", paramsSig, paramSetup, hoisted.String(), body)
+}
+
+func (e *Emitter) emitArrowFunction(n astbridge.Node) string {
+	aScope := newScope()
+	parent := e.curScope()
+	aScope.inClass = parent.inClass
+	// Inherit outer locals so arrow function captures by value cleanly
+	for k := range parent.locals {
+		aScope.params[k] = true
+	}
+	for k := range parent.params {
+		aScope.params[k] = true
+	}
+	paramsSig, paramSetup := e.buildParams(asNodeSlice(n["params"]), aScope)
+	e.pushScope(aScope)
+	exprCode := e.emitExpr(asNode(n["expr"]))
+	e.popScope()
+	return fmt.Sprintf("((%s): any => { %s return %s; })", paramsSig, strings.TrimSpace(paramSetup), exprCode)
+}
