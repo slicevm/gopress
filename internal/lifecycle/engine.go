@@ -20,6 +20,7 @@ import (
 	"github.com/gopress/gopress/internal/db"
 	"github.com/gopress/gopress/internal/hooks"
 	"github.com/gopress/gopress/internal/httpapi"
+	"github.com/gopress/gopress/internal/i18n"
 	"github.com/gopress/gopress/internal/options"
 	"github.com/gopress/gopress/internal/phpser"
 	"github.com/gopress/gopress/internal/query"
@@ -85,6 +86,7 @@ type Engine struct {
 	PageCache  *cache.PageCache
 	Cron       *cron.Runner
 	Rewrite    *rewrite.Router
+	I18n       *i18n.Manager
 	Runtime    RuntimeBridge
 
 	mu                 sync.RWMutex
@@ -157,6 +159,7 @@ func NewEngine(ctx context.Context, cfg *config.Config, wpdb *db.WPDB) (*Engine,
 		PageCache:  pageCache,
 		Cron:       cronRunner,
 		Rewrite:    rewriteRouter,
+		I18n:       i18n.NewManager(),
 		registeredSettings: map[string]map[string]bool{
 			"general":    {"blogname": true, "blogdescription": true, "admin_email": true, "users_can_register": true, "default_role": true, "timezone_string": true, "date_format": true, "time_format": true, "start_of_week": true},
 			"reading":    {"posts_per_page": true, "posts_per_rss": true, "rss_use_excerpt": true, "show_on_front": true, "page_on_front": true, "page_for_posts": true, "blog_public": true},
@@ -388,20 +391,6 @@ func (e *Engine) registerCoreContentFilters() {
 	})
 	e.BaseHooks.AddFilter("the_title", "wptexturize", 10, func(_ context.Context, v any, _ ...any) (any, error) {
 		return content.WPTexturize(fmt.Sprint(v)), nil
-	})
-}
-
-func (e *Engine) registerCoreBlocks() {
-	e.Blocks.Register("core/shortcode", func(ctx context.Context, _ map[string]any, inner string, _ content.Block) (string, error) {
-		return e.Shortcodes.DoShortcode(ctx, inner)
-	})
-	e.Blocks.Register("core/site-title", func(ctx context.Context, _ map[string]any, _ string, _ content.Block) (string, error) {
-		name := content.EscHTML(e.Options.GetString(ctx, "blogname", "GoPress"))
-		return fmt.Sprintf(`<h1 class="wp-block-site-title"><a href="%s">%s</a></h1>`, content.EscURL(e.Cfg.HomeURL+"/"), name), nil
-	})
-	e.Blocks.Register("core/site-tagline", func(ctx context.Context, _ map[string]any, _ string, _ content.Block) (string, error) {
-		desc := content.EscHTML(e.Options.GetString(ctx, "blogdescription", ""))
-		return fmt.Sprintf(`<p class="wp-block-site-tagline">%s</p>`, desc), nil
 	})
 }
 
@@ -670,6 +659,15 @@ func (e *Engine) wrapHTMLDocument(ctx context.Context, wpq *query.WPQuery, body 
 	}
 
 	var headExtra strings.Builder
+	if _, tDir := e.ActiveTheme(); tDir != "" {
+		if tj, err := template.LoadThemeJSON(tDir); err == nil {
+			if css := tj.GenerateGlobalStylesCSS(); css != "" {
+				headExtra.WriteString("<style id=\"global-styles-inline-css\">\n")
+				headExtra.WriteString(css)
+				headExtra.WriteString("</style>\n")
+			}
+		}
+	}
 	headExtra.WriteString(reqAssets.RenderStyles())
 	headExtra.WriteString(reqAssets.RenderScripts(false))
 	if filteredHead, err := reqHooks.ApplyFilters(ctx, "gopress_wp_head_buffer", ""); err == nil && filteredHead != nil {

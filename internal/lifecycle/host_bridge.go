@@ -575,6 +575,39 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		e.UnregisterSetting(strArg(p, "group"), strArg(p, "name"))
 		return wrapResp(true, nil)
 
+	case "do_blocks":
+		out, err := e.Blocks.DoBlocks(ctx, strArg(p, "content"))
+		return wrapResp(out, err)
+
+	case "register_block_type":
+		return wrapResp(true, nil)
+
+	case "load_textdomain":
+		domain := strArg(p, "domain")
+		searchDir := strArg(p, "dir")
+		locale := strArg(p, "locale")
+		if locale == "" {
+			locale = e.Options.GetString(ctx, "WPLANG", "en_US")
+			if locale == "" {
+				locale = "en_US"
+			}
+		}
+		loaded := false
+		if e.I18n != nil {
+			if searchDir != "" {
+				loaded = e.I18n.LoadTextDomain(domain, searchDir, locale)
+			}
+			if !loaded && e.Cfg.ContentDir != "" {
+				loaded = e.I18n.LoadTextDomain(domain, e.Cfg.ContentDir+"/languages/plugins", locale) ||
+					e.I18n.LoadTextDomain(domain, e.Cfg.ContentDir+"/languages/themes", locale)
+			}
+			return wrapResp(map[string]any{
+				"loaded":  loaded,
+				"entries": e.I18n.DumpDomain(domain),
+			}, nil)
+		}
+		return wrapResp(map[string]any{"loaded": false, "entries": map[string]string{}}, nil)
+
 	default:
 		return HostCallResponse{OK: false, Error: "unknown host op: " + req.Op}
 	}

@@ -99,4 +99,24 @@ func TestFullWordPressExecutionLifecycle(t *testing.T) {
 	if !resp.OK || resp.Data != "GoPress Lifecycle Test" {
 		t.Fatalf("host call get_option failed: %#v", resp)
 	}
+
+	// 5. Verify Core FSE Blocks (core/query + core/post-template + core/post-title + core/post-excerpt + core/post-date + core/search)
+	fseMarkup := `<!-- wp:group {"tagName":"main"} --><!-- wp:site-title {"level":1} /--><!-- wp:search {"buttonText":"Find"} /--><!-- wp:query {"query":{"perPage":5,"postType":"post"}} --><!-- wp:post-template --><!-- wp:post-title {"isLink":true} /--><!-- wp:post-date /--><!-- wp:post-excerpt {"moreText":"Read"} /--><!-- /wp:post-template --><!-- /wp:query --><!-- /wp:group -->`
+	fseOut, err := eng.Blocks.DoBlocks(ctx, fseMarkup)
+	if err != nil {
+		t.Fatalf("FSE DoBlocks failed: %v", err)
+	}
+	for _, must := range []string{
+		`<main class="wp-block-group">`,
+		`GoPress Lifecycle Test`,
+		`<button type="submit" class="wp-block-search__button">Find</button>`,
+		`<ul class="wp-block-post-template">`,
+		`Hello GoPress`,
+		`wp-block-post-date`,
+		`Read</a>`,
+	} {
+		if !strings.Contains(fseOut, must) {
+			t.Errorf("FSE output missing %q:\n%s", must, fseOut)
+		}
+	}
 }

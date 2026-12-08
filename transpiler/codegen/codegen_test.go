@@ -662,3 +662,101 @@ console.log(ctx.flushRootOutput());
 		}
 	}
 }
+
+func TestDynamicBlocksAndI18nInSliceVM(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+register_block_type("acme/price-card", [
+    "attributes" => ["currency" => ["default" => "$"]],
+    "render_callback" => function ($attrs, $content) {
+        return '<div class="price-card">' . esc_html($attrs["currency"] . $attrs["amount"]) . ':' . $content . '</div>';
+    },
+]);
+register_block_type_from_metadata("plugins/acme/blocks/hero/block.json", [
+    "render_callback" => function ($attrs) {
+        return '<section class="hero">' . esc_html($attrs["heading"]) . '</section>';
+    },
+]);
+
+$sample = '<!-- wp:acme/price-card {"amount":"49"} -->Pro<!-- /wp:acme/price-card --><!-- wp:acme/hero {"heading":"Fast"} /-->';
+$rendered = do_blocks($sample);
+
+echo json_encode([
+    "is_reg" => WP_Block_Type_Registry::get_instance()->is_registered("acme/price-card"),
+    "is_meta_reg" => WP_Block_Type_Registry::get_instance()->is_registered("acme/hero"),
+    "has_blocks" => has_blocks($sample),
+    "has_card" => has_block("acme/price-card", $sample),
+    "rendered" => $rendered,
+    "locale" => get_locale(),
+    "is_rtl" => is_rtl(),
+]);
+`
+
+	astFile, err := parser.ParseSource(ctx, "blk.php", phpCode)
+	if err != nil {
+		t.Fatalf("parse php: %v", err)
+	}
+	tmpDir := t.TempDir()
+	for _, sub := range []string{"php-rt", "wp-sdk"} {
+		srcDir := filepath.Join(repoRoot, "runtime", sub)
+		entries, _ := os.ReadDir(srcDir)
+		_ = os.MkdirAll(filepath.Join(tmpDir, sub), 0o755)
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+				data, _ := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+				_ = os.WriteFile(filepath.Join(tmpDir, sub, ent.Name()), data, 0o644)
+			}
+		}
+	}
+	tsCode, _ := EmitFile(*astFile, "blk.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "blk.ts"), []byte(tsCode), 0o644)
+
+	runner := `
+import { PhpContext } from "./php-rt/context.ts";
+import { HostBridge } from "./wp-sdk/bridge.ts";
+import { installWordPressAPI } from "./wp-sdk/wp_api.ts";
+import { register } from "./blk.ts";
+const ctx = new PhpContext();
+ctx.vfsFiles.set("plugins/acme/blocks/hero/block.json", JSON.stringify({ name: "acme/hero", title: "Hero" }));
+const bridge = new HostBridge({ hostUrl: "", token: "", homeUrl: "http://localhost:8080", siteUrl: "http://localhost:8080" }, "test");
+bridge.seedOptions({ WPLANG: "he_IL" });
+const state = { query: null, posts: [], postIdx: -1, currentPost: null, user: null, themeSlug: "", parentThemeSlug: "", isAdmin: false };
+installWordPressAPI(ctx, bridge, state);
+register(ctx);
+ctx.requireFile("blk.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "run.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s", err, string(outBytes))
+	}
+	gotStr := strings.TrimSpace(string(outBytes))
+	for _, want := range []string{
+		`"is_reg":true`,
+		`"is_meta_reg":true`,
+		`"has_blocks":true`,
+		`"has_card":true`,
+		`<div class=\"price-card\">$49:Pro</div><section class=\"hero\">Fast</section>`,
+		`"locale":"he_IL"`,
+		`"is_rtl":true`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing %s in output:\n%s", want, gotStr)
+		}
+	}
+}

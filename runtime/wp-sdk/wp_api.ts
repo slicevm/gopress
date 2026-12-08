@@ -6,6 +6,7 @@
 
 import { PhpArray, PhpContext, PhpExitSignal, deref, isSerialized, phpBool, phpInt, phpMarkByRef, phpStr } from "../php-rt/context.ts";
 import { HostBridge } from "./bridge.ts";
+import { installBlocksAPI } from "./blocks.ts";
 import { installFormattingAPI } from "./formatting.ts";
 import { installPostsAPI } from "./posts.ts";
 import { installRewriteAPI } from "./rewrite.ts";
@@ -624,6 +625,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   installTemplatesAndAssetsAPI(ctx, bridge, state);
   installUsersAndMediaAPI(ctx, bridge, state);
   installSettingsAndMetaAPI(ctx, bridge, state);
+  installBlocksAPI(ctx, bridge, state);
 }
 
 function parseShortcodeAtts(text: string): PhpArray {

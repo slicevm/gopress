@@ -262,21 +262,71 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
     return out;
   });
 
-  // i18n
-  ctx.defineFn("__", (text: any) => phpStr(text));
-  ctx.defineFn("_x", (text: any) => phpStr(text));
-  ctx.defineFn("_n", (single: any, plural: any, num: any) => (phpInt(num) === 1 ? phpStr(single) : phpStr(plural)));
-  ctx.defineFn("_e", (text: any) => ctx.echo(phpStr(text)));
-  ctx.defineFn("esc_html__", (text: any) => escHtml(text));
-  ctx.defineFn("esc_html_x", (text: any) => escHtml(text));
-  ctx.defineFn("esc_html_e", (text: any) => ctx.echo(escHtml(text)));
-  ctx.defineFn("esc_attr__", (text: any) => escHtml(text));
-  ctx.defineFn("esc_attr_e", (text: any) => ctx.echo(escHtml(text)));
-  ctx.defineFn("load_plugin_textdomain", () => true);
-  ctx.defineFn("load_theme_textdomain", () => true);
-  ctx.defineFn("is_rtl", () => false);
-  ctx.defineFn("get_locale", () => "en_US");
-  ctx.defineFn("determine_locale", () => "en_US");
+  // i18n (backed by GNU gettext .mo / WP 6.5+ .l10n.php catalogs via Go Core, O(1) zero-IPC lookup!)
+  const textDomains = new Map<string, Record<string, string>>();
+  const translate = (text: any, domain = "default"): string => {
+    const s = phpStr(text);
+    const cat = textDomains.get(phpStr(domain) || "default");
+    if (!cat) return s;
+    const hit = cat[s];
+    if (!hit) return s;
+    const nul = hit.indexOf("\0");
+    return nul >= 0 ? hit.slice(0, nul) : hit;
+  };
+  const translateWithCtx = (text: any, context: any, domain = "default"): string => {
+    const s = phpStr(text);
+    const cat = textDomains.get(phpStr(domain) || "default");
+    if (!cat) return s;
+    const hit = cat[`${phpStr(context)}\x04${s}`];
+    return hit || s;
+  };
+  const translatePlural = (single: any, plural: any, num: any, domain = "default", context = ""): string => {
+    const n = phpInt(num);
+    const s = phpStr(single);
+    const p = phpStr(plural);
+    const cat = textDomains.get(phpStr(domain) || "default");
+    if (cat) {
+      const key = context ? `${phpStr(context)}\x04${s}` : s;
+      const hit = cat[key];
+      if (hit) {
+        const forms = hit.split("\0");
+        const idx = n === 1 ? 0 : 1;
+        return forms[idx] || forms[0];
+      }
+    }
+    return n === 1 ? s : p;
+  };
+  const loadDomainFromHost = (domain: string, dir = ""): boolean => {
+    const d = phpStr(domain);
+    const locale = phpStr(ctx.callFn("determine_locale"));
+    const res = bridge.callHost("load_textdomain", { domain: d, dir: phpStr(dir), locale });
+    if (res && typeof res === "object" && res.entries && typeof res.entries === "object") {
+      textDomains.set(d, { ...(textDomains.get(d) ?? {}), ...res.entries });
+    }
+    return Boolean(res?.loaded);
+  };
+
+  ctx.defineFn("__", (text: any, domain = "default") => translate(text, domain));
+  ctx.defineFn("_x", (text: any, context: any, domain = "default") => translateWithCtx(text, context, domain));
+  ctx.defineFn("_n", (single: any, plural: any, num: any, domain = "default") => translatePlural(single, plural, num, domain));
+  ctx.defineFn("_nx", (single: any, plural: any, num: any, context: any, domain = "default") => translatePlural(single, plural, num, domain, context));
+  ctx.defineFn("_e", (text: any, domain = "default") => ctx.echo(translate(text, domain)));
+  ctx.defineFn("_ex", (text: any, context: any, domain = "default") => ctx.echo(translateWithCtx(text, context, domain)));
+  ctx.defineFn("esc_html__", (text: any, domain = "default") => escHtml(translate(text, domain)));
+  ctx.defineFn("esc_html_x", (text: any, context: any, domain = "default") => escHtml(translateWithCtx(text, context, domain)));
+  ctx.defineFn("esc_html_e", (text: any, domain = "default") => ctx.echo(escHtml(translate(text, domain))));
+  ctx.defineFn("esc_attr__", (text: any, domain = "default") => escHtml(translate(text, domain)));
+  ctx.defineFn("esc_attr_x", (text: any, context: any, domain = "default") => escHtml(translateWithCtx(text, context, domain)));
+  ctx.defineFn("esc_attr_e", (text: any, domain = "default") => ctx.echo(escHtml(translate(text, domain))));
+  ctx.defineFn("load_textdomain", (domain: string, moFile: string) => loadDomainFromHost(domain, phpStr(ctx.callFn("dirname", [moFile]))));
+  ctx.defineFn("load_plugin_textdomain", (domain: string, _deprecated = false, relPath = "") => loadDomainFromHost(domain, relPath));
+  ctx.defineFn("load_theme_textdomain", (domain: string, path = "") => loadDomainFromHost(domain, path));
+  ctx.defineFn("get_locale", () => phpStr(ctx.callFn("get_option", ["WPLANG", "en_US"])) || "en_US");
+  ctx.defineFn("determine_locale", () => phpStr(ctx.callFn("get_locale")) || "en_US");
+  ctx.defineFn("is_rtl", () => {
+    const loc = phpStr(ctx.callFn("get_locale")).toLowerCase();
+    return /^(he|ar|fa|ur|yi|ps|ckb|dv)([_-]|$)/.test(loc);
+  });
 
   // Site URLs, Paths & Bloginfo
   ctx.defineFn("home_url", (path = "") => {

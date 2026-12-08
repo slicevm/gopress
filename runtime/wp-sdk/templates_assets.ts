@@ -236,5 +236,4 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
   ctx.defineFn("add_menu_page", pushMenu);
   ctx.defineFn("add_submenu_page", (_parent: any, pt: any, mt: any, cap: any, slug: any, cb?: any) => pushMenu(pt, mt, cap, slug, cb));
   ctx.defineFn("add_options_page", pushMenu);
-  ctx.defineFn("register_block_type", () => true);
 }
