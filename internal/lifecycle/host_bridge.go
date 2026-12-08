@@ -181,8 +181,43 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		if raw, err := json.Marshal(p); err == nil {
 			_ = json.Unmarshal(raw, &post)
 		}
-		id, err := e.Repo.InsertPost(ctx, post)
+		var id int64
+		var err error
+		if post.ID > 0 {
+			id, err = e.Repo.UpdatePost(ctx, post, e.BaseHooks)
+		} else {
+			id, err = e.Repo.InsertPostWithHooks(ctx, post, e.BaseHooks)
+		}
+		if err == nil {
+			e.PurgePageCache()
+		}
 		return wrapResp(id, err)
+
+	case "wp_update_post":
+		var post query.Post
+		if raw, err := json.Marshal(p); err == nil {
+			_ = json.Unmarshal(raw, &post)
+		}
+		id, err := e.Repo.UpdatePost(ctx, post, e.BaseHooks)
+		if err == nil {
+			e.PurgePageCache()
+		}
+		return wrapResp(id, err)
+
+	case "wp_trash_post":
+		post, err := e.Repo.TrashPost(ctx, int64Arg(p, "post_id"), e.BaseHooks)
+		if err == nil {
+			e.PurgePageCache()
+		}
+		return wrapResp(post, err)
+
+	case "wp_delete_post":
+		force, _ := p["force"].(bool)
+		post, err := e.Repo.DeletePost(ctx, int64Arg(p, "post_id"), force, e.BaseHooks)
+		if err == nil {
+			e.PurgePageCache()
+		}
+		return wrapResp(post, err)
 
 	case "get_post_meta":
 		single, _ := p["single"].(bool)
@@ -193,13 +228,113 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		err := e.Repo.UpdatePostMeta(ctx, int64Arg(p, "post_id"), strArg(p, "key"), p["value"])
 		return wrapResp(err == nil, err)
 
+	case "add_post_meta":
+		unique, _ := p["unique"].(bool)
+		mid, err := e.Repo.AddPostMeta(ctx, int64Arg(p, "post_id"), strArg(p, "key"), p["value"], unique)
+		return wrapResp(mid, err)
+
+	case "delete_post_meta":
+		ok, err := e.Repo.DeletePostMeta(ctx, int64Arg(p, "post_id"), strArg(p, "key"), p["value"])
+		return wrapResp(ok, err)
+
 	case "get_terms":
 		terms, err := e.Repo.GetTerms(ctx, strArg(p, "taxonomy"))
 		return wrapResp(terms, err)
 
+	case "get_term":
+		term, err := e.Repo.GetTerm(ctx, int64Arg(p, "term_id"), strArg(p, "taxonomy"))
+		return wrapResp(term, err)
+
+	case "get_term_by":
+		term, err := e.Repo.GetTermBy(ctx, strArg(p, "field"), strArg(p, "value"), strArg(p, "taxonomy"))
+		return wrapResp(term, err)
+
+	case "wp_insert_term":
+		term, err := e.Repo.InsertTerm(ctx, strArg(p, "name"), strArg(p, "taxonomy"), strArg(p, "slug"), strArg(p, "description"), int64Arg(p, "parent"))
+		return wrapResp(term, err)
+
+	case "wp_delete_term":
+		ok, err := e.Repo.DeleteTerm(ctx, int64Arg(p, "term_id"), strArg(p, "taxonomy"))
+		return wrapResp(ok, err)
+
+	case "wp_set_object_terms":
+		var terms []string
+		if rawT, ok := p["terms"].([]any); ok {
+			for _, t := range rawT {
+				terms = append(terms, fmt.Sprint(t))
+			}
+		} else if s := strArg(p, "terms"); s != "" {
+			terms = []string{s}
+		}
+		appendMode, _ := p["append"].(bool)
+		ids, err := e.Repo.SetObjectTerms(ctx, int64Arg(p, "object_id"), terms, strArg(p, "taxonomy"), appendMode)
+		return wrapResp(ids, err)
+
+	case "get_term_meta":
+		single, _ := p["single"].(bool)
+		val, err := e.Repo.GetTermMeta(ctx, int64Arg(p, "term_id"), strArg(p, "key"), single)
+		return wrapResp(val, err)
+
+	case "update_term_meta":
+		err := e.Repo.UpdateTermMeta(ctx, int64Arg(p, "term_id"), strArg(p, "key"), p["value"])
+		return wrapResp(err == nil, err)
+
+	case "delete_term_meta":
+		ok, err := e.Repo.DeleteTermMeta(ctx, int64Arg(p, "term_id"), strArg(p, "key"), p["value"])
+		return wrapResp(ok, err)
+
 	case "wp_get_object_terms":
 		terms, err := e.Repo.GetObjectTerms(ctx, int64Arg(p, "object_id"), strArg(p, "taxonomy"))
 		return wrapResp(terms, err)
+
+	case "get_userdata":
+		u, err := e.Auth.GetUserByID(ctx, int64Arg(p, "user_id"))
+		return wrapResp(u, err)
+
+	case "get_user_by":
+		u, err := e.Auth.GetUserBy(ctx, strArg(p, "field"), strArg(p, "value"))
+		return wrapResp(u, err)
+
+	case "get_user_meta":
+		single, _ := p["single"].(bool)
+		val, err := e.Auth.GetUserMeta(ctx, int64Arg(p, "user_id"), strArg(p, "key"), single)
+		return wrapResp(val, err)
+
+	case "update_user_meta":
+		err := e.Auth.UpdateUserMeta(ctx, int64Arg(p, "user_id"), strArg(p, "key"), p["value"])
+		return wrapResp(err == nil, err)
+
+	case "add_user_meta":
+		unique, _ := p["unique"].(bool)
+		mid, err := e.Auth.AddUserMeta(ctx, int64Arg(p, "user_id"), strArg(p, "key"), p["value"], unique)
+		return wrapResp(mid, err)
+
+	case "delete_user_meta":
+		ok, err := e.Auth.DeleteUserMeta(ctx, int64Arg(p, "user_id"), strArg(p, "key"), p["value"])
+		return wrapResp(ok, err)
+
+	case "get_attachment_info":
+		attID := int64Arg(p, "attachment_id")
+		att, err := e.Repo.GetPost(ctx, attID)
+		if err != nil || att == nil {
+			return wrapResp(nil, err)
+		}
+		attachedFile, _ := e.Repo.GetPostMeta(ctx, attID, "_wp_attached_file", true)
+		meta, _ := e.Repo.GetPostMeta(ctx, attID, "_wp_attachment_metadata", true)
+		alt, _ := e.Repo.GetPostMeta(ctx, attID, "_wp_attachment_image_alt", true)
+		attURL := att.GUID
+		if fStr := fmt.Sprint(attachedFile); fStr != "" && fStr != "<nil>" {
+			attURL = strings.TrimRight(e.Cfg.SiteURL, "/") + "/wp-content/uploads/" + strings.TrimLeft(fStr, "/")
+		}
+		return wrapResp(map[string]any{
+			"ID":        att.ID,
+			"url":       attURL,
+			"mime_type": att.PostMimeType,
+			"title":     att.PostTitle,
+			"alt":       fmt.Sprint(alt),
+			"file":      fmt.Sprint(attachedFile),
+			"metadata":  meta,
+		}, nil)
 
 	case "get_comments":
 		comments, err := e.Repo.GetComments(ctx, int64Arg(p, "post_id"), true)

@@ -53,16 +53,19 @@ type Comment struct {
 
 // MetaClause represents a single WP_Meta_Query condition.
 type MetaClause struct {
-	Key     string `json:"key"`
-	Value   string `json:"value"`
-	Compare string `json:"compare"` // =, !=, >, >=, <, <=, LIKE, EXISTS
+	Key     string   `json:"key"`
+	Value   string   `json:"value"`
+	Values  []string `json:"values,omitempty"`  // For IN, NOT IN, BETWEEN, NOT BETWEEN
+	Compare string   `json:"compare"`           // =, !=, >, >=, <, <=, LIKE, NOT LIKE, IN, NOT IN, BETWEEN, NOT BETWEEN, EXISTS, NOT EXISTS
+	Type    string   `json:"type,omitempty"`    // CHAR, NUMERIC, SIGNED, UNSIGNED, DECIMAL, DATE, DATETIME
 }
 
 // TaxClause represents a single WP_Tax_Query condition.
 type TaxClause struct {
 	Taxonomy string   `json:"taxonomy"`
-	Field    string   `json:"field"` // "slug" or "term_id"
+	Field    string   `json:"field"`              // "slug", "term_id", or "name"
 	Terms    []string `json:"terms"`
+	Operator string   `json:"operator,omitempty"` // IN (default), NOT IN, AND, EXISTS, NOT EXISTS
 }
 
 // QueryArgs mirrors WP_Query constructor arguments.
@@ -71,6 +74,9 @@ type QueryArgs struct {
 	PostStatus    []string          `json:"post_status"`
 	P             int64             `json:"p"`
 	PageID        int64             `json:"page_id"`
+	PostIn        []int64           `json:"post__in,omitempty"`
+	PostNotIn     []int64           `json:"post__not_in,omitempty"`
+	PostNameIn    []string          `json:"post_name__in,omitempty"`
 	Name          string            `json:"name"`
 	PageName      string            `json:"pagename"`
 	AmbiguousSlug bool              `json:"ambiguous_slug,omitempty"`
@@ -85,9 +91,17 @@ type QueryArgs struct {
 	PostParent    *int64            `json:"post_parent"`
 	PostsPerPage  int               `json:"posts_per_page"`
 	Paged         int               `json:"paged"`
-	OrderBy       string            `json:"orderby"` // date, ID, title, menu_order, modified
+	Offset        int               `json:"offset,omitempty"`
+	Fields        string            `json:"fields,omitempty"` // "", "ids", "id=>parent"
+	NoFoundRows   bool              `json:"no_found_rows,omitempty"`
+	OrderBy       string            `json:"orderby"` // date, ID, title, name, menu_order, modified, post__in, meta_value, meta_value_num, rand
 	Order         string            `json:"order"`   // ASC, DESC
+	MetaKey       string            `json:"meta_key,omitempty"`
+	MetaValue     string            `json:"meta_value,omitempty"`
+	MetaCompare   string            `json:"meta_compare,omitempty"`
+	MetaRelation  string            `json:"meta_relation,omitempty"` // AND (default) or OR
 	MetaQuery     []MetaClause      `json:"meta_query"`
+	TaxRelation   string            `json:"tax_relation,omitempty"` // AND (default) or OR
 	TaxQuery      []TaxClause       `json:"tax_query"`
 	Feed          string            `json:"feed"`
 	CustomVars    map[string]string `json:"custom_vars,omitempty"`

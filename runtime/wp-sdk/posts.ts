@@ -2,10 +2,10 @@
  * @gopress/wp-sdk — WP_Query, The Loop, Posts, Meta, Terms, Search & Conditional Tags
  */
 
-import { PhpArray, PhpContext, phpBool, phpInt, phpStr } from "../php-rt/context.ts";
+import { PhpArray, PhpContext, deref, phpBool, phpInt, phpStr } from "../php-rt/context.ts";
 import { HostBridge } from "./bridge.ts";
 import { formatPostPermalinkJS, formatTermLinkJS } from "./rewrite.ts";
-import { RequestState, WP_Post, escHtml, escUrl, normalizeQueryArgsForHost, wrapPost } from "./types.ts";
+import { RequestState, WP_Post, WP_Term, escHtml, escUrl, normalizeQueryArgsForHost, wrapPost, wrapTerm } from "./types.ts";
 
 export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: RequestState): void {
   // General WP_Query class backed by GoPress Core's get_posts RPC
@@ -25,7 +25,26 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
       const plain = args instanceof PhpArray ? args.toPlain() : (args || {});
       this.query_vars = PhpArray.from(plain);
       const rows = bridge.callHost("get_posts", normalizeQueryArgsForHost(plain)) ?? [];
-      this.posts = (Array.isArray(rows) ? rows : []).map((r: any) => new WP_Post(r));
+      const arr = Array.isArray(rows) ? rows : [];
+      const fields = phpStr(plain.fields || "");
+      if (fields === "ids") {
+        const ids = arr.map((r: any) => phpInt(r.ID ?? r));
+        this.posts = ids as any;
+        this.post_count = ids.length;
+        this.found_posts = ids.length;
+        this.current_post = -1;
+        return PhpArray.from(ids);
+      }
+      if (fields === "id=>parent") {
+        const out = new PhpArray();
+        for (const r of arr) out.set(phpInt(r.ID), phpInt(r.post_parent));
+        this.posts = out as any;
+        this.post_count = out.length;
+        this.found_posts = out.length;
+        this.current_post = -1;
+        return out;
+      }
+      this.posts = arr.map((r: any) => new WP_Post(r));
       this.post_count = this.posts.length;
       this.found_posts = this.posts.length;
       this.current_post = -1;
@@ -51,6 +70,8 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     }
   }
   ctx.defineClass("WP_Query", WP_Query_RT);
+  ctx.defineClass("WP_Post", WP_Post);
+  ctx.defineClass("WP_Term", WP_Term);
 
   // The Loop & Template Tags
   ctx.defineFn("have_posts", () => state.postIdx + 1 < state.posts.length);
@@ -168,23 +189,6 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     const sep = phpStr(ctx.callFn("apply_filters", ["document_title_separator", "-"]));
     return filtered.values().map(phpStr).filter(Boolean).join(` ${sep} `);
   });
-  ctx.defineFn("get_the_author", () => "admin");
-  ctx.defineFn("the_author", () => ctx.echo("admin"));
-  ctx.defineFn("get_the_author_meta", (field = "", _uid?: any) => {
-    switch (phpStr(field)) {
-      case "ID": return state.currentPost?.post_author ?? 1;
-      case "display_name": case "user_nicename": case "user_login": return "admin";
-      default: return "";
-    }
-  });
-  ctx.defineFn("wp_get_current_user", () => state.user ?? { ID: 0, id: 0, user_login: "", roles: new PhpArray() });
-  ctx.defineFn("get_current_user_id", () => state.user?.id ?? 0);
-  ctx.defineFn("get_userdata", (uid: any) => (phpInt(uid) > 0 ? { ID: phpInt(uid), display_name: "admin", user_nicename: "admin", user_login: "admin" } : false));
-  ctx.defineFn("get_user_by", (_field: string, _val: any) => ({ ID: 1, display_name: "admin", user_nicename: "admin", user_login: "admin" }));
-  ctx.defineFn("get_post_thumbnail_id", () => 0);
-  ctx.defineFn("wp_get_attachment_image_src", () => false);
-  ctx.defineFn("wp_get_attachment_url", () => false);
-  ctx.defineFn("get_site_icon_url", () => "");
   ctx.defineFn("wp_reset_postdata", () => {
     state.currentPost = state.posts[0] ?? null;
     ctx.setGlobal("post", state.currentPost);
@@ -209,8 +213,28 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   ctx.defineFn("get_posts", (args: any = new PhpArray()) => {
     const plain = args instanceof PhpArray ? args.toPlain() : (args || {});
     const rows = bridge.callHost("get_posts", normalizeQueryArgsForHost(plain)) ?? [];
-    return PhpArray.from((Array.isArray(rows) ? rows : []).map((r: any) => new WP_Post(r)));
+    const arr = Array.isArray(rows) ? rows : [];
+    const fields = phpStr(plain.fields || "");
+    if (fields === "ids") return PhpArray.from(arr.map((r: any) => phpInt(r.ID ?? r)));
+    if (fields === "id=>parent") {
+      const out = new PhpArray();
+      for (const r of arr) out.set(phpInt(r.ID), phpInt(r.post_parent));
+      return out;
+    }
+    return PhpArray.from(arr.map((r: any) => new WP_Post(r)));
   });
+  ctx.defineFn("wp_insert_post", (postArr: any) => {
+    const plain = deref(postArr) instanceof PhpArray ? deref(postArr).toPlain() : (deref(postArr) || {});
+    return phpInt(bridge.callHost("wp_insert_post", plain));
+  });
+  ctx.defineFn("wp_update_post", (postArr: any) => {
+    const plain = deref(postArr) instanceof PhpArray ? deref(postArr).toPlain() : (deref(postArr) || {});
+    return phpInt(bridge.callHost("wp_update_post", plain));
+  });
+  ctx.defineFn("wp_trash_post", (postId: any = 0) => wrapPost(bridge.callHost("wp_trash_post", { post_id: phpInt(postId) })) ?? false);
+  ctx.defineFn("wp_delete_post", (postId: any = 0, force = false) =>
+    wrapPost(bridge.callHost("wp_delete_post", { post_id: phpInt(postId), force: phpBool(force) })) ?? false
+  );
   const deepPhpWrap = (val: any): any => {
     if (val === null || val === undefined || typeof val !== "object") return val;
     if (val instanceof PhpArray) return val;
@@ -229,20 +253,82 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     return res ?? (phpBool(single) ? "" : new PhpArray());
   });
   ctx.defineFn("metadata_exists", (metaType: string, objectId: any, metaKey: string) => {
-    if (phpStr(metaType) !== "post") return false;
-    const vals = bridge.callHost("get_post_meta", { post_id: phpInt(objectId), key: phpStr(metaKey), single: false });
+    const mt = phpStr(metaType);
+    const op = mt === "user" ? "get_user_meta" : mt === "term" ? "get_term_meta" : "get_post_meta";
+    const idKey = mt === "user" ? "user_id" : mt === "term" ? "term_id" : "post_id";
+    const vals = bridge.callHost(op, { [idKey]: phpInt(objectId), key: phpStr(metaKey), single: false });
     return Array.isArray(vals) && vals.length > 0;
   });
   ctx.defineFn("update_post_meta", (postId: any, key: string, val: any) =>
     Boolean(bridge.callHost("update_post_meta", { post_id: phpInt(postId), key: phpStr(key), value: val instanceof PhpArray ? val.toPlain() : val }))
   );
+  ctx.defineFn("add_post_meta", (postId: any, key: string, val: any, unique = false) =>
+    bridge.callHost("add_post_meta", { post_id: phpInt(postId), key: phpStr(key), value: val instanceof PhpArray ? val.toPlain() : val, unique: phpBool(unique) }) ?? false
+  );
+  ctx.defineFn("delete_post_meta", (postId: any, key: string, val: any = "") =>
+    Boolean(bridge.callHost("delete_post_meta", { post_id: phpInt(postId), key: phpStr(key), value: val instanceof PhpArray ? val.toPlain() : val }))
+  );
   ctx.defineFn("get_terms", (args: any) => {
     const tax = typeof args === "string" ? args : (args instanceof PhpArray ? phpStr(args.get("taxonomy")) : phpStr(args?.taxonomy));
-    return PhpArray.from(bridge.callHost("get_terms", { taxonomy: tax }) ?? []);
+    const rows = bridge.callHost("get_terms", { taxonomy: tax }) ?? [];
+    return PhpArray.from((Array.isArray(rows) ? rows : []).map((t: any) => new WP_Term(t)));
   });
-  ctx.defineFn("wp_get_object_terms", (id: any, tax: string) =>
-    PhpArray.from(bridge.callHost("wp_get_object_terms", { object_id: phpInt(id), taxonomy: phpStr(tax) }) ?? [])
+  ctx.defineFn("get_term", (term: any, tax = "") => {
+    if (term instanceof WP_Term) return term;
+    return wrapTerm(bridge.callHost("get_term", { term_id: phpInt(term), taxonomy: phpStr(tax) })) ?? null;
+  });
+  ctx.defineFn("get_term_by", (field: string, value: any, tax = "") =>
+    wrapTerm(bridge.callHost("get_term_by", { field: phpStr(field), value: phpStr(value), taxonomy: phpStr(tax) })) ?? false
   );
+  ctx.defineFn("wp_insert_term", (name: string, tax: string, args: any = new PhpArray()) => {
+    const a = PhpArray.from(deref(args));
+    const res = bridge.callHost("wp_insert_term", {
+      name: phpStr(name),
+      taxonomy: phpStr(tax),
+      slug: phpStr(a.get("slug") ?? ""),
+      description: phpStr(a.get("description") ?? ""),
+      parent: phpInt(a.get("parent") ?? 0),
+    });
+    if (!res) return false;
+    return new PhpArray([["term_id", res.term_id], ["term_taxonomy_id", res.term_taxonomy_id]]);
+  });
+  ctx.defineFn("wp_delete_term", (termId: any, tax: string) =>
+    Boolean(bridge.callHost("wp_delete_term", { term_id: phpInt(termId), taxonomy: phpStr(tax) }))
+  );
+  ctx.defineFn("wp_set_object_terms", (objectId: any, terms: any, tax: string, append = false) => {
+    const list = terms instanceof PhpArray ? terms.values().map(phpStr) : Array.isArray(terms) ? terms.map(phpStr) : [phpStr(terms)];
+    const ids = bridge.callHost("wp_set_object_terms", { object_id: phpInt(objectId), terms: list, taxonomy: phpStr(tax), append: phpBool(append) }) ?? [];
+    return PhpArray.from(ids);
+  });
+  ctx.defineFn("wp_set_post_terms", (postId: any, terms: any, tax = "post_tag", append = false) =>
+    ctx.callFn("wp_set_object_terms", [postId, terms, tax, append])
+  );
+  ctx.defineFn("get_term_meta", (termId: any, key = "", single = false) => {
+    const res = bridge.callHost("get_term_meta", { term_id: phpInt(termId), key: phpStr(key), single: phpBool(single) });
+    if (Array.isArray(res) || (res && typeof res === "object" && !single)) return deepPhpWrap(res);
+    return res ?? (phpBool(single) ? "" : new PhpArray());
+  });
+  ctx.defineFn("update_term_meta", (termId: any, key: string, val: any) =>
+    Boolean(bridge.callHost("update_term_meta", { term_id: phpInt(termId), key: phpStr(key), value: val instanceof PhpArray ? val.toPlain() : val }))
+  );
+  ctx.defineFn("delete_term_meta", (termId: any, key: string, val: any = "") =>
+    Boolean(bridge.callHost("delete_term_meta", { term_id: phpInt(termId), key: phpStr(key), value: val instanceof PhpArray ? val.toPlain() : val }))
+  );
+  ctx.defineFn("wp_get_object_terms", (id: any, tax: string) => {
+    const rows = bridge.callHost("wp_get_object_terms", { object_id: phpInt(id), taxonomy: phpStr(tax) }) ?? [];
+    return PhpArray.from((Array.isArray(rows) ? rows : []).map((t: any) => new WP_Term(t)));
+  });
+  ctx.defineFn("get_the_category", (postId?: any) => {
+    const id = postId ? phpInt(postId) : phpInt(state.currentPost?.ID ?? 0);
+    if (id <= 0) return new PhpArray();
+    return ctx.callFn("wp_get_object_terms", [id, "category"]);
+  });
+  ctx.defineFn("get_the_tags", (postId?: any) => {
+    const id = postId ? phpInt(postId) : phpInt(state.currentPost?.ID ?? 0);
+    if (id <= 0) return false;
+    const rows = bridge.callHost("wp_get_object_terms", { object_id: id, taxonomy: "post_tag" }) ?? [];
+    return Array.isArray(rows) && rows.length > 0 ? PhpArray.from(rows.map((t: any) => new WP_Term(t))) : false;
+  });
   ctx.defineFn("get_the_category_list", (sep = ", ") => {
     const id = state.currentPost?.ID ?? 0;
     if (!id) return "";
@@ -385,8 +471,6 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   ctx.defineFn("is_customize_preview", () => false);
   ctx.defineFn("has_custom_logo", () => false);
   ctx.defineFn("the_custom_logo", () => {});
-  ctx.defineFn("has_post_thumbnail", () => false);
-  ctx.defineFn("the_post_thumbnail", () => {});
   ctx.defineFn("is_home", () => Boolean(state.query?.IsHome));
   ctx.defineFn("is_front_page", () => Boolean(state.query?.IsFrontPage || state.query?.IsHome));
   ctx.defineFn("is_single", () => Boolean(state.query?.IsSingle));

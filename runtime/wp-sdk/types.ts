@@ -61,6 +61,83 @@ export function wrapPost(raw: any): WP_Post | null {
   return new WP_Post(raw);
 }
 
+export class WP_Term {
+  term_id = 0;
+  name = "";
+  slug = "";
+  term_group = 0;
+  term_taxonomy_id = 0;
+  taxonomy = "";
+  description = "";
+  parent = 0;
+  count = 0;
+  [key: string]: any;
+
+  constructor(data?: Record<string, any>) {
+    if (data && typeof data === "object") Object.assign(this, data);
+  }
+  to_array(): PhpArray {
+    return PhpArray.from(this);
+  }
+}
+
+export function wrapTerm(raw: any): WP_Term | null {
+  if (!raw || typeof raw !== "object") return null;
+  if (raw instanceof WP_Term) return raw;
+  return new WP_Term(raw);
+}
+
+export class WP_User {
+  ID = 0;
+  id = 0;
+  user_login = "";
+  user_nicename = "";
+  user_email = "";
+  user_url = "";
+  display_name = "";
+  roles: PhpArray = new PhpArray();
+  caps: PhpArray = new PhpArray();
+  allcaps: PhpArray = new PhpArray();
+  data: any = {};
+  [key: string]: any;
+
+  constructor(raw?: Record<string, any>) {
+    if (raw && typeof raw === "object") {
+      this.ID = Number(raw.ID ?? raw.id ?? 0) || 0;
+      this.id = this.ID;
+      this.user_login = phpStr(raw.user_login ?? raw.login ?? "");
+      this.user_nicename = phpStr(raw.user_nicename ?? raw.nicename ?? this.user_login);
+      this.user_email = phpStr(raw.user_email ?? raw.email ?? "");
+      this.user_url = phpStr(raw.user_url ?? raw.url ?? "");
+      this.display_name = phpStr(raw.display_name ?? this.user_login);
+      this.roles = PhpArray.from(raw.roles ?? []);
+      this.caps = PhpArray.from(raw.capabilities ?? raw.caps ?? {});
+      this.allcaps = PhpArray.from(raw.capabilities ?? raw.allcaps ?? {});
+      this.data = {
+        ID: this.ID,
+        user_login: this.user_login,
+        user_nicename: this.user_nicename,
+        user_email: this.user_email,
+        user_url: this.user_url,
+        display_name: this.display_name,
+      };
+    }
+  }
+  exists(): boolean {
+    return this.ID > 0;
+  }
+  has_cap(cap: string): boolean {
+    if (this.ID <= 0) return false;
+    const c = phpStr(cap);
+    if (this.allcaps.has(c)) return Boolean(this.allcaps.get(c));
+    return this.roles.values().includes("administrator");
+  }
+  get(key: string): any {
+    const k = phpStr(key);
+    return k in this ? (this as any)[k] : this.data?.[k] ?? "";
+  }
+}
+
 export interface RequestState {
   query: any;
   posts: any[];
@@ -94,6 +171,63 @@ export function normalizeQueryArgsForHost(plain: Record<string, any>): Record<st
   if (out.p !== undefined) out.p = Number(out.p);
   if (out.page_id !== undefined) out.page_id = Number(out.page_id);
   if (out.post_parent !== undefined) out.post_parent = Number(out.post_parent);
+  if (out.offset !== undefined) out.offset = Number(out.offset);
+  if (out.paged !== undefined) out.paged = Number(out.paged);
+  if (out.no_found_rows !== undefined) out.no_found_rows = Boolean(out.no_found_rows);
+  if (Array.isArray(out.post__in)) out.post__in = out.post__in.map((x: any) => Number(x)).filter((n: number) => !Number.isNaN(n));
+  if (Array.isArray(out.post__not_in)) out.post__not_in = out.post__not_in.map((x: any) => Number(x)).filter((n: number) => !Number.isNaN(n));
+  if (Array.isArray(out.post_name__in)) out.post_name__in = out.post_name__in.map((x: any) => String(x));
+  if (out.meta_value !== undefined) out.meta_value = String(out.meta_value);
+
+  // Normalize WordPress meta_query (may have string 'relation' key mixed with clause objects)
+  if (out.meta_query && typeof out.meta_query === "object") {
+    const rawMQ = out.meta_query;
+    const clauses: any[] = [];
+    const entries = Array.isArray(rawMQ) ? rawMQ.map((v, i) => [String(i), v] as const) : Object.entries(rawMQ);
+    for (const [k, v] of entries) {
+      if (k.toLowerCase() === "relation" && typeof v === "string") {
+        out.meta_relation = v.toUpperCase();
+        continue;
+      }
+      if (v && typeof v === "object" && "key" in v) {
+        const c: any = {
+          key: String(v.key ?? ""),
+          compare: String(v.compare ?? ""),
+          type: String(v.type ?? ""),
+        };
+        if (Array.isArray(v.value)) {
+          c.values = v.value.map((x: any) => String(x));
+        } else if (v.value !== undefined && v.value !== null) {
+          c.value = String(v.value);
+        }
+        clauses.push(c);
+      }
+    }
+    out.meta_query = clauses;
+  }
+
+  // Normalize WordPress tax_query (may have string 'relation' key mixed with clause objects)
+  if (out.tax_query && typeof out.tax_query === "object") {
+    const rawTQ = out.tax_query;
+    const clauses: any[] = [];
+    const entries = Array.isArray(rawTQ) ? rawTQ.map((v, i) => [String(i), v] as const) : Object.entries(rawTQ);
+    for (const [k, v] of entries) {
+      if (k.toLowerCase() === "relation" && typeof v === "string") {
+        out.tax_relation = v.toUpperCase();
+        continue;
+      }
+      if (v && typeof v === "object" && "taxonomy" in v) {
+        const terms = Array.isArray(v.terms) ? v.terms.map((x: any) => String(x)) : v.terms !== undefined ? [String(v.terms)] : [];
+        clauses.push({
+          taxonomy: String(v.taxonomy ?? ""),
+          field: String(v.field ?? "slug"),
+          terms,
+          operator: String(v.operator ?? "IN"),
+        });
+      }
+    }
+    out.tax_query = clauses;
+  }
   return out;
 }
 

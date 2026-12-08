@@ -1,0 +1,194 @@
+/**
+ * @gopress/wp-sdk — Users, User Meta, Authors, Media Attachments & Featured Images
+ */
+
+import { PhpArray, PhpContext, deref, phpBool, phpInt, phpStr } from "../php-rt/context.ts";
+import { HostBridge } from "./bridge.ts";
+import { RequestState, WP_User, escHtml, escUrl } from "./types.ts";
+
+function deepPhpWrap(val: any): any {
+  if (val === null || val === undefined || typeof val !== "object") return val;
+  if (val instanceof PhpArray) return val;
+  if (Array.isArray(val)) {
+    const out = new PhpArray();
+    for (const item of val) out.push(deepPhpWrap(item));
+    return out;
+  }
+  const out = new PhpArray();
+  for (const [k, item] of Object.entries(val)) out.set(k, deepPhpWrap(item));
+  return out;
+}
+
+export function installUsersAndMediaAPI(ctx: PhpContext, bridge: HostBridge, state: RequestState): void {
+  ctx.defineClass("WP_User", WP_User);
+
+  const loadUserById = (uid: number): WP_User | null => {
+    if (uid <= 0) return null;
+    if (state.user && Number(state.user.id ?? state.user.ID) === uid) {
+      return new WP_User(state.user);
+    }
+    const raw = bridge.callHost("get_userdata", { user_id: uid });
+    return raw && typeof raw === "object" && (raw.id || raw.ID) ? new WP_User(raw) : null;
+  };
+
+  // Users & Capabilities
+  ctx.defineFn("wp_get_current_user", () => new WP_User(state.user ?? {}));
+  ctx.defineFn("get_current_user_id", () => Number(state.user?.id ?? state.user?.ID ?? 0) || 0);
+  ctx.defineFn("get_userdata", (uid: any) => loadUserById(phpInt(uid)) ?? false);
+  ctx.defineFn("get_user_by", (field: string, val: any) => {
+    const raw = bridge.callHost("get_user_by", { field: phpStr(field), value: phpStr(val) });
+    return raw && typeof raw === "object" && (raw.id || raw.ID) ? new WP_User(raw) : false;
+  });
+  ctx.defineFn("user_can", (user: any, cap: string) => {
+    const u = user instanceof WP_User ? user : typeof user === "number" ? loadUserById(user) : new WP_User(user);
+    return u ? u.has_cap(phpStr(cap)) : false;
+  });
+  ctx.defineFn("get_user_meta", (userId: any, key = "", single = false) => {
+    const res = bridge.callHost("get_user_meta", { user_id: phpInt(userId), key: phpStr(key), single: phpBool(single) });
+    if (Array.isArray(res) || (res && typeof res === "object" && !single)) return deepPhpWrap(res);
+    return res ?? (phpBool(single) ? "" : new PhpArray());
+  });
+  ctx.defineFn("update_user_meta", (userId: any, key: string, val: any) =>
+    Boolean(bridge.callHost("update_user_meta", { user_id: phpInt(userId), key: phpStr(key), value: val instanceof PhpArray ? val.toPlain() : val }))
+  );
+  ctx.defineFn("add_user_meta", (userId: any, key: string, val: any, unique = false) =>
+    bridge.callHost("add_user_meta", { user_id: phpInt(userId), key: phpStr(key), value: val instanceof PhpArray ? val.toPlain() : val, unique: phpBool(unique) }) ?? false
+  );
+  ctx.defineFn("delete_user_meta", (userId: any, key: string, val: any = "") =>
+    Boolean(bridge.callHost("delete_user_meta", { user_id: phpInt(userId), key: phpStr(key), value: val instanceof PhpArray ? val.toPlain() : val }))
+  );
+
+  // Real Author Template Tags (backed by wp_users + wp_usermeta)
+  ctx.defineFn("get_the_author_meta", (field = "", uid?: any) => {
+    const id = uid !== undefined && uid !== null && phpInt(uid) > 0 ? phpInt(uid) : phpInt(state.currentPost?.post_author ?? 0);
+    const f = phpStr(field);
+    if (f === "ID" || f === "id") return id;
+    const u = loadUserById(id);
+    if (u) {
+      switch (f) {
+        case "display_name": return u.display_name;
+        case "user_nicename": case "nicename": return u.user_nicename;
+        case "user_login": case "login": return u.user_login;
+        case "user_email": case "email": return u.user_email;
+        case "user_url": case "url": return u.user_url;
+      }
+      if (f) {
+        return phpStr(ctx.callFn("get_user_meta", [id, f, true]));
+      }
+    }
+    return "";
+  });
+  ctx.defineFn("get_the_author", () => phpStr(ctx.callFn("get_the_author_meta", ["display_name"])) || "admin");
+  ctx.defineFn("the_author", () => ctx.echo(ctx.callFn("get_the_author")));
+
+  // Media, Attachments & Featured Images
+  const resolvePostId = (p?: any): number => {
+    if (!p) return phpInt(state.currentPost?.ID ?? 0);
+    if (typeof p === "object" && p.ID) return phpInt(p.ID);
+    return phpInt(p);
+  };
+
+  ctx.defineFn("get_post_thumbnail_id", (p?: any) => {
+    const pid = resolvePostId(p);
+    if (pid <= 0) return 0;
+    return phpInt(ctx.callFn("get_post_meta", [pid, "_thumbnail_id", true]));
+  });
+  ctx.defineFn("has_post_thumbnail", (p?: any) => phpInt(ctx.callFn("get_post_thumbnail_id", [p])) > 0);
+
+  ctx.defineFn("wp_get_attachment_url", (attId: any) => {
+    const id = phpInt(attId);
+    if (id <= 0) return false;
+    const info = bridge.callHost("get_attachment_info", { attachment_id: id });
+    return info && info.url ? phpStr(info.url) : false;
+  });
+  ctx.defineFn("wp_get_attachment_metadata", (attId: any) => {
+    const id = phpInt(attId);
+    if (id <= 0) return false;
+    const info = bridge.callHost("get_attachment_info", { attachment_id: id });
+    if (!info || !info.metadata) return false;
+    return deepPhpWrap(info.metadata);
+  });
+  ctx.defineFn("wp_get_attachment_image_src", (attId: any, size: any = "thumbnail") => {
+    const id = phpInt(attId);
+    if (id <= 0) return false;
+    const info = bridge.callHost("get_attachment_info", { attachment_id: id });
+    if (!info || !info.url) return false;
+    let url = phpStr(info.url);
+    let width = Number(info.metadata?.width ?? 0) || 0;
+    let height = Number(info.metadata?.height ?? 0) || 0;
+    let isIntermediate = false;
+    const szName = typeof size === "string" ? size : "";
+    if (szName && szName !== "full" && info.metadata?.sizes?.[szName]) {
+      const sInfo = info.metadata.sizes[szName];
+      if (sInfo.file) {
+        const slash = url.lastIndexOf("/");
+        url = (slash >= 0 ? url.slice(0, slash + 1) : "") + phpStr(sInfo.file);
+        width = Number(sInfo.width ?? width) || width;
+        height = Number(sInfo.height ?? height) || height;
+        isIntermediate = true;
+      }
+    }
+    return PhpArray.from([url, width, height, isIntermediate]);
+  });
+  ctx.defineFn("wp_get_attachment_image", (attId: any, size: any = "thumbnail", _icon = false, attr: any = new PhpArray()) => {
+    const id = phpInt(attId);
+    const src = ctx.callFn("wp_get_attachment_image_src", [id, size]);
+    if (!(src instanceof PhpArray)) return "";
+    const info = bridge.callHost("get_attachment_info", { attachment_id: id });
+    const url = phpStr(src.get(0));
+    const w = phpInt(src.get(1));
+    const h = phpInt(src.get(2));
+    const szSlug = typeof size === "string" ? size : "custom";
+    const attrs: Record<string, string> = {
+      src: escUrl(url),
+      class: `attachment-${szSlug} size-${szSlug} wp-post-image`,
+      alt: info?.alt && info.alt !== "<nil>" ? phpStr(info.alt) : "",
+    };
+    if (w > 0) attrs.width = String(w);
+    if (h > 0) attrs.height = String(h);
+    const extra = deref(attr);
+    if (extra instanceof PhpArray) {
+      for (const [k, v] of extra.entries()) attrs[phpStr(k)] = phpStr(v);
+    }
+    const attrStr = Object.entries(attrs)
+      .map(([k, v]) => `${escHtml(k)}="${escHtml(v)}"`)
+      .join(" ");
+    return `<img ${attrStr} />`;
+  });
+  ctx.defineFn("get_the_post_thumbnail", (p?: any, size: any = "post-thumbnail", attr: any = "") => {
+    const thumbId = phpInt(ctx.callFn("get_post_thumbnail_id", [p]));
+    if (thumbId <= 0) return "";
+    return ctx.callFn("wp_get_attachment_image", [thumbId, size, false, attr]);
+  });
+  ctx.defineFn("the_post_thumbnail", (size: any = "post-thumbnail", attr: any = "") => {
+    ctx.echo(ctx.callFn("get_the_post_thumbnail", [null, size, attr]));
+  });
+  ctx.defineFn("get_the_post_thumbnail_url", (p?: any, size: any = "post-thumbnail") => {
+    const thumbId = phpInt(ctx.callFn("get_post_thumbnail_id", [p]));
+    if (thumbId <= 0) return false;
+    const src = ctx.callFn("wp_get_attachment_image_src", [thumbId, size]);
+    return src instanceof PhpArray ? phpStr(src.get(0)) : false;
+  });
+  ctx.defineFn("wp_upload_dir", () => {
+    const now = new Date();
+    const ym = `/${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+    const baseurl = `${bridge.cfg.siteUrl}/wp-content/uploads`;
+    const basedir = "wp-content/uploads";
+    return new PhpArray([
+      ["path", basedir + ym],
+      ["url", baseurl + ym],
+      ["subdir", ym],
+      ["basedir", basedir],
+      ["baseurl", baseurl],
+      ["error", false],
+    ]);
+  });
+  ctx.defineFn("get_site_icon_url", () => {
+    const iconId = phpInt(ctx.callFn("get_option", ["site_icon", 0]));
+    if (iconId > 0) {
+      const u = ctx.callFn("wp_get_attachment_url", [iconId]);
+      if (u) return phpStr(u);
+    }
+    return "";
+  });
+}

@@ -102,3 +102,120 @@ func TestAmbiguousSlugPageThenPostFallback(t *testing.T) {
 		t.Fatalf("expected post fallback match, got isSingle=%v isPage=%v count=%d err=%v", qPost.IsSingle, qPost.IsPage, qPost.PostCount, err)
 	}
 }
+
+func TestAdvancedWPQueryAndCRUDHooks(t *testing.T) {
+	ctx := context.Background()
+	wpdb, err := db.Open("sqlite", ":memory:", "wp_")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer wpdb.Close()
+	if err := wpdb.InitSQLiteSchema(ctx); err != nil {
+		t.Fatalf("schema: %v", err)
+	}
+	reg := hooks.New()
+	repo := NewRepo(wpdb)
+
+	var hookLog []string
+	for _, hName := range []string{"transition_post_status", "save_post_post", "save_post", "wp_trash_post", "before_delete_post", "delete_post"} {
+		hn := hName
+		reg.AddAction(hn, "test", 10, func(_ context.Context, _ ...any) error {
+			hookLog = append(hookLog, hn)
+			return nil
+		})
+	}
+
+	id1, err := repo.InsertPostWithHooks(ctx, Post{PostTitle: "Alpha", PostName: "alpha", PostType: "post", PostStatus: "publish"}, reg)
+	if err != nil {
+		t.Fatalf("insert 1: %v", err)
+	}
+	id2, _ := repo.InsertPost(ctx, Post{PostTitle: "Beta", PostName: "beta", PostType: "post", PostStatus: "publish"})
+	id3, _ := repo.InsertPost(ctx, Post{PostTitle: "Gamma", PostName: "gamma", PostType: "post", PostStatus: "publish"})
+
+	_ = repo.UpdatePostMeta(ctx, id1, "price", "10")
+	_ = repo.UpdatePostMeta(ctx, id2, "price", "50")
+	_ = repo.UpdatePostMeta(ctx, id3, "price", "200")
+	_ = repo.UpdatePostMeta(ctx, id1, "featured", "yes")
+	_, _ = repo.AddPostMeta(ctx, id2, "tag_note", "v1", false)
+	_, _ = repo.AddPostMeta(ctx, id2, "tag_note", "v2", false)
+
+	// 1. post__in + orderby=post__in exact sequence
+	qIn, err := repo.Execute(ctx, QueryArgs{PostType: []string{"post"}, PostIn: []int64{id3, id1}, OrderBy: "post__in"}, nil, false)
+	if err != nil || len(qIn.Posts) != 2 || qIn.Posts[0].ID != id3 || qIn.Posts[1].ID != id1 {
+		t.Fatalf("post__in ordering failed: %#v err=%v", qIn.Posts, err)
+	}
+
+	// 2. post__not_in
+	qNotIn, err := repo.Execute(ctx, QueryArgs{PostType: []string{"post"}, PostNotIn: []int64{id2}}, nil, false)
+	if err != nil || len(qNotIn.Posts) != 2 {
+		t.Fatalf("post__not_in failed: count=%d err=%v", len(qNotIn.Posts), err)
+	}
+
+	// 3. meta_query OR + NUMERIC BETWEEN + NOT EXISTS
+	qOR, err := repo.Execute(ctx, QueryArgs{
+		PostType:     []string{"post"},
+		MetaRelation: "OR",
+		MetaQuery: []MetaClause{
+			{Key: "featured", Value: "yes", Compare: "="},
+			{Key: "price", Values: []string{"150", "250"}, Compare: "BETWEEN", Type: "NUMERIC"},
+		},
+		MetaKey: "price",
+		OrderBy: "meta_value_num",
+		Order:   "DESC",
+	}, nil, false)
+	if err != nil || len(qOR.Posts) != 2 || qOR.Posts[0].ID != id3 || qOR.Posts[1].ID != id1 {
+		t.Fatalf("meta OR + BETWEEN + meta_value_num failed: %#v err=%v", qOR.Posts, err)
+	}
+
+	qNotExists, err := repo.Execute(ctx, QueryArgs{
+		PostType:  []string{"post"},
+		MetaQuery: []MetaClause{{Key: "featured", Compare: "NOT EXISTS"}},
+	}, nil, false)
+	if err != nil || len(qNotExists.Posts) != 2 {
+		t.Fatalf("meta NOT EXISTS failed: count=%d err=%v", len(qNotExists.Posts), err)
+	}
+
+	// 4. Terms + SetObjectTerms + TaxQuery OR & NOT IN + TermMeta
+	_, _ = repo.SetObjectTerms(ctx, id1, []string{"Go", "Systems"}, "category", false)
+	_, _ = repo.SetObjectTerms(ctx, id2, []string{"Databases"}, "category", false)
+	termGo, err := repo.GetTermBy(ctx, "slug", "go", "category")
+	if err != nil || termGo == nil || termGo.Count != 1 {
+		t.Fatalf("GetTermBy/count failed: %#v err=%v", termGo, err)
+	}
+	_ = repo.UpdateTermMeta(ctx, termGo.TermID, "icon", "gopher")
+	icon, _ := repo.GetTermMeta(ctx, termGo.TermID, "icon", true)
+	if icon != "gopher" {
+		t.Fatalf("term meta failed: got %v", icon)
+	}
+
+	qTaxNotIn, err := repo.Execute(ctx, QueryArgs{
+		PostType: []string{"post"},
+		TaxQuery: []TaxClause{{Taxonomy: "category", Field: "slug", Terms: []string{"go"}, Operator: "NOT IN"}},
+	}, nil, false)
+	if err != nil || len(qTaxNotIn.Posts) != 2 {
+		t.Fatalf("tax NOT IN failed: count=%d err=%v", len(qTaxNotIn.Posts), err)
+	}
+
+	// 5. Update, Trash, Force Delete hooks + DeletePostMeta
+	_, _ = repo.DeletePostMeta(ctx, id2, "tag_note", "v1")
+	remMeta, _ := repo.GetPostMeta(ctx, id2, "tag_note", false)
+	if list, ok := remMeta.([]any); !ok || len(list) != 1 || list[0] != "v2" {
+		t.Fatalf("DeletePostMeta selective failed: %#v", remMeta)
+	}
+
+	if _, err := repo.UpdatePost(ctx, Post{ID: id1, PostTitle: "Alpha v2", PostStatus: "draft"}, reg); err != nil {
+		t.Fatalf("UpdatePost: %v", err)
+	}
+	if _, err := repo.TrashPost(ctx, id1, reg); err != nil {
+		t.Fatalf("TrashPost: %v", err)
+	}
+	if _, err := repo.DeletePost(ctx, id1, true, reg); err != nil {
+		t.Fatalf("DeletePost: %v", err)
+	}
+	if p, _ := repo.GetPost(ctx, id1); p != nil {
+		t.Fatalf("expected post %d deleted", id1)
+	}
+	if len(hookLog) < 6 {
+		t.Fatalf("expected full CRUD hook sequence, got %v", hookLog)
+	}
+}

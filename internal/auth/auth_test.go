@@ -88,4 +88,18 @@ func TestNonceAndCookieParity(t *testing.T) {
 	if _, _, ok := svc.ValidateAuthCookie(ctx, cookie+"tamper", "logged_in", now); ok {
 		t.Fatalf("tampered cookie must fail")
 	}
+
+	// GetUserBy (id/login/email) + UserMeta CRUD
+	if byID, err := svc.GetUserBy(ctx, "id", "1"); err != nil || byID == nil || byID.Login != "admin" {
+		t.Fatalf("GetUserBy(id) failed: %#v err=%v", byID, err)
+	}
+	if err := svc.UpdateUserMeta(ctx, u.ID, "description", "Lead engineer"); err != nil {
+		t.Fatalf("UpdateUserMeta: %v", err)
+	}
+	if got, _ := svc.GetUserMeta(ctx, u.ID, "description", true); got != "Lead engineer" {
+		t.Fatalf("GetUserMeta failed: %v", got)
+	}
+	if ok, err := svc.DeleteUserMeta(ctx, u.ID, "description", ""); err != nil || !ok {
+		t.Fatalf("DeleteUserMeta failed: ok=%v err=%v", ok, err)
+	}
 }

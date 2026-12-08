@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"strconv"
 	"strings"
 	"sync"
@@ -437,6 +438,30 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 		wheres = append(wheres, "p.ID = ?")
 		sqlArgs = append(sqlArgs, q.Args.PageID)
 	}
+	if len(q.Args.PostIn) > 0 {
+		ph := make([]string, len(q.Args.PostIn))
+		for i, id := range q.Args.PostIn {
+			ph[i] = "?"
+			sqlArgs = append(sqlArgs, id)
+		}
+		wheres = append(wheres, "p.ID IN ("+strings.Join(ph, ",")+")")
+	}
+	if len(q.Args.PostNotIn) > 0 {
+		ph := make([]string, len(q.Args.PostNotIn))
+		for i, id := range q.Args.PostNotIn {
+			ph[i] = "?"
+			sqlArgs = append(sqlArgs, id)
+		}
+		wheres = append(wheres, "p.ID NOT IN ("+strings.Join(ph, ",")+")")
+	}
+	if len(q.Args.PostNameIn) > 0 {
+		ph := make([]string, len(q.Args.PostNameIn))
+		for i, nm := range q.Args.PostNameIn {
+			ph[i] = "?"
+			sqlArgs = append(sqlArgs, nm)
+		}
+		wheres = append(wheres, "p.post_name IN ("+strings.Join(ph, ",")+")")
+	}
 	if q.Args.Name != "" {
 		wheres = append(wheres, "p.post_name = ?")
 		sqlArgs = append(sqlArgs, q.Args.Name)
@@ -479,7 +504,7 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 		}
 	}
 
-	// Category / Tag shortcuts mapped to TaxQuery
+	// Category / Tag shortcuts + TaxQuery clauses (supports relation: AND/OR and operator: IN/NOT IN/AND/EXISTS/NOT EXISTS)
 	taxClauses := append([]TaxClause{}, q.Args.TaxQuery...)
 	if q.Args.CategoryName != "" {
 		taxClauses = append(taxClauses, TaxClause{Taxonomy: "category", Field: "slug", Terms: []string{q.Args.CategoryName}})
@@ -487,53 +512,130 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 	if q.Args.Tag != "" {
 		taxClauses = append(taxClauses, TaxClause{Taxonomy: "post_tag", Field: "slug", Terms: []string{q.Args.Tag}})
 	}
-	for i, tc := range taxClauses {
-		if len(tc.Terms) == 0 {
-			continue
+	if len(taxClauses) > 0 {
+		var taxExprs []string
+		var taxArgs []any
+		for _, tc := range taxClauses {
+			if tc.Taxonomy == "" {
+				continue
+			}
+			op := strings.ToUpper(strings.TrimSpace(tc.Operator))
+			if op == "" {
+				op = "IN"
+			}
+			col := "t.slug"
+			switch strings.ToLower(tc.Field) {
+			case "term_id", "id":
+				col = "t.term_id"
+			case "name":
+				col = "t.name"
+			}
+			switch op {
+			case "EXISTS":
+				taxExprs = append(taxExprs, fmt.Sprintf(
+					"EXISTS (SELECT 1 FROM `%s` tr INNER JOIN `%s` tt ON tr.term_taxonomy_id = tt.term_taxonomy_id WHERE tr.object_id = p.ID AND tt.taxonomy = ?)",
+					tRel, tTax))
+				taxArgs = append(taxArgs, tc.Taxonomy)
+			case "NOT EXISTS":
+				taxExprs = append(taxExprs, fmt.Sprintf(
+					"NOT EXISTS (SELECT 1 FROM `%s` tr INNER JOIN `%s` tt ON tr.term_taxonomy_id = tt.term_taxonomy_id WHERE tr.object_id = p.ID AND tt.taxonomy = ?)",
+					tRel, tTax))
+				taxArgs = append(taxArgs, tc.Taxonomy)
+			case "AND":
+				var andParts []string
+				for _, term := range tc.Terms {
+					andParts = append(andParts, fmt.Sprintf(
+						"EXISTS (SELECT 1 FROM `%s` tr INNER JOIN `%s` tt ON tr.term_taxonomy_id = tt.term_taxonomy_id INNER JOIN `%s` t ON t.term_id = tt.term_id WHERE tr.object_id = p.ID AND tt.taxonomy = ? AND %s = ?)",
+						tRel, tTax, tTerms, col))
+					taxArgs = append(taxArgs, tc.Taxonomy, term)
+				}
+				if len(andParts) > 0 {
+					taxExprs = append(taxExprs, "("+strings.Join(andParts, " AND ")+")")
+				}
+			default: // IN or NOT IN
+				if len(tc.Terms) == 0 {
+					continue
+				}
+				ph := make([]string, len(tc.Terms))
+				taxArgs = append(taxArgs, tc.Taxonomy)
+				for j, term := range tc.Terms {
+					ph[j] = "?"
+					taxArgs = append(taxArgs, term)
+				}
+				prefix := "EXISTS"
+				if op == "NOT IN" {
+					prefix = "NOT EXISTS"
+				}
+				taxExprs = append(taxExprs, fmt.Sprintf(
+					"%s (SELECT 1 FROM `%s` tr INNER JOIN `%s` tt ON tr.term_taxonomy_id = tt.term_taxonomy_id INNER JOIN `%s` t ON t.term_id = tt.term_id WHERE tr.object_id = p.ID AND tt.taxonomy = ? AND %s IN (%s))",
+					prefix, tRel, tTax, tTerms, col, strings.Join(ph, ",")))
+			}
 		}
-		trA := fmt.Sprintf("tr%d", i)
-		ttA := fmt.Sprintf("tt%d", i)
-		tA := fmt.Sprintf("t%d", i)
-		joins = append(joins,
-			fmt.Sprintf("INNER JOIN `%s` %s ON %s.object_id = p.ID", tRel, trA, trA),
-			fmt.Sprintf("INNER JOIN `%s` %s ON %s.term_taxonomy_id = %s.term_taxonomy_id", tTax, ttA, ttA, trA),
-			fmt.Sprintf("INNER JOIN `%s` %s ON %s.term_id = %s.term_id", tTerms, tA, tA, ttA),
-		)
-		ph := make([]string, len(tc.Terms))
-		for j, term := range tc.Terms {
-			ph[j] = "?"
-			sqlArgs = append(sqlArgs, term)
+		if len(taxExprs) > 0 {
+			taxRel := " AND "
+			if strings.EqualFold(q.Args.TaxRelation, "OR") {
+				taxRel = " OR "
+			}
+			wheres = append(wheres, "("+strings.Join(taxExprs, taxRel)+")")
+			sqlArgs = append(sqlArgs, taxArgs...)
 		}
-		col := tA + ".slug"
-		if tc.Field == "term_id" {
-			col = tA + ".term_id"
-		}
-		wheres = append(wheres, fmt.Sprintf("%s.taxonomy = ? AND %s IN (%s)", ttA, col, strings.Join(ph, ",")))
-		// Prepend taxonomy arg before the term args we just pushed
-		nTerms := len(tc.Terms)
-		insertAt := len(sqlArgs) - nTerms
-		sqlArgs = append(sqlArgs[:insertAt], append([]any{tc.Taxonomy}, sqlArgs[insertAt:]...)...)
 	}
 
-	// MetaQuery clauses (strict operator allowlist)
-	for i, mc := range q.Args.MetaQuery {
-		if mc.Key == "" {
-			continue
-		}
-		mA := fmt.Sprintf("pm%d", i)
-		joins = append(joins, fmt.Sprintf("INNER JOIN `%s` %s ON %s.post_id = p.ID", tMeta, mA, mA))
-		op := safeMetaCompare(mc.Compare)
-		if op == "EXISTS" {
-			wheres = append(wheres, fmt.Sprintf("%s.meta_key = ?", mA))
-			sqlArgs = append(sqlArgs, mc.Key)
-		} else {
-			wheres = append(wheres, fmt.Sprintf("(%s.meta_key = ? AND %s.meta_value %s ?)", mA, mA, op))
-			val := mc.Value
-			if op == "LIKE" && !strings.Contains(val, "%") {
-				val = "%" + val + "%"
+	// Top-level meta_key / meta_value shorthand (AND'd independently of meta_query relation, matching WP_Query)
+	if q.Args.MetaKey != "" {
+		cmp := q.Args.MetaCompare
+		if cmp == "" {
+			if q.Args.MetaValue == "" {
+				cmp = "EXISTS"
+			} else {
+				cmp = "="
 			}
-			sqlArgs = append(sqlArgs, mc.Key, val)
 		}
+		expr, cArgs := buildMetaSubquery(tMeta, MetaClause{
+			Key:     q.Args.MetaKey,
+			Value:   q.Args.MetaValue,
+			Compare: cmp,
+		})
+		if expr != "" {
+			wheres = append(wheres, expr)
+			sqlArgs = append(sqlArgs, cArgs...)
+		}
+	}
+
+	// MetaQuery clauses (supports relation: AND/OR, IN, NOT IN, BETWEEN, EXISTS, NOT EXISTS, NUMERIC)
+	if len(q.Args.MetaQuery) > 0 {
+		var metaExprs []string
+		var metaArgs []any
+		for _, mc := range q.Args.MetaQuery {
+			if mc.Key == "" {
+				continue
+			}
+			expr, cArgs := buildMetaSubquery(tMeta, mc)
+			if expr != "" {
+				metaExprs = append(metaExprs, expr)
+				metaArgs = append(metaArgs, cArgs...)
+			}
+		}
+		if len(metaExprs) > 0 {
+			metaRel := " AND "
+			if strings.EqualFold(q.Args.MetaRelation, "OR") {
+				metaRel = " OR "
+			}
+			wheres = append(wheres, "("+strings.Join(metaExprs, metaRel)+")")
+			sqlArgs = append(sqlArgs, metaArgs...)
+		}
+	}
+
+	// Meta orderby support (meta_value / meta_value_num)
+	obLower := strings.ToLower(strings.TrimSpace(q.Args.OrderBy))
+	orderMetaKey := q.Args.MetaKey
+	if orderMetaKey == "" && len(q.Args.MetaQuery) > 0 {
+		orderMetaKey = q.Args.MetaQuery[0].Key
+	}
+	var joinArgs []any
+	if (obLower == "meta_value" || obLower == "meta_value_num") && orderMetaKey != "" {
+		joins = append(joins, fmt.Sprintf("LEFT JOIN `%s` pm_ord ON pm_ord.post_id = p.ID AND pm_ord.meta_key = ?", tMeta))
+		joinArgs = append(joinArgs, orderMetaKey)
 	}
 
 	whereSQL := "1=1"
@@ -541,17 +643,25 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 		whereSQL = strings.Join(wheres, " AND ")
 	}
 	joinSQL := strings.Join(joins, " ")
+	allWhereArgs := append(joinArgs, sqlArgs...)
 
-	// Count total matching posts
-	countQ := fmt.Sprintf("SELECT COUNT(DISTINCT p.ID) FROM `%s` p %s WHERE %s", tPosts, joinSQL, whereSQL)
-	cntRaw, err := r.wpdb.GetVar(ctx, countQ, sqlArgs...)
-	if err != nil {
-		return nil, err
+	// Count total matching posts (skipped when no_found_rows is true)
+	if !q.Args.NoFoundRows {
+		countQ := fmt.Sprintf("SELECT COUNT(DISTINCT p.ID) FROM `%s` p %s WHERE %s", tPosts, joinSQL, whereSQL)
+		cntRaw, err := r.wpdb.GetVar(ctx, countQ, allWhereArgs...)
+		if err != nil {
+			return nil, err
+		}
+		q.FoundPosts = int(asInt64(cntRaw))
 	}
-	q.FoundPosts = int(asInt64(cntRaw))
 
 	// Ordering (strict column allowlist)
 	orderCol := safeOrderBy(q.Args.OrderBy)
+	if obLower == "meta_value" && orderMetaKey != "" {
+		orderCol = "pm_ord.meta_value"
+	} else if obLower == "meta_value_num" && orderMetaKey != "" {
+		orderCol = "CAST(pm_ord.meta_value AS SIGNED)"
+	}
 	orderDir := "DESC"
 	if strings.EqualFold(q.Args.Order, "ASC") {
 		orderDir = "ASC"
@@ -567,12 +677,19 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 	}
 
 	limitSQL := ""
-	queryArgs := append([]any{}, sqlArgs...)
+	queryArgs := append([]any{}, allWhereArgs...)
 	if perPage > 0 {
 		offset := (paged - 1) * perPage
+		if q.Args.Offset > 0 {
+			offset = q.Args.Offset
+		}
 		limitSQL = " LIMIT ? OFFSET ?"
 		queryArgs = append(queryArgs, perPage, offset)
-		q.MaxNumPages = (q.FoundPosts + perPage - 1) / perPage
+		if !q.Args.NoFoundRows {
+			q.MaxNumPages = (q.FoundPosts + perPage - 1) / perPage
+		} else {
+			q.MaxNumPages = 1
+		}
 	} else {
 		q.MaxNumPages = 1
 	}
@@ -587,7 +704,28 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 	for _, row := range rows {
 		q.Posts = append(q.Posts, rowToPost(row))
 	}
+
+	// Special cross-driver ordering modes: post__in exact sequence & rand shuffle
+	if obLower == "post__in" && len(q.Args.PostIn) > 0 && len(q.Posts) > 1 {
+		byID := make(map[int64]Post, len(q.Posts))
+		for _, p := range q.Posts {
+			byID[p.ID] = p
+		}
+		ordered := make([]Post, 0, len(q.Posts))
+		for _, id := range q.Args.PostIn {
+			if p, ok := byID[id]; ok {
+				ordered = append(ordered, p)
+			}
+		}
+		q.Posts = ordered
+	} else if obLower == "rand" && len(q.Posts) > 1 {
+		rand.Shuffle(len(q.Posts), func(i, j int) { q.Posts[i], q.Posts[j] = q.Posts[j], q.Posts[i] })
+	}
+
 	q.PostCount = len(q.Posts)
+	if q.Args.NoFoundRows {
+		q.FoundPosts = q.PostCount
+	}
 
 	if h != nil {
 		filtered, err := h.ApplyFilters(ctx, "the_posts", q.Posts, q)

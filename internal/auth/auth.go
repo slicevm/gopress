@@ -321,3 +321,115 @@ func (s *Service) hydrateUser(ctx context.Context, row map[string]any) (*User, e
 	}
 	return u, nil
 }
+
+// GetUserBy mimics WordPress's get_user_by($field, $value) for fields id/ID, slug, email, login.
+func (s *Service) GetUserBy(ctx context.Context, field, value string) (*User, error) {
+	usersTable := s.wpdb.MustTable("users")
+	var col string
+	switch strings.ToLower(strings.TrimSpace(field)) {
+	case "id":
+		id, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if err != nil || id <= 0 {
+			return nil, nil
+		}
+		return s.GetUserByID(ctx, id)
+	case "slug":
+		col = "user_nicename"
+	case "email":
+		col = "user_email"
+	case "login":
+		col = "user_login"
+	default:
+		return nil, nil
+	}
+	row, err := s.wpdb.GetRow(ctx,
+		"SELECT ID, user_login, user_pass, user_nicename, user_email, user_url, display_name FROM `"+usersTable+"` WHERE "+col+" = ? LIMIT 1",
+		value)
+	if err != nil || row == nil {
+		return nil, err
+	}
+	return s.hydrateUser(ctx, row)
+}
+
+// GetUserMeta mimics get_user_meta($user_id, $key, $single).
+func (s *Service) GetUserMeta(ctx context.Context, userID int64, key string, single bool) (any, error) {
+	tbl := s.wpdb.MustTable("usermeta")
+	if key == "" {
+		rows, err := s.wpdb.GetResults(ctx, "SELECT meta_key, meta_value FROM `"+tbl+"` WHERE user_id = ?", userID)
+		if err != nil {
+			return nil, err
+		}
+		all := make(map[string][]any)
+		for _, row := range rows {
+			k := fmt.Sprint(row["meta_key"])
+			all[k] = append(all[k], phpser.MaybeUnserialize(fmt.Sprint(row["meta_value"])))
+		}
+		return all, nil
+	}
+	rows, err := s.wpdb.GetResults(ctx, "SELECT meta_value FROM `"+tbl+"` WHERE user_id = ? AND meta_key = ?", userID, key)
+	if err != nil {
+		return nil, err
+	}
+	if single {
+		if len(rows) == 0 {
+			return "", nil
+		}
+		return phpser.MaybeUnserialize(fmt.Sprint(rows[0]["meta_value"])), nil
+	}
+	vals := make([]any, 0, len(rows))
+	for _, row := range rows {
+		vals = append(vals, phpser.MaybeUnserialize(fmt.Sprint(row["meta_value"])))
+	}
+	return vals, nil
+}
+
+// UpdateUserMeta mimics update_user_meta($user_id, $key, $value).
+func (s *Service) UpdateUserMeta(ctx context.Context, userID int64, key string, value any) error {
+	raw, err := phpser.MaybeSerialize(value)
+	if err != nil {
+		return err
+	}
+	tbl := s.wpdb.MustTable("usermeta")
+	existing, err := s.wpdb.GetVar(ctx, "SELECT umeta_id FROM `"+tbl+"` WHERE user_id = ? AND meta_key = ? LIMIT 1", userID, key)
+	if err != nil {
+		return err
+	}
+	if existing == nil {
+		_, err = s.wpdb.Insert(ctx, tbl, map[string]any{"user_id": userID, "meta_key": key, "meta_value": raw})
+		return err
+	}
+	_, err = s.wpdb.Update(ctx, tbl, map[string]any{"meta_value": raw}, map[string]any{"user_id": userID, "meta_key": key})
+	return err
+}
+
+// AddUserMeta mimics add_user_meta($user_id, $key, $value, $unique).
+func (s *Service) AddUserMeta(ctx context.Context, userID int64, key string, value any, unique bool) (int64, error) {
+	tbl := s.wpdb.MustTable("usermeta")
+	if unique {
+		existing, err := s.wpdb.GetVar(ctx, "SELECT umeta_id FROM `"+tbl+"` WHERE user_id = ? AND meta_key = ? LIMIT 1", userID, key)
+		if err != nil {
+			return 0, err
+		}
+		if existing != nil {
+			return 0, nil
+		}
+	}
+	raw, err := phpser.MaybeSerialize(value)
+	if err != nil {
+		return 0, err
+	}
+	return s.wpdb.Insert(ctx, tbl, map[string]any{"user_id": userID, "meta_key": key, "meta_value": raw})
+}
+
+// DeleteUserMeta mimics delete_user_meta($user_id, $key, $value).
+func (s *Service) DeleteUserMeta(ctx context.Context, userID int64, key string, value any) (bool, error) {
+	tbl := s.wpdb.MustTable("usermeta")
+	where := map[string]any{"user_id": userID, "meta_key": key}
+	if value != nil && value != "" {
+		if raw, err := phpser.MaybeSerialize(value); err == nil {
+			where["meta_value"] = raw
+		}
+	}
+	aff, err := s.wpdb.Delete(ctx, tbl, where)
+	return aff > 0, err
+}
