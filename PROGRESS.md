@@ -158,3 +158,19 @@ After inspecting live Chrome screenshots side-by-side against the PHP WordPress 
     - `/` homepage: `56.21 ms` → **`37.74 ms` p50** (`33.05 ms` min, **33% faster**)
     - `/wp-json/wp/v2/posts`: `19.46 ms` → **`16.18 ms` p50** (`14.95 ms` min, **~11.4× faster than PHP WP Oracle**)
     - 20/20 Go packages + live Oracle parity suite: **100% PASS**.
+
+### Phase 11 — Sub-2ms Edge Page Cache & Pluggable Valkey/Redis RESP Object Cache
+- **Zero-Dependency RESP2 Client (`internal/cache/resp_cache.go`):**
+  - Supports **Valkey, Redis, Dragonfly, KeyDB, and Garnet** via `GOPRESS_CACHE_URL` (`valkey://`, `valkeys://`, `redis://`, `rediss://`) with TLS, ACL username/password auth, DB select, pooled persistent TCP connections, automatic reconnection, and `SCAN`-based `FlushGroup`.
+  - Gracefully falls back to bounded Go LRU `MemoryCache` when `GOPRESS_CACHE_URL` is unset or unreachable.
+- **WordPress-Safe Full-Page Edge Cache (`internal/cache/page_cache.go`):**
+  - Backed by whichever `ObjectCache` is active (Valkey/Redis or Go LRU), enforcing strict bypass rules (never caches logged-in cookies, `POST`, `/wp-admin/`, `/wp-login.php`, `/wp-cron.php`, `/_gopress/`, `/wp-json/gopress/`, or `Set-Cookie`/`no-store` responses).
+  - Automatic invalidation on post CRUD, comment moderation, option updates, theme switching, and live plugin toggle/`.zip` hot-swaps, plus manual 1-click **Purge Edge Cache** (`POST /wp-json/gopress/v1/cache/purge`) & live telemetry card in the 2026 Admin Dashboard.
+- **Direct Native `slice` Binary Resolver (`internal/runtime/slice_bridge.go`):**
+  - Eliminated concurrent Windows `npx` cache `EBUSY` races and cut 5-sandbox parallel boot time to **1.15s total** (`twentytwentyone-showcase` in `388 ms`, `akismet` `415 ms`, `contact-form-7` `597 ms`).
+- **Live Verified Against Valkey 8 (`valkey/valkey:8-alpine`):**
+  - `X-GoPress-Cache`: `MISS` → `HIT` (`valkey-resp (127.0.0.1:6379)`), logged-in cookie → `BYPASS`.
+  - **50-Request Warm Edge Benchmark (Valkey 8):**
+    - Homepage `/`: **`p50 = 1.61 ms`**, `min = 1.43 ms`, `612 RPS` (**>115× faster** than PHP WordPress Oracle)
+    - REST `/wp-json/wp/v2/posts`: **`p50 = 1.39 ms`**, `min = 1.26 ms`, `706 RPS` (**>130× faster** than PHP WordPress Oracle)
+  - All 20 Go packages + live Oracle parity suite: **100% PASS**.

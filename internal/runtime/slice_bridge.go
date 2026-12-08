@@ -460,12 +460,48 @@ func (b *SliceBridge) callSlice(ctx context.Context, payload map[string]any, dst
 	return json.Unmarshal(body, dst)
 }
 
-func buildSliceCmd(ctx context.Context, sliceBin string, args ...string) *exec.Cmd {
-	if sliceBin != "" {
-		return exec.CommandContext(ctx, sliceBin, args...)
+// resolveSliceBinary finds the native SliceVM executable directly (avoiding concurrent `npx` cache races and
+// eliminating Node.js wrapper overhead on every sandbox spawn).
+func resolveSliceBinary(explicit string) string {
+	if explicit != "" {
+		return explicit
 	}
 	if p, err := exec.LookPath("slice"); err == nil {
-		return exec.CommandContext(ctx, p, args...)
+		return p
+	}
+	// Check cached @slicevm/cli native platform binary inside npm's _npx cache
+	binName := "slice"
+	if runtime.GOOS == "windows" {
+		binName = "slice.exe"
+	}
+	var searchRoots []string
+	if la := os.Getenv("LOCALAPPDATA"); la != "" {
+		searchRoots = append(searchRoots, filepath.Join(la, "npm-cache", "_npx"))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		searchRoots = append(searchRoots, filepath.Join(home, ".npm", "_npx"))
+	}
+	for _, root := range searchRoots {
+		matches, _ := filepath.Glob(filepath.Join(root, "*", "node_modules", "@slicevm", "cli-*", "bin", binName))
+		for _, m := range matches {
+			if st, err := os.Stat(m); err == nil && !st.IsDir() {
+				return m
+			}
+		}
+		// Fallback to bin/slice.exe inside @slicevm/cli-*
+		matches2, _ := filepath.Glob(filepath.Join(root, "*", "node_modules", "@slicevm", "cli-*", binName))
+		for _, m := range matches2 {
+			if st, err := os.Stat(m); err == nil && !st.IsDir() {
+				return m
+			}
+		}
+	}
+	return ""
+}
+
+func buildSliceCmd(ctx context.Context, sliceBin string, args ...string) *exec.Cmd {
+	if resolved := resolveSliceBinary(sliceBin); resolved != "" {
+		return exec.CommandContext(ctx, resolved, args...)
 	}
 	npxArgs := append([]string{"--yes", "@slicevm/cli"}, args...)
 	if runtime.GOOS == "windows" {

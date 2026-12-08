@@ -18,6 +18,19 @@ services:
       timeout: 5s
       retries: 20
 
+  valkey:
+    image: valkey/valkey:8-alpine
+    container_name: gopress-valkey
+    restart: unless-stopped
+    command: ["valkey-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   mailpit:
     image: axllent/mailpit:latest
     container_name: gopress-mailpit

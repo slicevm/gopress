@@ -30,6 +30,22 @@ export interface BootstrapData {
   rest_namespaces: string[];
   dolly_quote: string;
   slicevm?: SliceVMStats;
+  object_cache?: {
+    backend: string;
+    entries: number;
+    hits: number;
+    misses: number;
+    hit_ratio: number;
+  };
+  page_cache?: {
+    enabled: boolean;
+    ttl_seconds: number;
+    backend: string;
+    hits: number;
+    misses: number;
+    bypasses: number;
+    purges: number;
+  };
   counts: {
     posts: number;
     pages: number;

@@ -2,10 +2,11 @@ package config
 
 import (
 	"os"
+	"strconv"
 	"strings"
 )
 
-// Config holds GoPress server, database, WordPress security salts, and SliceVM sandbox settings.
+// Config holds GoPress server, database, cache, WordPress security salts, and SliceVM sandbox settings.
 type Config struct {
 	ListenAddr   string
 	OracleURL    string // Optional live PHP WordPress URL for side-by-side showcase/parity
@@ -16,6 +17,9 @@ type Config struct {
 	HomeURL      string
 	ContentDir   string // Path containing themes/ and plugins/
 	BundleDir    string // Path containing transpiled .cas / .ts bundles
+	CacheURL     string // Optional Valkey/Redis RESP URL (valkey://, redis://, valkeys://, rediss://)
+	CachePrefix  string // Key prefix for shared Valkey/Redis cache
+	PageCacheTTL int64  // Full-page anonymous edge cache TTL in seconds (0 disables)
 	SliceMode    string // "slice" (SliceVM CLI/host) or "auto"
 	SliceFuel    uint64 // Deterministic per-request CPU fuel limit
 	SliceMemory  uint64 // Per-isolate heap cap in bytes
@@ -63,9 +67,12 @@ func FromEnv() *Config {
 		TablePrefix: envOr("GOPRESS_TABLE_PREFIX", "wp_"),
 		SiteURL:     strings.TrimRight(envOr("GOPRESS_SITE_URL", "http://localhost:8080"), "/"),
 		HomeURL:     strings.TrimRight(envOr("GOPRESS_HOME_URL", "http://localhost:8080"), "/"),
-		ContentDir:  envOr("GOPRESS_CONTENT_DIR", "reference"),
-		BundleDir:   envOr("GOPRESS_BUNDLE_DIR", "bundles"),
-		SliceMode:   envOr("GOPRESS_SLICE_MODE", "auto"),
+		ContentDir:   envOr("GOPRESS_CONTENT_DIR", "reference"),
+		BundleDir:    envOr("GOPRESS_BUNDLE_DIR", "bundles"),
+		CacheURL:     envOr("GOPRESS_CACHE_URL", ""),
+		CachePrefix:  envOr("GOPRESS_CACHE_PREFIX", "gopress:"),
+		PageCacheTTL: envInt64Or("GOPRESS_PAGE_CACHE_TTL", 60),
+		SliceMode:    envOr("GOPRESS_SLICE_MODE", "auto"),
 		SliceFuel:   200_000_000,
 		SliceMemory: 512 * 1024 * 1024,
 		MailHost:    envOr("GOPRESS_MAIL_HOST", "127.0.0.1"),
@@ -88,6 +95,15 @@ func FromEnv() *Config {
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envInt64Or(key string, fallback int64) int64 {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return n
+		}
 	}
 	return fallback
 }

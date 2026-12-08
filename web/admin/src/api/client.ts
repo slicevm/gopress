@@ -167,6 +167,10 @@ export const api = {
     return apiFetch<Record<string, unknown>>('/transpiler-report');
   },
 
+  purgeCache(): Promise<{ ok: boolean }> {
+    return apiFetch<{ ok: boolean }>('/cache/purge', { method: 'POST', body: '{}' });
+  },
+
   agentChat(mode: AgentMode, message: string, context: Record<string, unknown> = {}): Promise<AgentChatResponse> {
     return apiFetch<AgentChatResponse>('/agent/chat', {
       method: 'POST',

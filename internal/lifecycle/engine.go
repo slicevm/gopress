@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -81,6 +82,7 @@ type Engine struct {
 	HTTPClient *httpapi.Client
 	Mailer     *httpapi.Mailer
 	Cache      cache.ObjectCache
+	PageCache  *cache.PageCache
 	Cron       *cron.Runner
 	Runtime    RuntimeBridge
 
@@ -113,7 +115,23 @@ func NewEngine(ctx context.Context, cfg *config.Config, wpdb *db.WPDB) (*Engine,
 		AllowedHosts:         []string{"*.akismet.com", "api.wordpress.org"},
 	})
 	mailer := httpapi.NewMailer(cfg.MailHost, cfg.MailPort, cfg.MailFrom)
-	objCache := cache.NewMemoryCache(10_000)
+	var objCache cache.ObjectCache
+	if cfg.CacheURL != "" {
+		rc, err := cache.NewRESPCache(cache.RESPConfig{
+			URL:       cfg.CacheURL,
+			KeyPrefix: cfg.CachePrefix,
+		})
+		if err != nil {
+			log.Printf("[gopress:cache] WARNING: Valkey/Redis (%s) unavailable (%v) — falling back to Go LRU memory cache", cfg.CacheURL, err)
+			objCache = cache.NewMemoryCache(10_000)
+		} else {
+			log.Printf("[gopress:cache] Connected to RESP Object Cache: %s", rc.Stats().Backend)
+			objCache = rc
+		}
+	} else {
+		objCache = cache.NewMemoryCache(10_000)
+	}
+	pageCache := cache.NewPageCache(objCache, cfg.PageCacheTTL)
 	cronRunner := cron.NewRunner(opts, baseHooks)
 
 	e := &Engine{
@@ -129,7 +147,16 @@ func NewEngine(ctx context.Context, cfg *config.Config, wpdb *db.WPDB) (*Engine,
 		HTTPClient: httpClient,
 		Mailer:     mailer,
 		Cache:      objCache,
+		PageCache:  pageCache,
 		Cron:       cronRunner,
+	}
+
+	// Auto-purge edge page cache whenever core site options change
+	for _, opt := range []string{"blogname", "blogdescription", "stylesheet", "template", "active_plugins", "posts_per_page"} {
+		baseHooks.AddAction("update_option_"+opt, "core:cache", 10, func(_ context.Context, _ ...any) error {
+			e.PurgePageCache()
+			return nil
+		})
 	}
 
 	e.registerCoreContentFilters()
@@ -202,6 +229,13 @@ func (e *Engine) SetAdminHandler(h http.Handler) {
 	e.mu.Lock()
 	e.adminHandler = h
 	e.mu.Unlock()
+}
+
+// PurgePageCache invalidates all cached anonymous pages & REST fragments (e.g. on post/option/plugin update).
+func (e *Engine) PurgePageCache() {
+	if e.PageCache != nil {
+		e.PageCache.PurgeAll()
+	}
 }
 
 // ReloadSiteState refreshes active theme and active plugin list from wp_options (e.g. after toggling in /wp-admin/).

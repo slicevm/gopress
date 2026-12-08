@@ -117,7 +117,7 @@ func main() {
 	mux.HandleFunc("/wp-cron.php", engine.Cron.ServeWPCron)
 	mux.HandleFunc("/wp-json/gopress/v1/media/upload", adminAPI.ServeMediaUpload)
 	mux.HandleFunc("/wp-json/gopress/v1/plugins/upload", sandboxCtrl.ServePluginZipUpload)
-	mux.Handle("/", engine)
+	mux.Handle("/", engine.PageCache.Middleware(engine))
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,

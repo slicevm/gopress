@@ -15,6 +15,16 @@ services:
       timeout: 5s
       retries: 5
 
+  valkey:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   gopress:
     build:
       context: ..
@@ -23,6 +33,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      valkey:
+        condition: service_healthy
     ports:
       - "${GOPRESS_PORT:-8080}:8080"
     environment:
@@ -30,6 +42,8 @@ services:
       GOPRESS_SITE_URL: ${GOPRESS_SITE_URL:-http://localhost:8080}
       GOPRESS_DB_DRIVER: "mysql"
       GOPRESS_DB_DSN: "${GOPRESS_DB_USER:-wordpress}:${GOPRESS_DB_PASS}@tcp(db:3306)/${GOPRESS_DB_NAME:-wordpress}?parseTime=false"
+      GOPRESS_CACHE_URL: ${GOPRESS_CACHE_URL:-valkey://valkey:6379/0}
+      GOPRESS_PAGE_CACHE_TTL: ${GOPRESS_PAGE_CACHE_TTL:-60}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://openrouter.ai/api/v1}
       OPENAI_MODEL: ${OPENAI_MODEL:-openai/gpt-4o-mini}

@@ -151,6 +151,7 @@ func (s *SandboxController) handleLiveToggle(ctx context.Context, req *rest.Requ
 			s.mgr.DeactivateModule(ctx, "plugin", slug)
 		}
 	}
+	s.api.engine.PurgePageCache()
 
 	return &rest.Response{
 		Status: 200,
@@ -233,6 +234,7 @@ func (s *SandboxController) ServePluginZipUpload(w http.ResponseWriter, r *http.
 		}
 		tel = t
 	}
+	s.api.engine.PurgePageCache()
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{

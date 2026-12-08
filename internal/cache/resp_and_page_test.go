@@ -1,0 +1,190 @@
+package cache
+
+import (
+	"bufio"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+// startMockRESPServer runs a minimal in-process Valkey/Redis RESP2 server for deterministic CI unit tests.
+func startMockRESPServer(t *testing.T) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	store := map[string]string{}
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				w := bufio.NewWriter(c)
+				for {
+					val, err := readRESPValue(r)
+					if err != nil {
+						return
+					}
+					arr, ok := val.([]any)
+					if !ok || len(arr) == 0 {
+						return
+					}
+					cmd := strings.ToUpper(fmt.Sprint(arr[0]))
+					mu.Lock()
+					switch cmd {
+					case "PING":
+						_, _ = w.WriteString("+PONG\r\n")
+					case "AUTH", "SELECT":
+						_, _ = w.WriteString("+OK\r\n")
+					case "GET":
+						k := fmt.Sprint(arr[1])
+						if v, ok := store[k]; ok {
+							_, _ = fmt.Fprintf(w, "$%d\r\n%s\r\n", len(v), v)
+						} else {
+							_, _ = w.WriteString("$-1\r\n")
+						}
+					case "SET":
+						k := fmt.Sprint(arr[1])
+						v := fmt.Sprint(arr[2])
+						hasNX, hasXX := false, false
+						for _, a := range arr[3:] {
+							u := strings.ToUpper(fmt.Sprint(a))
+							if u == "NX" {
+								hasNX = true
+							}
+							if u == "XX" {
+								hasXX = true
+							}
+						}
+						_, exists := store[k]
+						if (hasNX && exists) || (hasXX && !exists) {
+							_, _ = w.WriteString("$-1\r\n")
+						} else {
+							store[k] = v
+							_, _ = w.WriteString("+OK\r\n")
+						}
+					case "DEL":
+						var n int64
+						for _, a := range arr[1:] {
+							k := fmt.Sprint(a)
+							if _, ok := store[k]; ok {
+								delete(store, k)
+								n++
+							}
+						}
+						_, _ = fmt.Fprintf(w, ":%d\r\n", n)
+					case "DBSIZE":
+						_, _ = fmt.Fprintf(w, ":%d\r\n", len(store))
+					case "SCAN":
+						pattern := "*"
+						for i := 2; i+1 < len(arr); i++ {
+							if strings.ToUpper(fmt.Sprint(arr[i])) == "MATCH" {
+								pattern = strings.TrimSuffix(fmt.Sprint(arr[i+1]), "*")
+							}
+						}
+						var matched []string
+						for k := range store {
+							if pattern == "*" || strings.HasPrefix(k, pattern) {
+								matched = append(matched, k)
+							}
+						}
+						_, _ = fmt.Fprintf(w, "*2\r\n$1\r\n0\r\n*%d\r\n", len(matched))
+						for _, mk := range matched {
+							_, _ = fmt.Fprintf(w, "$%d\r\n%s\r\n", len(mk), mk)
+						}
+					default:
+						_, _ = w.WriteString("-ERR unsupported\r\n")
+					}
+					mu.Unlock()
+					_ = w.Flush()
+				}
+			}(conn)
+		}
+	}()
+
+	return ln.Addr().String(), func() { _ = ln.Close() }
+}
+
+func TestRESPCacheValkeyProtocolAndPageCache(t *testing.T) {
+	addr, stop := startMockRESPServer(t)
+	defer stop()
+
+	rc, err := NewRESPCache(RESPConfig{
+		URL:       "valkey://" + addr + "/0",
+		KeyPrefix: "gp_test:",
+	})
+	if err != nil {
+		t.Fatalf("NewRESPCache failed: %v", err)
+	}
+	defer rc.Close()
+
+	// 1. ObjectCache CRUD over Valkey RESP2
+	if !rc.Set("greeting", "default", "hello-valkey", 60) {
+		t.Fatal("Set failed")
+	}
+	if v, ok := rc.Get("greeting", "default"); !ok || v != "hello-valkey" {
+		t.Fatalf("Get mismatch: %v (%v)", v, ok)
+	}
+	if rc.Add("greeting", "default", "overwrite", 60) {
+		t.Fatal("Add (NX) should fail on existing key")
+	}
+	if !rc.Replace("greeting", "default", "updated", 60) {
+		t.Fatal("Replace (XX) should succeed on existing key")
+	}
+	if !rc.Delete("greeting", "default") {
+		t.Fatal("Delete should return true")
+	}
+
+	// 2. Full-Page Edge Cache backed by Valkey RESP2
+	pc := NewPageCache(rc, 60)
+	var originHits atomic.Int32
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := originHits.Add(1)
+		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		_, _ = fmt.Fprintf(w, "<h1>Render #%d</h1>", n)
+	})
+	handler := pc.Middleware(origin)
+
+	// First anonymous GET -> MISS
+	w1 := httptest.NewRecorder()
+	handler.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w1.Header().Get("X-GoPress-Cache") != "MISS" || originHits.Load() != 1 {
+		t.Fatalf("expected MISS and 1 origin hit, got %q hits=%d", w1.Header().Get("X-GoPress-Cache"), originHits.Load())
+	}
+
+	// Second anonymous GET -> HIT (zero origin calls!)
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w2.Header().Get("X-GoPress-Cache") != "HIT" || originHits.Load() != 1 || w2.Body.String() != "<h1>Render #1</h1>" {
+		t.Fatalf("expected HIT with cached body, got hdr=%q hits=%d body=%q", w2.Header().Get("X-GoPress-Cache"), originHits.Load(), w2.Body.String())
+	}
+
+	// Logged-in WordPress cookie MUST BYPASS cache!
+	reqAuth := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqAuth.AddCookie(&http.Cookie{Name: "wordpress_logged_in_abc123", Value: "admin|123"})
+	w3 := httptest.NewRecorder()
+	handler.ServeHTTP(w3, reqAuth)
+	if w3.Header().Get("X-GoPress-Cache") != "BYPASS" || originHits.Load() != 2 {
+		t.Fatalf("expected logged-in BYPASS, got hdr=%q hits=%d", w3.Header().Get("X-GoPress-Cache"), originHits.Load())
+	}
+
+	// PurgeAll -> next anonymous GET misses and re-renders!
+	pc.PurgeAll()
+	w4 := httptest.NewRecorder()
+	handler.ServeHTTP(w4, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w4.Header().Get("X-GoPress-Cache") != "MISS" || originHits.Load() != 3 {
+		t.Fatalf("expected MISS after PurgeAll, got hdr=%q hits=%d", w4.Header().Get("X-GoPress-Cache"), originHits.Load())
+	}
+}

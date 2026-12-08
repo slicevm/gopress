@@ -54,6 +54,7 @@ func (a *API) RegisterREST(srv *rest.Server) {
 	_ = srv.RegisterRoute("gopress/v1", "/plugin-screen", []string{"GET"}, a.requireAuth("manage_options", a.handlePluginScreen))
 	_ = srv.RegisterRoute("gopress/v1", "/traces", []string{"GET"}, a.requireAuth("manage_options", a.handleTraces))
 	_ = srv.RegisterRoute("gopress/v1", "/transpiler-report", []string{"GET"}, a.requireAuth("manage_options", a.handleTranspilerReport))
+	_ = srv.RegisterRoute("gopress/v1", "/cache/purge", []string{"POST"}, a.requireWrite("manage_options", a.handlePurgeCache))
 }
 
 // ServeMediaUpload handles multipart/form-data file uploads at POST /wp-json/gopress/v1/media/upload.
@@ -174,6 +175,7 @@ func (a *API) handleBootstrap(ctx context.Context, req *rest.Request) (*rest.Res
 			"dolly_quote":     dollyQuote,
 			"slicevm":         rtStats,
 			"object_cache":    a.engine.Cache.Stats(),
+			"page_cache":      a.engine.PageCache.Stats(),
 			"wp_cron":         a.engine.Cron.Stats(),
 			"counts": map[string]int{
 				"posts":    postsQ.FoundPosts,
@@ -256,6 +258,7 @@ func (a *API) handleCreatePost(ctx context.Context, req *rest.Request) (*rest.Re
 		return nil, err
 	}
 	a.savePostMetaMap(ctx, id, req.Body["meta"])
+	a.engine.PurgePageCache()
 	p, _ := a.engine.Repo.GetPost(ctx, id)
 	return &rest.Response{Status: 201, Data: a.enrichPost(ctx, *p)}, nil
 }
@@ -303,6 +306,7 @@ func (a *API) handleUpdatePost(ctx context.Context, req *rest.Request) (*rest.Re
 		return nil, err
 	}
 	a.savePostMetaMap(ctx, id, req.Body["meta"])
+	a.engine.PurgePageCache()
 	updated, _ := a.engine.Repo.GetPost(ctx, id)
 	return &rest.Response{Status: 200, Data: a.enrichPost(ctx, *updated)}, nil
 }
@@ -313,6 +317,7 @@ func (a *API) handleTrashPost(ctx context.Context, req *rest.Request) (*rest.Res
 	if err != nil {
 		return nil, err
 	}
+	a.engine.PurgePageCache()
 	return &rest.Response{Status: 200, Data: map[string]any{"id": id, "status": "trash"}}, nil
 }
 
@@ -354,6 +359,7 @@ func (a *API) handleModerateComment(ctx context.Context, req *rest.Request) (*re
 	default:
 		return &rest.Response{Status: 400, Data: map[string]any{"error": "unknown action"}}, nil
 	}
+	a.engine.PurgePageCache()
 	return &rest.Response{Status: 200, Data: map[string]any{"id": id, "action": act}}, nil
 }
 
@@ -514,6 +520,18 @@ func (a *API) handleTranspilerReport(_ context.Context, _ *rest.Request) (*rest.
 	var parsed any
 	_ = json.Unmarshal(raw, &parsed)
 	return &rest.Response{Status: 200, Data: parsed}, nil
+}
+
+func (a *API) handlePurgeCache(_ context.Context, _ *rest.Request) (*rest.Response, error) {
+	a.engine.PurgePageCache()
+	return &rest.Response{
+		Status: 200,
+		Data: map[string]any{
+			"ok":           true,
+			"page_cache":   a.engine.PageCache.Stats(),
+			"object_cache": a.engine.Cache.Stats(),
+		},
+	}, nil
 }
 
 func (a *API) enrichPost(ctx context.Context, p query.Post) map[string]any {

@@ -1,4 +1,4 @@
-import { Activity, Cpu, ExternalLink, FileText, Image, MessageSquare, Plug, Send, ShieldCheck } from 'lucide-react';
+import { Activity, Cpu, ExternalLink, FileText, Image, MessageSquare, Plug, RefreshCw, Send, ShieldCheck, Zap } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import type { BootstrapData, TraceItem } from '../api/types';
@@ -21,6 +21,7 @@ export function DashboardView({
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [saving, setSaving] = useState(false);
+  const [purging, setPurging] = useState(false);
   const [traces, setTraces] = useState<TraceItem[]>([]);
 
   useEffect(() => {
@@ -214,6 +215,67 @@ export function DashboardView({
           </div>
         </Card>
       </div>
+
+      {/* Edge & Object Cache Strip */}
+      {boot.page_cache && (
+        <div style={{ marginTop: 18 }}>
+          <Card
+            title="Edge Page Cache & Valkey/Redis Object Cache"
+            subtitle={`Backend: ${boot.object_cache?.backend || boot.page_cache.backend} · TTL ${boot.page_cache.ttl_seconds}s · Automatic invalidation on content/option changes`}
+            actions={
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={purging}
+                icon={<RefreshCw size={13} />}
+                onClick={async () => {
+                  setPurging(true);
+                  try {
+                    await api.purgeCache();
+                    onToast('success', 'Edge page cache purged');
+                    onRefreshBoot();
+                  } catch (err) {
+                    onToast('error', (err as Error).message);
+                  } finally {
+                    setPurging(false);
+                  }
+                }}
+              >
+                {purging ? 'Purging...' : 'Purge Edge Cache'}
+              </Button>
+            }
+          >
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 12 }}>
+              <div style={{ padding: 11, borderRadius: 8, background: 'var(--gp-surface-subtle)', border: '1px solid var(--gp-border)' }}>
+                <div style={{ fontSize: 11.5, color: 'var(--gp-text-muted)', display: 'flex', alignItems: 'center', gap: 5 }}>
+                  <Zap size={12} color="var(--gp-success)" /> Edge Cache Hits
+                </div>
+                <div className="gp-mono" style={{ fontSize: 18, fontWeight: 700, marginTop: 3, color: 'var(--gp-success)' }}>
+                  {boot.page_cache.hits.toLocaleString()}
+                </div>
+              </div>
+              <div style={{ padding: 11, borderRadius: 8, background: 'var(--gp-surface-subtle)', border: '1px solid var(--gp-border)' }}>
+                <div style={{ fontSize: 11.5, color: 'var(--gp-text-muted)' }}>Edge Misses / Bypasses</div>
+                <div className="gp-mono" style={{ fontSize: 18, fontWeight: 700, marginTop: 3 }}>
+                  {boot.page_cache.misses} / {boot.page_cache.bypasses}
+                </div>
+              </div>
+              <div style={{ padding: 11, borderRadius: 8, background: 'var(--gp-surface-subtle)', border: '1px solid var(--gp-border)' }}>
+                <div style={{ fontSize: 11.5, color: 'var(--gp-text-muted)' }}>Object Cache Hit Ratio</div>
+                <div className="gp-mono" style={{ fontSize: 18, fontWeight: 700, marginTop: 3 }}>
+                  {boot.object_cache ? `${Math.round(boot.object_cache.hit_ratio * 100)}%` : '—'}
+                </div>
+              </div>
+              <div style={{ padding: 11, borderRadius: 8, background: 'var(--gp-surface-subtle)', border: '1px solid var(--gp-border)' }}>
+                <div style={{ fontSize: 11.5, color: 'var(--gp-text-muted)' }}>Cached Keys / Purges</div>
+                <div className="gp-mono" style={{ fontSize: 18, fontWeight: 700, marginTop: 3 }}>
+                  {boot.object_cache?.entries ?? 0} / {boot.page_cache.purges}
+                </div>
+              </div>
+            </div>
+          </Card>
+        </div>
+      )}
 
       {/* Recent Request Lifecycle Traces */}
       {traces.length > 0 && (
