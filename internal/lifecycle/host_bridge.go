@@ -567,6 +567,14 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		}
 		return wrapResp(e.Rewrite.Rules(), nil)
 
+	case "register_setting":
+		e.RegisterSetting(strArg(p, "group"), strArg(p, "name"))
+		return wrapResp(true, nil)
+
+	case "unregister_setting":
+		e.UnregisterSetting(strArg(p, "group"), strArg(p, "name"))
+		return wrapResp(true, nil)
+
 	default:
 		return HostCallResponse{OK: false, Error: "unknown host op: " + req.Op}
 	}

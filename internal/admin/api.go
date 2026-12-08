@@ -440,6 +440,9 @@ func (a *API) handleTogglePlugin(ctx context.Context, req *rest.Request) (*rest.
 	sort.Strings(next)
 	_ = a.engine.Options.Update(ctx, "active_plugins", next)
 	a.engine.ReloadSiteState(ctx)
+	if file != "" {
+		a.engine.FirePluginActivationHook(ctx, file, active)
+	}
 	return &rest.Response{Status: 200, Data: map[string]any{"active_plugins": next}}, nil
 }
 

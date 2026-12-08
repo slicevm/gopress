@@ -39,8 +39,8 @@ func (s *SPAHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/wp-admin")
 	rel = strings.TrimPrefix(rel, "/")
 
-	// Allow classic SSR admin via ?classic=1 for parity testing / fallback
-	if r.URL.Query().Get("classic") == "1" {
+	// Allow classic SSR admin via ?classic=1 or WordPress Settings API POST to /wp-admin/options.php
+	if r.URL.Query().Get("classic") == "1" || rel == "options.php" {
 		s.legacy.ServeHTTP(w, r)
 		return
 	}

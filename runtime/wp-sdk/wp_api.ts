@@ -9,6 +9,7 @@ import { HostBridge } from "./bridge.ts";
 import { installFormattingAPI } from "./formatting.ts";
 import { installPostsAPI } from "./posts.ts";
 import { installRewriteAPI } from "./rewrite.ts";
+import { installSettingsAndMetaAPI } from "./settings_meta.ts";
 import { installTemplatesAndAssetsAPI } from "./templates_assets.ts";
 import { installUsersAndMediaAPI } from "./users_media.ts";
 import { RequestState, WP_Error, WP_Post, unwrapPrepared } from "./types.ts";
@@ -622,6 +623,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   installRewriteAPI(ctx, bridge, state);
   installTemplatesAndAssetsAPI(ctx, bridge, state);
   installUsersAndMediaAPI(ctx, bridge, state);
+  installSettingsAndMetaAPI(ctx, bridge, state);
 }
 
 function parseShortcodeAtts(text: string): PhpArray {

@@ -95,3 +95,65 @@ func TestAdminAuthGuardCSRFAndSettingsUpdate(t *testing.T) {
 		t.Fatalf("expected updated blogname, got %q", got)
 	}
 }
+
+func TestOptionsPhpSettingsAPIAndActivationHooks(t *testing.T) {
+	eng, ah, cookie, u := setupAdminTest(t)
+	ctx := context.Background()
+
+	// Register a plugin settings group + sanitize_option filter
+	eng.RegisterSetting("my_plugin_opts", "my_plugin_key")
+	eng.BaseHooks.AddFilter("sanitize_option_my_plugin_key", "test", 10, func(_ context.Context, v any, _ ...any) (any, error) {
+		return strings.ToUpper(v.(string)), nil
+	})
+
+	// 1. Bad nonce must 403
+	badForm := url.Values{"option_page": {"my_plugin_opts"}, "_wpnonce": {"0000000000"}, "my_plugin_key": {"abc"}}
+	reqBad := httptest.NewRequest(http.MethodPost, "/wp-admin/options.php", strings.NewReader(badForm.Encode()))
+	reqBad.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqBad.AddCookie(cookie)
+	wBad := httptest.NewRecorder()
+	ah.ServeHTTP(wBad, reqBad)
+	if wBad.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on bad options.php nonce, got %d", wBad.Code)
+	}
+
+	// 2. Valid PHP-style nonce updates allowlisted option (sanitized) & ignores mass-assigned unregistered option
+	phpNonce := eng.Auth.CreateNonce("my_plugin_opts-options", u.ID, "", time.Now())
+	okForm := url.Values{
+		"option_page":      {"my_plugin_opts"},
+		"_wpnonce":         {phpNonce},
+		"_wp_http_referer": {"/wp-admin/admin.php?page=my-plugin"},
+		"my_plugin_key":    {"secret123"},
+		"default_role":     {"administrator"},
+	}
+	reqOK := httptest.NewRequest(http.MethodPost, "/wp-admin/options.php", strings.NewReader(okForm.Encode()))
+	reqOK.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqOK.AddCookie(cookie)
+	wOK := httptest.NewRecorder()
+	ah.ServeHTTP(wOK, reqOK)
+	if wOK.Code != http.StatusSeeOther || !strings.Contains(wOK.Header().Get("Location"), "settings-updated=true") {
+		t.Fatalf("expected 303 redirect with settings-updated=true, got %d %q", wOK.Code, wOK.Header().Get("Location"))
+	}
+	if got := eng.Options.GetString(ctx, "my_plugin_key", ""); got != "SECRET123" {
+		t.Fatalf("expected sanitized SECRET123, got %q", got)
+	}
+	if got := eng.Options.GetString(ctx, "default_role", "subscriber"); got != "subscriber" {
+		t.Fatalf("unregistered option was mass-assigned: %q", got)
+	}
+
+	// 3. Plugin activation & deactivation lifecycle hooks fire properly
+	var fired []string
+	eng.BaseHooks.AddAction("activate_demo/demo.php", "t", 10, func(_ context.Context, _ ...any) error {
+		fired = append(fired, "activate")
+		return nil
+	})
+	eng.BaseHooks.AddAction("deactivate_demo/demo.php", "t", 10, func(_ context.Context, _ ...any) error {
+		fired = append(fired, "deactivate")
+		return nil
+	})
+	eng.FirePluginActivationHook(ctx, "demo/demo.php", true)
+	eng.FirePluginActivationHook(ctx, "demo/demo.php", false)
+	if len(fired) != 2 || fired[0] != "activate" || fired[1] != "deactivate" {
+		t.Fatalf("activation hooks mismatch: %v", fired)
+	}
+}

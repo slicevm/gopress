@@ -537,3 +537,128 @@ console.log(ctx.flushRootOutput());
 		}
 	}
 }
+
+func TestSettingsAPIMetaBoxesThemeModsAndActivationInSliceVM(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+// 1. Settings API
+register_setting("demo_group", "demo_opt", ["default" => "defval", "sanitize_callback" => "trim"]);
+add_settings_section("sec_main", "Main Section", function () { echo "<p>Intro</p>"; }, "demo_page");
+add_settings_field("fld_key", "API Key", function ($args) {
+    echo '<input type="text" name="demo_opt" value="' . esc_attr($args["val"]) . '" />';
+}, "demo_page", "sec_main", ["label_for" => "demo_opt_id", "val" => "abc"]);
+add_settings_error("demo_opt", "saved", "Settings saved.", "success");
+
+ob_start();
+settings_fields("demo_group");
+do_settings_sections("demo_page");
+submit_button("Save Demo");
+settings_errors("demo_opt");
+$settingsHtml = ob_get_clean();
+
+// 2. Meta Boxes
+add_meta_box("seo_box", "SEO Box", function ($post) { echo "Post:" . $post->ID; }, "post", "normal", "high");
+add_meta_box("drop_box", "Drop Me", function () { echo "NO"; }, "post", "normal", "low");
+remove_meta_box("drop_box", "post", "normal");
+ob_start();
+$boxCount = do_meta_boxes("post", "normal", (object) ["ID" => 99]);
+$boxHtml = ob_get_clean();
+
+// 3. Theme Mods
+set_theme_mod("accent_color", "#2563eb");
+$modBefore = get_theme_mod("accent_color", "#000");
+remove_theme_mod("accent_color");
+$modAfter = get_theme_mod("accent_color", "#000");
+
+// 4. Activation Hook
+$activated = false;
+register_activation_hook("plugins/demo-plug/demo-plug.php", function () use (&$activated) {
+    $activated = true;
+});
+do_action("activate_demo-plug/demo-plug.php");
+
+echo json_encode([
+    "has_option_page" => strpos($settingsHtml, 'name="option_page" value="demo_group"') !== false,
+    "has_section" => strpos($settingsHtml, '<h2>Main Section</h2>') !== false,
+    "has_field" => strpos($settingsHtml, 'name="demo_opt" value="abc"') !== false,
+    "has_submit" => strpos($settingsHtml, 'value="Save Demo"') !== false,
+    "has_notice" => strpos($settingsHtml, 'Settings saved.') !== false,
+    "box_count" => $boxCount,
+    "box_has_seo" => strpos($boxHtml, 'Post:99') !== false,
+    "box_no_drop" => strpos($boxHtml, 'Drop Me') === false,
+    "mod_before" => $modBefore,
+    "mod_after" => $modAfter,
+    "activated" => $activated,
+]);
+`
+
+	astFile, err := parser.ParseSource(ctx, "settings.php", phpCode)
+	if err != nil {
+		t.Fatalf("parse php: %v", err)
+	}
+	tmpDir := t.TempDir()
+	for _, sub := range []string{"php-rt", "wp-sdk"} {
+		srcDir := filepath.Join(repoRoot, "runtime", sub)
+		entries, _ := os.ReadDir(srcDir)
+		_ = os.MkdirAll(filepath.Join(tmpDir, sub), 0o755)
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+				data, _ := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+				_ = os.WriteFile(filepath.Join(tmpDir, sub, ent.Name()), data, 0o644)
+			}
+		}
+	}
+	tsCode, _ := EmitFile(*astFile, "settings.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "settings.ts"), []byte(tsCode), 0o644)
+
+	runner := `
+import { PhpContext } from "./php-rt/context.ts";
+import { HostBridge } from "./wp-sdk/bridge.ts";
+import { installWordPressAPI } from "./wp-sdk/wp_api.ts";
+import { register } from "./settings.ts";
+const ctx = new PhpContext();
+const bridge = new HostBridge({ hostUrl: "", token: "", homeUrl: "http://localhost:8080", siteUrl: "http://localhost:8080" }, "test");
+const state = { query: null, posts: [], postIdx: -1, currentPost: null, user: null, themeSlug: "twentytwentyone", parentThemeSlug: "", isAdmin: true };
+installWordPressAPI(ctx, bridge, state);
+register(ctx);
+ctx.requireFile("settings.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "run.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s", err, string(outBytes))
+	}
+	gotStr := strings.TrimSpace(string(outBytes))
+	for _, want := range []string{
+		`"has_option_page":true`,
+		`"has_section":true`,
+		`"has_field":true`,
+		`"has_submit":true`,
+		`"has_notice":true`,
+		`"box_count":1`,
+		`"box_has_seo":true`,
+		`"box_no_drop":true`,
+		`"mod_before":"#2563eb"`,
+		`"mod_after":"#000"`,
+		`"activated":true`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing %s in output:\n%s", want, gotStr)
+		}
+	}
+}

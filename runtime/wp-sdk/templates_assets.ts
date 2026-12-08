@@ -115,7 +115,6 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     if (v === undefined) return false;
     return Array.isArray(v) ? PhpArray.from(v) : v;
   });
-  ctx.defineFn("get_theme_mod", (_name: string, def: any = false) => def);
   ctx.defineFn("get_background_color", () => {
     const sup = bridge.themeSupports.get("custom-background");
     let defColor = "";
@@ -237,9 +236,5 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
   ctx.defineFn("add_menu_page", pushMenu);
   ctx.defineFn("add_submenu_page", (_parent: any, pt: any, mt: any, cap: any, slug: any, cb?: any) => pushMenu(pt, mt, cap, slug, cb));
   ctx.defineFn("add_options_page", pushMenu);
-  ctx.defineFn("register_setting", () => true);
-  ctx.defineFn("add_meta_box", () => true);
-  ctx.defineFn("register_activation_hook", () => true);
-  ctx.defineFn("register_deactivation_hook", () => true);
   ctx.defineFn("register_block_type", () => true);
 }

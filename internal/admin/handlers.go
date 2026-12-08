@@ -89,6 +89,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleUsers(ctx, w, r, user, siteName, notices)
 	case "options-general.php":
 		h.handleSettings(ctx, w, r, user, tok, siteName, notices)
+	case "options.php":
+		h.handleOptionsPost(ctx, w, r, user, tok)
 	case "admin.php":
 		h.handlePluginPage(ctx, w, r, user, siteName, notices)
 	default:
@@ -484,6 +486,9 @@ func (h *Handler) handlePlugins(ctx context.Context, w http.ResponseWriter, r *h
 		sort.Strings(next)
 		_ = h.engine.Options.Update(ctx, "active_plugins", next)
 		h.engine.ReloadSiteState(ctx)
+		if plugFile != "" {
+			h.engine.FirePluginActivationHook(ctx, plugFile, action == "activate")
+		}
 		http.Redirect(w, r, "/wp-admin/plugins.php?msg=Plugin+status+updated", http.StatusSeeOther)
 		return
 	}
@@ -585,6 +590,62 @@ func (h *Handler) handlePluginPage(ctx context.Context, w http.ResponseWriter, r
 		}
 	}
 	writeAdminHTML(w, renderAdminShell(siteName, slug, "plugins", user, notices, out))
+}
+
+// handleOptionsPost implements WordPress's /wp-admin/options.php Settings API POST handler.
+// Enforces manage_options capability, CSRF nonce ({option_page}-options), and strict per-group option allowlisting.
+func (h *Handler) handleOptionsPost(ctx context.Context, w http.ResponseWriter, r *http.Request, user *auth.User, tok string) {
+	if !user.Can("manage_options") {
+		http.Error(w, "Sorry, you are not allowed to manage options for this site.", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Redirect(w, r, "/wp-admin/options-general.php", http.StatusSeeOther)
+		return
+	}
+	_ = r.ParseForm()
+	optionPage := strings.TrimSpace(r.FormValue("option_page"))
+	if optionPage == "" {
+		http.Error(w, "Missing option_page parameter", http.StatusBadRequest)
+		return
+	}
+	nonce := r.FormValue("_wpnonce")
+	nonceAction := optionPage + "-options"
+	nonceOK := h.verifyNonce(nonce, nonceAction, user, tok) ||
+		h.engine.Auth.VerifyNonce(nonce, nonceAction, user.ID, "", time.Now()) > 0
+	if !nonceOK {
+		http.Error(w, "The link you followed has expired.", http.StatusForbidden)
+		return
+	}
+
+	allowed := h.engine.AllowedOptionsForGroup(optionPage)
+	if len(allowed) == 0 {
+		http.Error(w, fmt.Sprintf("Error: Options page %s not found in the allowed options list.", optionPage), http.StatusForbidden)
+		return
+	}
+	for _, optName := range allowed {
+		if _, present := r.PostForm[optName]; !present {
+			continue
+		}
+		var val any = strings.TrimSpace(r.PostForm.Get(optName))
+		if h.engine.BaseHooks != nil {
+			if filtered, err := h.engine.BaseHooks.ApplyFilters(ctx, "sanitize_option_"+optName, val, optName, val); err == nil {
+				val = filtered
+			}
+		}
+		_ = h.engine.Options.Update(ctx, optName, val)
+	}
+	h.engine.PurgePageCache()
+
+	ref := strings.TrimSpace(r.FormValue("_wp_http_referer"))
+	if !strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, "//") {
+		ref = "/wp-admin/options-general.php"
+	}
+	sep := "?"
+	if strings.Contains(ref, "?") {
+		sep = "&"
+	}
+	http.Redirect(w, r, ref+sep+"settings-updated=true", http.StatusSeeOther)
 }
 
 type themeInfo struct {

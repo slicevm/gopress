@@ -87,14 +87,15 @@ type Engine struct {
 	Rewrite    *rewrite.Router
 	Runtime    RuntimeBridge
 
-	mu              sync.RWMutex
-	activeTheme     string
-	themeDir        string
-	parentTheme     string
-	parentThemeDir  string
-	activePlugs     []string
-	recentTraces    []RequestTrace
-	adminHandler    http.Handler
+	mu                 sync.RWMutex
+	activeTheme        string
+	themeDir           string
+	parentTheme        string
+	parentThemeDir     string
+	activePlugs        []string
+	recentTraces       []RequestTrace
+	adminHandler       http.Handler
+	registeredSettings map[string]map[string]bool // option_group -> set(option_name)
 }
 
 // NewEngine initializes all WordPress Core subsystems and runs the boot-time lifecycle sequence.
@@ -156,6 +157,12 @@ func NewEngine(ctx context.Context, cfg *config.Config, wpdb *db.WPDB) (*Engine,
 		PageCache:  pageCache,
 		Cron:       cronRunner,
 		Rewrite:    rewriteRouter,
+		registeredSettings: map[string]map[string]bool{
+			"general":    {"blogname": true, "blogdescription": true, "admin_email": true, "users_can_register": true, "default_role": true, "timezone_string": true, "date_format": true, "time_format": true, "start_of_week": true},
+			"reading":    {"posts_per_page": true, "posts_per_rss": true, "rss_use_excerpt": true, "show_on_front": true, "page_on_front": true, "page_for_posts": true, "blog_public": true},
+			"discussion": {"default_comment_status": true, "default_ping_status": true, "comment_moderation": true, "comment_registration": true},
+			"permalink":  {"permalink_structure": true, "category_base": true, "tag_base": true},
+		},
 	}
 
 	// Auto-purge edge page cache whenever core site options change
@@ -263,6 +270,57 @@ func (e *Engine) ReloadSiteState(ctx context.Context) {
 	defer e.mu.Unlock()
 	e.activePlugs = nil
 	e.detectThemeAndPluginsLocked(ctx)
+}
+
+// RegisterSetting records an allowed (option_group, option_name) pair registered via WordPress's register_setting().
+func (e *Engine) RegisterSetting(group, optionName string) {
+	if group == "" || optionName == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.registeredSettings == nil {
+		e.registeredSettings = make(map[string]map[string]bool)
+	}
+	if e.registeredSettings[group] == nil {
+		e.registeredSettings[group] = make(map[string]bool)
+	}
+	e.registeredSettings[group][optionName] = true
+}
+
+// UnregisterSetting removes an option from a registered setting group.
+func (e *Engine) UnregisterSetting(group, optionName string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if m := e.registeredSettings[group]; m != nil {
+		delete(m, optionName)
+	}
+}
+
+// AllowedOptionsForGroup returns the allowlisted option names registered under option_group.
+func (e *Engine) AllowedOptionsForGroup(group string) []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	m := e.registeredSettings[group]
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+// FirePluginActivationHook invokes WordPress's activate_{plugin} / deactivate_{plugin} lifecycle actions.
+func (e *Engine) FirePluginActivationHook(ctx context.Context, pluginFile string, activate bool) {
+	if pluginFile == "" || e.BaseHooks == nil {
+		return
+	}
+	if activate {
+		_ = e.BaseHooks.DoAction(ctx, "activate_"+pluginFile)
+		_ = e.BaseHooks.DoAction(ctx, "activated_plugin", pluginFile, false)
+	} else {
+		_ = e.BaseHooks.DoAction(ctx, "deactivate_"+pluginFile)
+		_ = e.BaseHooks.DoAction(ctx, "deactivated_plugin", pluginFile, false)
+	}
 }
 
 func (e *Engine) detectThemeAndPlugins(ctx context.Context) {
