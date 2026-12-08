@@ -1,0 +1,168 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os/exec"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// SliceInstance represents ONE dedicated, pre-warmed SliceVM MicroVM process serving ONE standalone .cas
+// (either a single WordPress plugin or a single theme) under its own OCap security policy and keep-alive pool.
+type SliceInstance struct {
+	Manifest   *ModuleManifest
+	token      string
+	sliceURL   string
+	hostRPCURL string
+	cmd        *exec.Cmd
+	httpClient *http.Client
+	bootedAt   time.Time
+	bootMs     int64
+
+	mu             sync.RWMutex
+	warmReady      bool
+	lastErr        string
+	bootManifest   BootManifest
+	otherHooks     []string // Precomputed once on routing rebuild (zero per-request allocation)
+	lastIsolateUs  int64
+	totalIsolateUs int64
+	lastFuelUsed   int64
+	totalCalls     atomic.Int64
+}
+
+// newKeepAliveClient builds a shared high-throughput loopback HTTP client with persistent TCP sockets.
+func newKeepAliveClient() *http.Client {
+	tr := &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 32,
+		MaxConnsPerHost:     64,
+		IdleConnTimeout:     120 * time.Second,
+		DisableCompression:  true, // Loopback JSON is faster uncompressed
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   30 * time.Second,
+	}
+}
+
+// killProcessTree terminates a SliceVM child process tree cleanly (releasing Windows .cas mmap handles).
+func killProcessTree(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+	} else {
+		_ = cmd.Process.Kill()
+	}
+	_, _ = cmd.Process.Wait()
+}
+
+func (inst *SliceInstance) close() {
+	if inst == nil {
+		return
+	}
+	killProcessTree(inst.cmd)
+	if inst.httpClient != nil {
+		if tr, ok := inst.httpClient.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+}
+
+func (inst *SliceInstance) call(ctx context.Context, payload map[string]any, dst any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, inst.sliceURL, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-GoPress-Token", inst.token)
+
+	resp, err := inst.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	inst.totalCalls.Add(1)
+	if isoUs, err := strconv.ParseInt(resp.Header.Get("X-Slice-Isolate-Us"), 10, 64); err == nil {
+		inst.mu.Lock()
+		inst.lastIsolateUs = isoUs
+		inst.totalIsolateUs += isoUs
+		if fuel, err := strconv.ParseInt(resp.Header.Get("X-Slice-Fuel-Used"), 10, 64); err == nil {
+			inst.lastFuelUsed = fuel
+		}
+		inst.mu.Unlock()
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("slice[%s] http %d: %s", inst.Manifest.Slug, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return json.Unmarshal(body, dst)
+}
+
+func (inst *SliceInstance) telemetry(active bool) SandboxTelemetry {
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	calls := inst.totalCalls.Load()
+	var avgUs int64
+	if calls > 0 {
+		avgUs = inst.totalIsolateUs / calls
+	}
+	nsSet := map[string]bool{}
+	var nsList []string
+	for _, r := range inst.bootManifest.RestRoutes {
+		if !nsSet[r.Namespace] {
+			nsSet[r.Namespace] = true
+			nsList = append(nsList, r.Namespace)
+		}
+	}
+	sort.Strings(nsList)
+	status := "warm"
+	if inst.lastErr != "" {
+		status = "error"
+	} else if !inst.warmReady {
+		status = "starting"
+	}
+	return SandboxTelemetry{
+		Slug:              inst.Manifest.Slug,
+		Kind:              inst.Manifest.Kind,
+		Name:              inst.Manifest.Name,
+		Version:           inst.Manifest.Version,
+		EntryFile:         inst.Manifest.EntryFile,
+		Status:            status,
+		Active:            active,
+		WarmReady:         inst.warmReady,
+		BootMs:            inst.bootMs,
+		LastIsolateUs:     inst.lastIsolateUs,
+		AvgIsolateUs:      avgUs,
+		LastFuelUsed:      inst.lastFuelUsed,
+		TotalCalls:        calls,
+		CASBytes:          inst.Manifest.CASBytes,
+		CASSHA256:         inst.Manifest.CASSHA256,
+		TSFiles:           inst.Manifest.TSFiles,
+		Shortcodes:        append([]string{}, inst.bootManifest.Shortcodes...),
+		RestNamespaces:    nsList,
+		ExportedFunctions: len(inst.bootManifest.ExportedFunctions),
+		OCap:              inst.Manifest.OCap,
+		Error:             inst.lastErr,
+	}
+}

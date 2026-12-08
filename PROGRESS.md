@@ -139,3 +139,22 @@ After inspecting live Chrome screenshots side-by-side against the PHP WordPress 
   - 20/20 Go packages pass `go vet ./...` & `go test -count=1 ./internal/... ./transpiler/...`.
   - Live parity suite (`tests/parity`) + `/wp-cron.php` verified against MariaDB + PHP 8.4 WordPress Oracle.
   - Created clean initial git commit with `.gitignore` excluding `reference/`, `bundles/`, `bin/`, `node_modules/`, and `vendor/`.
+
+### Phase 10 — Code-Debt Cleanup, File Modularization & Hot-Path Optimization
+- **Deduplication & Single Source of Truth:**
+  - Removed duplicate `ModuleOCap`/`ModuleManifest` definitions in `transpiler/packer/module_packer.go` (aliased directly to `internal/runtime`).
+  - Replaced hardcoded runtime file copy list in `transpiler/packer/packer.go` with dynamic `filepath.WalkDir` over `runtime/*.ts`.
+  - Extracted shared `authenticateCookie()` in `internal/admin/auth_helper.go` (deduplicating `api.go`, `handlers.go`, and `spa.go`).
+  - Shared `newKeepAliveClient()` and `killProcessTree()` between `SliceInstance` and `SliceBridge`.
+- **Large-File Modular Splits:**
+  - `internal/runtime/manager.go` (`1,147` lines) → split cleanly into `instance.go` (158), `manager.go` (401), and `manager_rpc.go` (340).
+  - `internal/agent/orchestrator.go` (`732` lines) → split cleanly into `orchestrator.go` (398), `tools.go` (255), and `demo_copilot.go` (86).
+  - `internal/lifecycle/engine.go` (`742` lines) → split cleanly into `engine.go` (558) and `endpoints.go` (194).
+  - `web/admin/src/features/AgentDrawer.tsx` (`625` lines) & `ContentView.tsx` (`515` lines) → extracted `ImporterVaultForm.tsx`, `RichText.tsx`, and `PostEditorDrawer.tsx`.
+- **Hot-Path Optimizations (Measured):**
+  - Added atomic `Version()` + immutable cached `Snapshot()` to `internal/options/options.go` (zero per-RPC map allocations).
+  - Precomputed per-instance `otherHooks` once in `rebuildRoutingAndPrewarm()` (eliminating nested loops per request) + added O(1) `options_ver` / `routing_ver` short-circuiting in `runtime/worker/index.ts`.
+  - **Live Warm Benchmark Results (20 reqs, 5 isolated `.cas` sandboxes + MariaDB):**
+    - `/` homepage: `56.21 ms` → **`37.74 ms` p50** (`33.05 ms` min, **33% faster**)
+    - `/wp-json/wp/v2/posts`: `19.46 ms` → **`16.18 ms` p50** (`14.95 ms` min, **~11.4× faster than PHP WP Oracle**)
+    - 20/20 Go packages + live Oracle parity suite: **100% PASS**.

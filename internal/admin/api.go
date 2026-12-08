@@ -92,14 +92,7 @@ func (a *API) ServeMediaUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) authUserFromHTTP(r *http.Request) *auth.User {
-	c, err := r.Cookie(a.engine.Auth.LoggedInCookieName())
-	if err != nil || c.Value == "" {
-		return nil
-	}
-	u, _, ok := a.engine.Auth.ValidateAuthCookie(r.Context(), c.Value, "logged_in", time.Now())
-	if !ok {
-		return nil
-	}
+	u, _ := authenticateCookie(a.engine, r)
 	return u
 }
 

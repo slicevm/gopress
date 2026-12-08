@@ -28,15 +28,7 @@ func NewHandler(eng *lifecycle.Engine) *Handler {
 }
 
 func (h *Handler) currentUser(r *http.Request) (*auth.User, string) {
-	c, err := r.Cookie(h.engine.Auth.LoggedInCookieName())
-	if err != nil || c.Value == "" {
-		return nil, ""
-	}
-	u, tok, ok := h.engine.Auth.ValidateAuthCookie(r.Context(), c.Value, "logged_in", time.Now())
-	if !ok {
-		return nil, ""
-	}
-	return u, tok
+	return authenticateCookie(h.engine, r)
 }
 
 func (h *Handler) makeNonce(action string, u *auth.User, tok string) string {

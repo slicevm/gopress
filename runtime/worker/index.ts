@@ -60,6 +60,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
 
   let booted = false;
   let bootCheckpoint: number | null = null;
+  let lastOptionsVer = -1;
+  let lastRoutingVer = -1;
 
   function syncRemoteBridges(payload: any) {
     if (Array.isArray(payload.remote_hooks)) {
@@ -79,17 +81,23 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (Array.isArray(payload.remote_classes)) {
       for (const rawCls of payload.remote_classes) {
         const clsKey = String(rawCls).toLowerCase();
-        if (!clsKey || localDefinedClasses.has(clsKey) || builtinClassNames.has(clsKey) || installedRemoteClasses.has(clsKey)) {
+        if (!clsKey || localDefinedClasses.has(clsKey) || builtinClassNames.has(clsKey)) {
           continue;
         }
-        installedRemoteClasses.add(clsKey);
-        ctx.classes.set(clsKey, class RemoteSandboxClass {});
+        if (!ctx.classes.has(clsKey)) {
+          installedRemoteClasses.add(clsKey);
+          ctx.classes.set(clsKey, class RemoteSandboxClass {});
+        }
       }
     }
     if (Array.isArray(payload.remote_fns)) {
+      const sameVer = typeof payload.routing_ver === "number" && payload.routing_ver > 0 && payload.routing_ver === lastRoutingVer;
+      if (sameVer && installedRemoteFns.size > 0 && ctx.functions.has(String(payload.remote_fns[0] || "").toLowerCase())) {
+        return;
+      }
       for (const rawName of payload.remote_fns) {
         const fnName = String(rawName).toLowerCase();
-        if (!fnName || localDefinedFns.has(fnName) || builtinFnNames.has(fnName) || installedRemoteFns.has(fnName)) {
+        if (!fnName || localDefinedFns.has(fnName) || builtinFnNames.has(fnName) || ctx.functions.has(fnName)) {
           continue;
         }
         installedRemoteFns.add(fnName);
@@ -108,6 +116,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           return null;
         });
       }
+      if (typeof payload.routing_ver === "number" && payload.routing_ver > 0) {
+        lastRoutingVer = payload.routing_ver;
+      }
     }
   }
 
@@ -124,7 +135,6 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
 
   function ensureBooted(payload: any) {
     if (booted) {
-      syncRemoteBridges(payload);
       return;
     }
     bridge.cfg.rpcUrl = payload.rpc_url ?? bridge.cfg.rpcUrl;
@@ -200,7 +210,13 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (payload.rpc_url) bridge.cfg.rpcUrl = payload.rpc_url;
     if (payload.site_url) bridge.cfg.siteUrl = payload.site_url;
     if (payload.home_url) bridge.cfg.homeUrl = payload.home_url;
-    if (payload.options) bridge.seedOptions(payload.options);
+    if (payload.options) {
+      const incomingVer = typeof payload.options_ver === "number" ? payload.options_ver : -1;
+      if (incomingVer <= 0 || incomingVer !== lastOptionsVer) {
+        bridge.seedOptions(payload.options);
+        if (incomingVer > 0) lastOptionsVer = incomingVer;
+      }
+    }
 
     state.query = payload.query ?? null;
     state.posts = Array.isArray(payload.query?.Posts) ? payload.query.Posts : [];

@@ -17,33 +17,11 @@ import (
 	"github.com/gopress/gopress/transpiler/report"
 )
 
-// ModuleOCap defines the zero-trust SliceVM capability policy persisted in each module's manifest.json.
-type ModuleOCap struct {
-	AllowNet     []string `json:"allow_net"`
-	FuelLimit    uint64   `json:"fuel_limit"`
-	MemoryMB     uint64   `json:"memory_mb"`
-	AllowDBWrite bool     `json:"allow_db_write"`
-	AllowMail    bool     `json:"allow_mail"`
-}
-
-// ModuleManifest is written alongside each module's ts/ directory and standalone .cas archive.
-type ModuleManifest struct {
-	Slug        string     `json:"slug"`
-	Kind        string     `json:"kind"` // "plugin" or "theme"
-	Name        string     `json:"name"`
-	Version     string     `json:"version,omitempty"`
-	EntryFile   string     `json:"entry_file,omitempty"`  // e.g. "contact-form-7/wp-contact-form-7.php" or "hello.php"
-	ParentTheme string     `json:"parent_theme,omitempty"`
-	CASFile     string     `json:"cas_file"`              // "plugin.cas" or "theme.cas"
-	TSDir       string     `json:"ts_dir"`                // "ts"
-	CASBytes    int64      `json:"cas_bytes"`
-	CASSHA256   string     `json:"cas_sha256"`
-	TSFiles     int        `json:"ts_files"`
-	PHPFiles    int        `json:"php_files"`
-	ParseErrors int        `json:"parse_errors"`
-	BuiltAt     time.Time  `json:"built_at"`
-	OCap        ModuleOCap `json:"ocap"`
-}
+// Type aliases keep internal/runtime as the single source of truth for per-module OCap & manifest schemas.
+type (
+	ModuleOCap     = gpruntime.ModuleOCap
+	ModuleManifest = gpruntime.ModuleManifest
+)
 
 // DefaultOCapForModule derives least-privilege OCap defaults based on module kind and WordPress conventions
 // (zero plugin-specific hardcoding — admin can customize any module's manifest.json!).

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gopress/gopress/internal/db"
@@ -12,13 +13,16 @@ import (
 	"github.com/gopress/gopress/internal/phpser"
 )
 
-// Store manages wp_options and WordPress transients with autoload caching and hooks.
+// Store manages wp_options and WordPress transients with autoload caching, version tracking, and hooks.
 type Store struct {
-	wpdb  *db.WPDB
-	hooks *hooks.Registry
-	mu    sync.RWMutex
-	cache map[string]string
-	miss  map[string]bool
+	wpdb     *db.WPDB
+	hooks    *hooks.Registry
+	mu       sync.RWMutex
+	cache    map[string]string
+	miss     map[string]bool
+	snap     map[string]string // immutable cached snapshot; invalidated on mutation
+	snapVer  uint64
+	version  atomic.Uint64
 }
 
 // NewStore creates a Store backed by WPDB and hooks.
@@ -47,17 +51,39 @@ func (s *Store) LoadAutoload(ctx context.Context) error {
 		s.cache[name] = val
 		delete(s.miss, name)
 	}
+	s.snap = nil
+	s.version.Add(1)
 	return nil
 }
 
-// Snapshot returns a flat copy of cached raw options for zero-IPC pre-seeding into SliceVM.
+// Version returns a monotonically increasing mutation counter for zero-overhead sandbox delta sync.
+func (s *Store) Version() uint64 {
+	return s.version.Load()
+}
+
+// Snapshot returns an immutable cached copy of raw options for zero-allocation pre-seeding into SliceVM.
 func (s *Store) Snapshot() map[string]string {
+	curVer := s.version.Load()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	if s.snap != nil && s.snapVer == curVer {
+		out := s.snap
+		s.mu.RUnlock()
+		return out
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	curVer = s.version.Load()
+	if s.snap != nil && s.snapVer == curVer {
+		return s.snap
+	}
 	out := make(map[string]string, len(s.cache))
 	for k, v := range s.cache {
 		out[k] = v
 	}
+	s.snap = out
+	s.snapVer = curVer
 	return out
 }
 
@@ -143,6 +169,8 @@ func (s *Store) Update(ctx context.Context, name string, value any) error {
 	s.mu.Lock()
 	s.cache[name] = raw
 	delete(s.miss, name)
+	s.snap = nil
+	s.version.Add(1)
 	s.mu.Unlock()
 
 	if s.hooks != nil {
@@ -161,6 +189,8 @@ func (s *Store) Delete(ctx context.Context, name string) error {
 	s.mu.Lock()
 	delete(s.cache, name)
 	s.miss[name] = true
+	s.snap = nil
+	s.version.Add(1)
 	s.mu.Unlock()
 	return nil
 }

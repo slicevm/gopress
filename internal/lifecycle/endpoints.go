@@ -1,0 +1,201 @@
+package lifecycle
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/gopress/gopress/internal/assets"
+	"github.com/gopress/gopress/internal/auth"
+	"github.com/gopress/gopress/internal/content"
+	"github.com/gopress/gopress/internal/hooks"
+	"github.com/gopress/gopress/internal/query"
+	"github.com/gopress/gopress/internal/security"
+)
+
+func (e *Engine) postPermalink(p query.Post) string {
+	if p.PostType == "post" && len(p.PostDate) >= 7 {
+		return fmt.Sprintf("%s/%s/%s/%s/", e.Cfg.HomeURL, p.PostDate[0:4], p.PostDate[5:7], p.PostName)
+	}
+	return fmt.Sprintf("%s/%s/", e.Cfg.HomeURL, p.PostName)
+}
+
+func (e *Engine) handleRSSFeed(ctx context.Context, w http.ResponseWriter, _ *http.Request, args query.QueryArgs, h *hooks.Registry) {
+	wpq, err := e.Repo.Execute(ctx, args, h, true)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/rss+xml; charset=UTF-8")
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>`)
+	fmt.Fprintf(&b, "<title>%s</title><link>%s</link><description>%s</description>",
+		content.EscHTML(e.Options.GetString(ctx, "blogname", "GoPress")),
+		content.EscHTML(e.Cfg.HomeURL),
+		content.EscHTML(e.Options.GetString(ctx, "blogdescription", "")))
+	for _, p := range wpq.Posts {
+		fmt.Fprintf(&b, "<item><title>%s</title><link>%s</link><guid>%s</guid><description><![CDATA[%s]]></description></item>",
+			content.EscHTML(p.PostTitle), content.EscHTML(e.postPermalink(p)), content.EscHTML(p.GUID), p.PostExcerpt)
+	}
+	b.WriteString(`</channel></rss>`)
+	_, _ = w.Write([]byte(b.String()))
+}
+
+func (e *Engine) handleLogin(ctx context.Context, w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("action") == "logout" {
+		http.SetCookie(w, &http.Cookie{
+			Name:     e.Auth.LoggedInCookieName(),
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			MaxAge:   -1,
+		})
+		http.Redirect(w, r, "/wp-login.php?loggedout=true", http.StatusFound)
+		return
+	}
+	errMsg := ""
+	if r.Method == http.MethodPost {
+		_ = r.ParseForm()
+		userLogin := r.FormValue("log")
+		userPass := r.FormValue("pwd")
+		u, err := e.Auth.GetUserByLogin(ctx, userLogin)
+		if err == nil && u != nil && auth.CheckPassword(userPass, u.PasswordHash) {
+			exp := time.Now().Add(48 * time.Hour).Unix()
+			cookieVal := e.Auth.GenerateAuthCookie(u, exp, "gopress_sess", "logged_in")
+			http.SetCookie(w, &http.Cookie{
+				Name:     e.Auth.LoggedInCookieName(),
+				Value:    cookieVal,
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteLaxMode,
+				Expires:  time.Unix(exp, 0),
+			})
+			http.Redirect(w, r, "/wp-admin/", http.StatusFound)
+			return
+		}
+		errMsg = `<div class="login-error"><strong>Error:</strong> Invalid username or password.</div>`
+		w.WriteHeader(http.StatusUnauthorized)
+	}
+	siteName := content.EscHTML(e.Options.GetString(ctx, "blogname", "GoPress"))
+	w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+	fmt.Fprintf(w, `<!doctype html><html lang="en-US"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>Log In &lsaquo; %s &#8212; GoPress</title><style>
+body{margin:0;background:#f0f0f1;color:#3c434a;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh}
+.login-box{width:320px}
+.login-logo{text-align:center;margin-bottom:18px;font-size:22px;font-weight:600;color:#1d2327}
+.login-logo span{display:inline-block;padding:4px 10px;border-radius:6px;background:#2271b1;color:#fff;font-size:12px;margin-left:6px;vertical-align:2px}
+form{background:#fff;border:1px solid #c3c4c7;padding:24px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+label{display:block;font-size:14px;margin-bottom:14px}
+input[type=text],input[type=password]{width:100%%;box-sizing:border-box;padding:8px 10px;margin-top:4px;border:1px solid #8c8f94;border-radius:4px;font-size:15px}
+button{width:100%%;padding:9px;background:#2271b1;color:#fff;border:none;border-radius:3px;font-size:14px;font-weight:600;cursor:pointer}
+button:hover{background:#135e96}
+.login-error{background:#fff;border-left:4px solid #d63638;padding:10px 12px;margin-bottom:14px;font-size:13px}
+.login-hint{text-align:center;font-size:12px;color:#646970;margin-top:14px}
+</style></head><body><div class="login-box"><div class="login-logo">%s <span>GoPress</span></div>%s<form method="post" action="/wp-login.php"><label>Username or Email Address<input type="text" name="log" value="admin" required /></label><label>Password<input type="password" name="pwd" placeholder="gopress_admin_pass" required /></label><button type="submit">Log In</button></form><p class="login-hint"><a href="/">&larr; Go to %s</a> &middot; <a href="/_gopress/">Inspector</a></p></div></body></html>`,
+		siteName, siteName, errMsg, siteName)
+}
+
+func (e *Engine) handleAdminAjax(ctx context.Context, w http.ResponseWriter, r *http.Request, reqHooks *hooks.Registry, user *auth.User) {
+	_ = r.ParseForm()
+	action := r.FormValue("action")
+	if action == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("0"))
+		return
+	}
+	hookTag := "wp_ajax_nopriv_" + action
+	if user != nil {
+		hookTag = "wp_ajax_" + action
+	}
+	if !reqHooks.HasFilter(hookTag) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("0"))
+		return
+	}
+	res, err := reqHooks.ApplyFilters(ctx, hookTag, "", r.Form)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	_, _ = w.Write([]byte(fmt.Sprint(res)))
+}
+
+func (e *Engine) handleAdminShell(ctx context.Context, w http.ResponseWriter, r *http.Request, reqHooks *hooks.Registry, _ *assets.Queue, user *auth.User) {
+	if user == nil {
+		http.Redirect(w, r, "/wp-login.php", http.StatusFound)
+		return
+	}
+	_ = reqHooks.DoAction(ctx, "admin_init")
+	notices := ""
+	e.mu.RLock()
+	rt := e.Runtime
+	e.mu.RUnlock()
+	if rt != nil {
+		if n, err := rt.InvokeAdminNotices(ctx); err == nil {
+			notices = n
+		}
+	}
+	_ = reqHooks.DoAction(ctx, "admin_notices")
+	w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+	fmt.Fprintf(w, `<!doctype html><html><head><title>Dashboard &lsaquo; GoPress</title></head><body><h1>GoPress Admin</h1><div class="admin-notices">%s</div><p>Logged in as %s</p><p>Active theme: %s | Active plugins: %s</p></body></html>`,
+		notices, content.EscHTML(user.DisplayName), content.EscHTML(e.activeTheme), content.EscHTML(strings.Join(e.activePlugs, ", ")))
+}
+
+func (e *Engine) serveStaticAsset(w http.ResponseWriter, r *http.Request) {
+	// Security: NEVER expose PHP source code or dotfiles over static asset handler!
+	lower := strings.ToLower(r.URL.Path)
+	if strings.HasSuffix(lower, ".php") || strings.HasSuffix(lower, ".phtml") || strings.Contains(lower, "/.") {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+
+	rel := strings.TrimPrefix(r.URL.Path, "/")
+	roots := []string{
+		".",
+		filepath.Join(e.Cfg.ContentDir, "wordpress"),
+		e.Cfg.ContentDir,
+	}
+	relAlt := strings.TrimPrefix(rel, "wp-content/")
+	for _, root := range roots {
+		for _, candidate := range []string{rel, relAlt} {
+			abs, err := security.SafeJoin(root, candidate)
+			if err != nil {
+				continue
+			}
+			if st, err := os.Stat(abs); err == nil && !st.IsDir() {
+				http.ServeFile(w, r, abs)
+				return
+			}
+		}
+	}
+	http.NotFound(w, r)
+}
+
+func flattenQuery(r *http.Request) map[string]string {
+	out := make(map[string]string)
+	for k, vals := range r.URL.Query() {
+		if len(vals) > 0 {
+			out[k] = vals[0]
+		}
+	}
+	return out
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sw *statusWriter) WriteHeader(code int) {
+	sw.status = code
+	sw.ResponseWriter.WriteHeader(code)
+}
+
+// MarshalJSONBytes ensures RequestTrace serializes cleanly.
+func (rt RequestTrace) MarshalJSONBytes() ([]byte, error) {
+	return json.Marshal(rt)
+}

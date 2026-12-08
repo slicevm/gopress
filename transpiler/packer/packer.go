@@ -192,27 +192,32 @@ func BuildAndPack(ctx context.Context, cfg PackConfig) (*Result, error) {
 }
 
 func copyRuntimeModules(repoRoot, dstRoot string) error {
-	files := []string{
-		"runtime/php-rt/array.ts",
-		"runtime/php-rt/stdlib.ts",
-		"runtime/php-rt/context.ts",
-		"runtime/wp-sdk/bridge.ts",
-		"runtime/wp-sdk/wp_api.ts",
-		"runtime/worker/index.ts",
-	}
-	for _, rel := range files {
-		src := filepath.Join(repoRoot, filepath.FromSlash(rel))
-		data, err := os.ReadFile(src)
+	runtimeRoot := filepath.Join(repoRoot, "runtime")
+	return filepath.WalkDir(runtimeRoot, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == "node_modules" || d.Name() == "target" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".ts") {
+			return nil
+		}
+		rel, err := filepath.Rel(repoRoot, p)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(p)
 		if err != nil {
 			return fmt.Errorf("copy runtime %s: %w", rel, err)
 		}
-		dst := filepath.Join(dstRoot, filepath.FromSlash(rel))
+		dst := filepath.Join(dstRoot, rel)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(dst, data, 0o644); err != nil {
-			return err
-		}
-	}
-	return nil
+		return os.WriteFile(dst, data, 0o644)
+	})
 }

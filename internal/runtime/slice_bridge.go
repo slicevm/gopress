@@ -109,7 +109,7 @@ func StartSliceBridge(ctx context.Context, eng *lifecycle.Engine, casPath string
 		policy:     policy,
 		token:      token,
 		casPath:    casPath,
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: newKeepAliveClient(),
 	}
 
 	// 1. Start loopback Host RPC server (authenticated by X-GoPress-Token)
@@ -176,14 +176,7 @@ func (b *SliceBridge) Token() string { return b.token }
 
 // Close cleanly shuts down the SliceVM process tree (releasing .cas mmap handles on Windows) and Host RPC server.
 func (b *SliceBridge) Close() error {
-	if b.cmd != nil && b.cmd.Process != nil {
-		if runtime.GOOS == "windows" {
-			_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(b.cmd.Process.Pid)).Run()
-		} else {
-			_ = b.cmd.Process.Kill()
-		}
-		_, _ = b.cmd.Process.Wait()
-	}
+	killProcessTree(b.cmd)
 	if b.hostSrv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

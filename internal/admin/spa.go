@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"path"
 	"strings"
-	"time"
 
 	"github.com/gopress/gopress/internal/lifecycle"
 )
@@ -30,12 +29,8 @@ func NewSPAHandler(eng *lifecycle.Engine, distFS fs.FS) *SPAHandler {
 }
 
 func (s *SPAHandler) isAuthenticated(r *http.Request) bool {
-	c, err := r.Cookie(s.engine.Auth.LoggedInCookieName())
-	if err != nil || c.Value == "" {
-		return false
-	}
-	u, _, ok := s.engine.Auth.ValidateAuthCookie(r.Context(), c.Value, "logged_in", time.Now())
-	return ok && u != nil
+	u, _ := authenticateCookie(s.engine, r)
+	return u != nil
 }
 
 // ServeHTTP enforces WordPress cookie authentication, serves static Vite assets,
