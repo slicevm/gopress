@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gopress/gopress/internal/lifecycle"
@@ -81,48 +83,101 @@ func (h *Handler) serveBench(w http.ResponseWriter, r *http.Request) {
 	if path == "" {
 		path = "/wp-json/wp/v2/posts"
 	}
-	n := 25
-	gpRes := runSimpleBench(h.engine.Cfg.SiteURL+path, n)
-	orRes := runSimpleBench(h.engine.Cfg.OracleURL+path, n)
+	n := 40
+	if rawN, err := strconv.Atoi(r.URL.Query().Get("n")); err == nil && rawN >= 5 && rawN <= 500 {
+		n = rawN
+	}
+	conc := 8
+	if rawC, err := strconv.Atoi(r.URL.Query().Get("c")); err == nil && rawC >= 1 && rawC <= 32 {
+		conc = rawC
+	}
+	gpRes := runSimpleBench(h.engine.Cfg.SiteURL+path, n, conc)
+	orRes := runSimpleBench(h.engine.Cfg.OracleURL+path, minBench(n, 20), minBench(conc, 4))
 	writeJSON(w, map[string]any{
-		"path":    path,
-		"samples": n,
-		"gopress": gpRes,
-		"oracle":  orRes,
+		"path":        path,
+		"samples":     n,
+		"concurrency": conc,
+		"gopress":     gpRes,
+		"oracle":      orRes,
 	})
 }
 
-type benchResult struct {
-	OKCount int     `json:"ok_count"`
-	P50Ms   float64 `json:"p50_ms"`
-	P95Ms   float64 `json:"p95_ms"`
-	AvgMs   float64 `json:"avg_ms"`
-	RPS     float64 `json:"rps"`
-	Error   string  `json:"error,omitempty"`
+func minBench(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
-func runSimpleBench(targetURL string, n int) benchResult {
-	client := &http.Client{Timeout: 5 * time.Second}
+type benchResult struct {
+	OKCount  int     `json:"ok_count"`
+	WarmupMs float64 `json:"warmup_ms"`
+	P50Ms    float64 `json:"p50_ms"`
+	P95Ms    float64 `json:"p95_ms"`
+	AvgMs    float64 `json:"avg_ms"`
+	RPS      float64 `json:"rps"`
+	Error    string  `json:"error,omitempty"`
+}
+
+func runSimpleBench(targetURL string, n, concurrency int) benchResult {
+	tr := &http.Transport{
+		MaxIdleConns:        concurrency * 2,
+		MaxIdleConnsPerHost: concurrency * 2,
+		DisableCompression:  true,
+	}
+	client := &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	defer tr.CloseIdleConnections()
+
+	// 1 warm-up request (measured separately as warmup_ms) so steady-state RPS is measured cleanly.
+	w0 := time.Now()
+	var warmupMs float64
+	if wResp, wErr := client.Get(targetURL); wErr == nil {
+		_, _ = io.Copy(io.Discard, wResp.Body)
+		wResp.Body.Close()
+		warmupMs = round2(float64(time.Since(w0).Microseconds()) / 1000.0)
+	}
+
+	var mu sync.Mutex
 	latencies := make([]float64, 0, n)
-	startAll := time.Now()
 	okCount := 0
 	var firstErr string
+
+	jobs := make(chan struct{}, n)
 	for i := 0; i < n; i++ {
-		t0 := time.Now()
-		resp, err := client.Get(targetURL)
-		if err != nil {
-			if firstErr == "" {
-				firstErr = err.Error()
-			}
-			continue
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode < 500 {
-			okCount++
-			latencies = append(latencies, float64(time.Since(t0).Microseconds())/1000.0)
-		}
+		jobs <- struct{}{}
 	}
+	close(jobs)
+
+	startAll := time.Now()
+	var wg sync.WaitGroup
+	for w := 0; w < concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range jobs {
+				t0 := time.Now()
+				resp, err := client.Get(targetURL)
+				if err != nil {
+					mu.Lock()
+					if firstErr == "" {
+						firstErr = err.Error()
+					}
+					mu.Unlock()
+					continue
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode < 500 {
+					lat := float64(time.Since(t0).Microseconds()) / 1000.0
+					mu.Lock()
+					okCount++
+					latencies = append(latencies, lat)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
 	totalSec := time.Since(startAll).Seconds()
 	if len(latencies) == 0 {
 		return benchResult{Error: firstErr}
@@ -133,11 +188,12 @@ func runSimpleBench(targetURL string, n int) benchResult {
 		sum += l
 	}
 	return benchResult{
-		OKCount: okCount,
-		P50Ms:   round2(latencies[len(latencies)/2]),
-		P95Ms:   round2(latencies[int(float64(len(latencies)-1)*0.95)]),
-		AvgMs:   round2(sum / float64(len(latencies))),
-		RPS:     round2(float64(okCount) / totalSec),
+		OKCount:  okCount,
+		WarmupMs: warmupMs,
+		P50Ms:    round2(latencies[len(latencies)/2]),
+		P95Ms:    round2(latencies[int(float64(len(latencies)-1)*0.95)]),
+		AvgMs:    round2(sum / float64(len(latencies))),
+		RPS:      round2(float64(okCount) / totalSec),
 	}
 }
 
@@ -212,6 +268,8 @@ const dashboardHTML = `<!doctype html>
       <button onclick="goRoute('/2026/12/welcome-to-gopress/')">Single Post (ACF+Akismet)</button>
       <button onclick="goRoute('/about/')">About</button>
       <button onclick="goRoute('/contact/')">Contact (CF7)</button>
+      <button onclick="goRoute('/shop/')">WooCommerce Shop</button>
+      <button onclick="goRoute('/wp-json/wc/store/v1/products')">WC Store API</button>
       <button onclick="goRoute('/wp-admin/')">WP Admin</button>
       <button onclick="goRoute('/wp-json/wp/v2/posts')">REST /posts</button>
       <button onclick="goRoute('/feed/')">RSS Feed</button>

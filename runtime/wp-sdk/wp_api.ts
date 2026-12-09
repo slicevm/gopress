@@ -4,7 +4,7 @@
  * cache, cron, shortcode, REST, and capability-guarded HTTP/Mail APIs.
  */
 
-import { PhpArray, PhpContext, PhpExitSignal, deref, isSerialized, phpBool, phpInt, phpMarkByRef, phpSerialize, phpStr } from "../php-rt/context.ts";
+import { PhpArray, PhpContext, PhpExitSignal, deref, isSerialized, phpBool, phpInt, phpMarkByRef, phpSerialize, phpStr, phpUnserialize } from "../php-rt/context.ts";
 import { HostBridge } from "./bridge.ts";
 import { installBlocksAPI } from "./blocks.ts";
 import { installFormattingAPI } from "./formatting.ts";
@@ -424,9 +424,22 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     if (bridge.optionCache.has(k)) {
       const raw = bridge.optionCache.get(k)!;
       if (!isSerialized(raw)) return raw;
+      try {
+        const u = phpUnserialize(raw);
+        if (u.ok) {
+          bridge.decodedOptionCache.set(k, u.value);
+          return u.value instanceof PhpArray ? u.value.clone() : u.value;
+        }
+      } catch {
+        // Fall through to host RPC if complex serialized payload
+      }
     }
+    if (bridge.missingOptionCache.has(k)) return def;
     const res = bridge.callHost("get_option", { name: k, default: null });
-    if (res === null || res === undefined) return def;
+    if (res === null || res === undefined) {
+      bridge.missingOptionCache.add(k);
+      return def;
+    }
     const wrapped = typeof res === "object" ? toPhpRecursive(res) : res;
     bridge.decodedOptionCache.set(k, wrapped);
     return wrapped instanceof PhpArray ? wrapped.clone() : wrapped;
@@ -434,6 +447,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("update_option", (name: string, val: any) => {
     const k = phpStr(name);
     bridge.optionCache.delete(k);
+    bridge.missingOptionCache.delete(k);
     bridge.decodedOptionCache.set(k, val instanceof PhpArray ? val.clone() : val);
     return Boolean(bridge.callHost("update_option", { name: k, value: val instanceof PhpArray ? val.toPlain() : val }));
   });
@@ -448,6 +462,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     );
     if (added) {
       bridge.optionCache.delete(k);
+      bridge.missingOptionCache.delete(k);
       bridge.decodedOptionCache.set(k, val instanceof PhpArray ? val.clone() : val);
     }
     return added;
@@ -456,6 +471,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     const k = phpStr(name);
     bridge.optionCache.delete(k);
     bridge.decodedOptionCache.delete(k);
+    bridge.missingOptionCache.add(k);
     return Boolean(bridge.callHost("delete_option", { name: k }));
   });
   ctx.defineFn("get_site_option", (name: string, def: any = false) => ctx.callFn("get_option", [name, def]));
@@ -702,8 +718,9 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
 
   // Shortcodes, Post Types, Taxonomies & REST Routes
   ctx.defineFn("add_shortcode", (tag: string, cb: any) => {
-    bridge.registerShortcode(phpStr(tag), cb);
-    bridge.callHost("register_shortcode", { tag: phpStr(tag) });
+    const t = phpStr(tag);
+    bridge.registerShortcode(t, cb);
+    bridge.callHostOnce(`sc:${t}`, "register_shortcode", { tag: t });
   });
   ctx.defineFn("shortcode_atts", (pairs: any, atts: any) => {
     const out = new PhpArray();
@@ -779,7 +796,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     };
     const ptMap = ctx.getGlobal("wp_post_types");
     if (ptMap instanceof PhpArray) ptMap.set(n, obj);
-    bridge.callHost("register_post_type", {
+    bridge.callHostOnce(`cpt:${n}`, "register_post_type", {
       name: n,
       label: obj.label,
       public: obj.public,
@@ -806,7 +823,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     };
     const txMap = ctx.getGlobal("wp_taxonomies");
     if (txMap instanceof PhpArray) txMap.set(n, obj);
-    bridge.callHost("register_taxonomy", {
+    bridge.callHostOnce(`tax:${n}`, "register_taxonomy", {
       name: n,
       label: obj.label,
       object_types: types,
@@ -1086,7 +1103,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       const permCb = cfg.has("permission_callback") ? cfg.get("permission_callback") : null;
       const routeArgs = cfg.has("args") ? cfg.get("args") : null;
       const cbId = bridge.registerRestRoute(phpStr(ns), phpStr(route), methods, cfg.get("callback"), permCb, routeArgs);
-      bridge.callHost("register_rest_route", { namespace: phpStr(ns), route: phpStr(route), methods, callback_id: cbId });
+      bridge.callHostOnce(`rest:${phpStr(ns)}:${phpStr(route)}:${methods.join(",")}`, "register_rest_route", { namespace: phpStr(ns), route: phpStr(route), methods, callback_id: cbId });
     }
     return true;
   });

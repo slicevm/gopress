@@ -185,20 +185,23 @@ export function installRewriteAPI(ctx: PhpContext, bridge: HostBridge, state: Re
       const pos = phpStr(after || "bottom").toLowerCase() === "top" ? "top" : "bottom";
       if (pos === "top") this.extra_rules_top.set(rx, q);
       else this.extra_rules.set(rx, q);
-      bridge.callHost("add_rewrite_rule", { regex: rx, query: q, after: pos });
+      bridge.callHostOnce(`rw:${pos}:${rx}:${q}`, "add_rewrite_rule", { regex: rx, query: q, after: pos });
     }
     add_rewrite_tag(tag: string, regex: string, query = ""): void {
-      bridge.callHost("add_rewrite_tag", {
-        tag: phpStr(tag),
-        regex: phpStr(regex),
-        query: phpStr(query),
+      const t = phpStr(tag);
+      const rx = phpStr(regex);
+      const q = phpStr(query);
+      bridge.callHostOnce(`rwtag:${t}:${rx}:${q}`, "add_rewrite_tag", {
+        tag: t,
+        regex: rx,
+        query: q,
       });
     }
     add_endpoint(name: string, places: any, queryVar: any = true): void {
       const nm = phpStr(name);
       const qv = queryVar === true ? nm : queryVar === false ? "" : phpStr(queryVar);
       this.endpoints.push(PhpArray.from([phpInt(places), nm, qv]));
-      bridge.callHost("add_rewrite_endpoint", { name: nm, places: phpInt(places), query_var: qv });
+      bridge.callHostOnce(`rwep:${nm}:${phpInt(places)}:${qv}`, "add_rewrite_endpoint", { name: nm, places: phpInt(places), query_var: qv });
     }
     flush_rules(_hard = true): void {
       bridge.callHost("flush_rewrite_rules", { hard: phpBool(_hard) });

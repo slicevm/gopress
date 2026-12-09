@@ -119,6 +119,7 @@ export class PhpGenerator {
 
 export class PhpArray {
   readonly __isPhpArray = true;
+  _dirty = false;
   private map: Map<PhpKey, any> = new Map();
   private nextInt = 0;
 
@@ -210,6 +211,7 @@ export class PhpArray {
     if (key === null || key === undefined) {
       return this.push(value);
     }
+    this._dirty = true;
     const k = normalizePhpKey(key);
     if (typeof k === "number" && k >= this.nextInt) {
       this.nextInt = k + 1;
@@ -219,6 +221,7 @@ export class PhpArray {
   }
 
   push(...values: any[]): number {
+    this._dirty = true;
     for (const v of values) {
       this.map.set(this.nextInt, v);
       this.nextInt++;
@@ -227,12 +230,28 @@ export class PhpArray {
   }
 
   unset(key: any): void {
+    this._dirty = true;
     this.map.delete(normalizePhpKey(key));
   }
 
   clear(): void {
+    this._dirty = true;
     this.map.clear();
     this.nextInt = 0;
+  }
+
+  snapshotRaw(): { entries: Array<[PhpKey, any]>; nextInt: number } {
+    this._dirty = false;
+    return { entries: Array.from(this.map.entries()), nextInt: this.nextInt };
+  }
+
+  restoreRaw(entries: Array<[PhpKey, any]>, nextInt: number): void {
+    this.map.clear();
+    for (let i = 0; i < entries.length; i++) {
+      this.map.set(entries[i][0], entries[i][1]);
+    }
+    this.nextInt = nextInt;
+    this._dirty = false;
   }
 
   keys(): PhpKey[] {

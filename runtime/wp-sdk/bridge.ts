@@ -52,6 +52,8 @@ export class HostBridge {
   cfg: HostConfig;
   optionCache: Map<string, string> = new Map();
   decodedOptionCache: Map<string, any> = new Map();
+  missingOptionCache: Set<string> = new Set();
+  registeredHostItems: Set<string> = new Set();
   runtimeCache: Map<string, any> = new Map();
   nonPersistentGroups: Set<string> = new Set();
   pendingRedirect: { location: string; status: number; headers: Record<string, string> } | null = null;
@@ -86,10 +88,18 @@ export class HostBridge {
   seedOptions(opts: Record<string, string> | undefined): void {
     this.optionCache.clear();
     this.decodedOptionCache.clear();
+    this.missingOptionCache.clear();
     if (!opts) return;
     for (const [k, v] of Object.entries(opts)) {
       this.optionCache.set(k, v);
     }
+  }
+
+  /** Idempotent host registration RPC — fires at most once per sandbox lifetime. */
+  callHostOnce(dedupKey: string, op: string, params: Record<string, any> = {}): any {
+    if (this.registeredHostItems.has(dedupKey)) return true;
+    this.registeredHostItems.add(dedupKey);
+    return this.callHost(op, params);
   }
 
   /** Synchronous RPC into GoPress Core via SliceVM's native Slice.fetchSync */

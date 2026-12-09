@@ -25,6 +25,11 @@ type hookRoute struct {
 	priority   int
 }
 
+type hookBatch struct {
+	inst        *SliceInstance
+	callbackIDs []string
+}
+
 type prefixedWriter struct {
 	prefix string
 	buf    *bytes.Buffer
@@ -61,6 +66,7 @@ type SandboxManager struct {
 	shortcodeOwner   map[string]*SliceInstance // shortcode tag -> warm owning sandbox
 	restOwner        map[string]*SliceInstance // callbackID -> warm owning sandbox
 	hookByCB         map[string]*SliceInstance // callbackID -> warm owning sandbox
+	hookBatchByCB    map[string]hookBatch      // synthetic batchID -> batched callbacks in one sandbox
 	hooksByTag       map[string][]hookRoute    // tag -> ordered cross-sandbox hooks
 	fnOwner          map[string]*SliceInstance // lowercase PHP fn name -> warm owning sandbox
 	allRemoteFns     []string
@@ -126,6 +132,7 @@ func StartSandboxManager(ctx context.Context, eng *lifecycle.Engine, bundleDir, 
 		shortcodeOwner: make(map[string]*SliceInstance),
 		restOwner:      make(map[string]*SliceInstance),
 		hookByCB:       make(map[string]*SliceInstance),
+		hookBatchByCB:  make(map[string]hookBatch),
 		hooksByTag:     make(map[string][]hookRoute),
 		fnOwner:        make(map[string]*SliceInstance),
 	}
@@ -320,6 +327,7 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 	m.shortcodeOwner = make(map[string]*SliceInstance)
 	m.restOwner = make(map[string]*SliceInstance)
 	m.hookByCB = make(map[string]*SliceInstance)
+	m.hookBatchByCB = make(map[string]hookBatch)
 	m.hooksByTag = make(map[string][]hookRoute)
 	m.fnOwner = make(map[string]*SliceInstance)
 
@@ -333,8 +341,21 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 	}
 	sort.Slice(allInsts, func(i, j int) bool { return allInsts[i].Manifest.Slug < allInsts[j].Manifest.Slug })
 
+	type batchKey struct {
+		tag      string
+		priority int
+	}
+	type hookItem struct {
+		id           string
+		source       string
+		acceptedArgs int
+	}
 	for _, inst := range allInsts {
 		bm := inst.bootManifest
+		// Group engine hooks by (tag, priority) per sandbox so multiple callbacks in the same
+		// plugin/theme at the same priority execute in ONE batched RPC instead of N round-trips!
+		grouped := map[batchKey][]hookItem{}
+		var groupOrder []batchKey
 		for _, h := range bm.Hooks {
 			m.hookByCB[h.ID] = inst
 			if isCrossSandboxHook(h.Tag) {
@@ -346,8 +367,31 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 				hookSet[h.Tag] = true
 			}
 			if shouldRegisterEngineHook(h.Tag) {
-				m.engine.BaseHooks.AddExternalFilter(h.Tag, h.Source, h.ID, h.Priority, h.AcceptedArgs)
+				bk := batchKey{tag: h.Tag, priority: h.Priority}
+				if _, exists := grouped[bk]; !exists {
+					groupOrder = append(groupOrder, bk)
+				}
+				grouped[bk] = append(grouped[bk], hookItem{id: h.ID, source: h.Source, acceptedArgs: h.AcceptedArgs})
 			}
+		}
+		for _, bk := range groupOrder {
+			list := grouped[bk]
+			if len(list) == 1 {
+				h := list[0]
+				m.engine.BaseHooks.AddExternalFilter(bk.tag, h.source, h.id, bk.priority, h.acceptedArgs)
+				continue
+			}
+			ids := make([]string, len(list))
+			maxArgs := 1
+			for i, h := range list {
+				ids[i] = h.id
+				if h.acceptedArgs > maxArgs {
+					maxArgs = h.acceptedArgs
+				}
+			}
+			batchID := fmt.Sprintf("batch:%s:%s:%d", inst.Manifest.Slug, bk.tag, bk.priority)
+			m.hookBatchByCB[batchID] = hookBatch{inst: inst, callbackIDs: ids}
+			m.engine.BaseHooks.AddExternalFilter(bk.tag, list[0].source, batchID, bk.priority, maxArgs)
 		}
 		for _, scTag := range bm.Shortcodes {
 			tag := scTag
@@ -424,7 +468,7 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 			oh := target.otherHooks
 			target.mu.RUnlock()
 			var out map[string]any
-			_ = target.call(ctx, map[string]any{
+			if err := target.call(ctx, map[string]any{
 				"op":                "warm",
 				"rpc_url":           m.hostRPCURL,
 				"site_url":          m.engine.Cfg.SiteURL,
@@ -436,7 +480,10 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 				"remote_classes":    remoteClasses,
 				"remote_shortcodes": remoteShortcodes,
 				"remote_hooks":      oh,
-			}, &out)
+			}, &out); err == nil {
+				target.lastOptionsVer.Store(optsVer)
+				target.lastRoutingVer.Store(newVer)
+			}
 		}()
 	}
 	wg.Wait()

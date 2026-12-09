@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // startMockRESPServer runs a minimal in-process Valkey/Redis RESP2 server for deterministic CI unit tests.
@@ -186,5 +187,54 @@ func TestRESPCacheValkeyProtocolAndPageCache(t *testing.T) {
 	handler.ServeHTTP(w4, httptest.NewRequest(http.MethodGet, "/", nil))
 	if w4.Header().Get("X-GoPress-Cache") != "MISS" || originHits.Load() != 3 {
 		t.Fatalf("expected MISS after PurgeAll, got hdr=%q hits=%d", w4.Header().Get("X-GoPress-Cache"), originHits.Load())
+	}
+}
+
+func TestPageCacheSingleFlightAndEcommerceBypass(t *testing.T) {
+	mem := NewMemoryCache(1024)
+	pc := NewPageCache(mem, 60)
+
+	var renders atomic.Int32
+	origin := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		renders.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		_, _ = fmt.Fprint(w, "<main>Shared SSR</main>")
+	})
+	handler := pc.Middleware(origin)
+
+	// 16 concurrent cold requests to /shop/ must coalesce into 1 origin render via single-flight!
+	const workers = 16
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/shop/", nil))
+			if rec.Code != 200 || rec.Body.String() != "<main>Shared SSR</main>" {
+				t.Errorf("unexpected singleflight response: code=%d body=%q", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	wg.Wait()
+	if renders.Load() != 1 {
+		t.Fatalf("expected single-flight to coalesce 16 concurrent cold misses into 1 render, got %d", renders.Load())
+	}
+
+	// Dynamic e-commerce paths & cart cookies MUST bypass page cache
+	for _, bypassPath := range []string{"/cart/", "/checkout/", "/my-account/", "/wp-json/wc/store/v1/cart", "/shop/?add-to-cart=1"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bypassPath, nil))
+		if rec.Header().Get("X-GoPress-Cache") != "BYPASS" {
+			t.Errorf("expected BYPASS for %s, got %q", bypassPath, rec.Header().Get("X-GoPress-Cache"))
+		}
+	}
+	reqCartCookie := httptest.NewRequest(http.MethodGet, "/shop/", nil)
+	reqCartCookie.AddCookie(&http.Cookie{Name: "woocommerce_items_in_cart", Value: "1"})
+	recCookie := httptest.NewRecorder()
+	handler.ServeHTTP(recCookie, reqCartCookie)
+	if recCookie.Header().Get("X-GoPress-Cache") != "BYPASS" {
+		t.Errorf("expected BYPASS for cart cookie, got %q", recCookie.Header().Get("X-GoPress-Cache"))
 	}
 }

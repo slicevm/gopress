@@ -78,6 +78,7 @@ services:
       - ../reference/plugins/advanced-custom-fields:/var/www/html/wp-content/plugins/advanced-custom-fields:ro
       - ../reference/plugins/redirection:/var/www/html/wp-content/plugins/redirection:ro
       - ../reference/plugins/autodescription:/var/www/html/wp-content/plugins/autodescription:ro
+      - ../reference/plugins/woocommerce:/var/www/html/wp-content/plugins/woocommerce:ro
       - ./mu-plugins/mailpit-smtp.php:/var/www/html/wp-content/mu-plugins/mailpit-smtp.php:ro
 
   wp-seed:
@@ -103,6 +104,7 @@ services:
       - ../reference/plugins/advanced-custom-fields:/var/www/html/wp-content/plugins/advanced-custom-fields:ro
       - ../reference/plugins/redirection:/var/www/html/wp-content/plugins/redirection:ro
       - ../reference/plugins/autodescription:/var/www/html/wp-content/plugins/autodescription:ro
+      - ../reference/plugins/woocommerce:/var/www/html/wp-content/plugins/woocommerce:ro
       - ./seed:/seed:ro
     entrypoint: ["sh", "/seed/init-oracle.sh"]
 

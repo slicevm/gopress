@@ -38,6 +38,8 @@ type SliceInstance struct {
 	totalIsolateUs int64
 	lastFuelUsed   int64
 	totalCalls     atomic.Int64
+	lastOptionsVer atomic.Uint64
+	lastRoutingVer atomic.Uint64
 }
 
 // newKeepAliveClient builds a shared high-throughput loopback HTTP client with persistent TCP sockets.

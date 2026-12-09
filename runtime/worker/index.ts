@@ -71,35 +71,69 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     globalValues: Array<[string, any]>;
     globalKeys: Set<string>;
     objectProps: Array<[any, string, any]>;
-    objectKeys: Map<any, Set<string>>;
+    objectKeys: Array<[any, number, Set<string>]>;
+    trackedArrays: Array<[PhpArray, Array<[any, any]>, number]>;
+    trackedJsArrays: Array<[any[], any[]]>;
     hookLists: Map<string, any[]>;
     callbackIds: Set<string>;
     restRouteIds: Set<string>;
     didActionCounts: Map<string, number>;
   }
   let bootHeap: HeapSnapshot | null = null;
+  let heapDirty = false;
 
-  function cloneValueForSnap(v: any, seenObj: Set<any>, seenArr = new WeakMap<any, any>(), depth = 0): any {
-    if (v === null || v === undefined || typeof v !== "object") return v;
-    if (v === ctx.globals.get("GLOBALS")?.value) return v;
-    if (depth > 16) return v;
-    if (v instanceof PhpArray) {
-      if (seenArr.has(v)) return seenArr.get(v);
-      const c = new PhpArray();
-      seenArr.set(v, c);
-      for (const [k, item] of v.entries()) c.set(k, cloneValueForSnap(item, seenObj, seenArr, depth + 1));
-      return c;
+  function scanReachableIntoSnap(snap: HeapSnapshot, roots: any[], seenObj: Set<any>, seenArr: Set<any>): void {
+    const queue: any[] = [];
+    const enqueue = (v: any) => {
+      if (v === null || v === undefined || (typeof v !== "object" && typeof v !== "function")) return;
+      if (v === ctx.globals.get("GLOBALS")?.value) return;
+      if (v instanceof PhpArray) {
+        if (seenArr.has(v)) return;
+        seenArr.add(v);
+        const raw = v.snapshotRaw();
+        snap.trackedArrays.push([v, raw.entries, raw.nextInt]);
+        for (let i = 0; i < raw.entries.length; i++) enqueue(raw.entries[i][1]);
+        return;
+      }
+      if (Array.isArray(v)) {
+        if (seenArr.has(v)) return;
+        seenArr.add(v);
+        const copy = v.slice();
+        snap.trackedJsArrays.push([v, copy]);
+        for (let i = 0; i < copy.length; i++) enqueue(copy[i]);
+        return;
+      }
+      if (v instanceof Map || v instanceof Set || v instanceof Date || v instanceof RegExp) return;
+      if (seenObj.has(v)) return;
+      if (seenObj.size > 50000) return;
+      seenObj.add(v);
+      queue.push(v);
+    };
+
+    for (const r of roots) enqueue(r);
+
+    const skipFuncProps = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref"]);
+    while (queue.length > 0) {
+      const obj = queue.shift();
+      const isFn = typeof obj === "function";
+      const enumKeys = Object.keys(obj);
+      const keySet = new Set<string>(enumKeys);
+      let hasMutableProps = false;
+      for (const k of Object.getOwnPropertyNames(obj)) {
+        keySet.add(k);
+        if (isFn && skipFuncProps.has(k)) continue;
+        const desc = Object.getOwnPropertyDescriptor(obj, k);
+        if (!desc || !desc.writable || desc.get || desc.set) continue;
+        // Skip static/prototype method functions on classes (immutable at runtime!)
+        if (isFn && typeof desc.value === "function") continue;
+        hasMutableProps = true;
+        snap.objectProps.push([obj, k, desc.value]);
+        enqueue(desc.value);
+      }
+      if (!isFn || hasMutableProps || enumKeys.length > 0) {
+        snap.objectKeys.push([obj, enumKeys.length, keySet]);
+      }
     }
-    if (Array.isArray(v)) {
-      if (seenArr.has(v)) return seenArr.get(v);
-      const out: any[] = [];
-      seenArr.set(v, out);
-      for (const item of v) out.push(cloneValueForSnap(item, seenObj, seenArr, depth + 1));
-      return out;
-    }
-    // Preserve live PHP class instances / functions by reference (their own props are snapshotted separately)
-    seenObj.add(v);
-    return v;
   }
 
   function snapshotBootHeap(): HeapSnapshot {
@@ -107,127 +141,121 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       globalValues: [],
       globalKeys: new Set(ctx.globals.keys()),
       objectProps: [],
-      objectKeys: new Map(),
+      objectKeys: [],
+      trackedArrays: [],
+      trackedJsArrays: [],
       hookLists: new Map(),
       callbackIds: new Set(bridge.callbacksById.keys()),
       restRouteIds: new Set(bridge.restRoutes.keys()),
       didActionCounts: new Map(bridge.didActionCounts),
     };
-    const seen = new Set<any>();
-    const queue: any[] = [];
-    const enqueue = (obj: any) => {
-      if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
-      if (obj instanceof PhpArray || obj instanceof Map || obj instanceof Set || obj instanceof Date || obj instanceof RegExp) return;
-      if (seen.has(obj)) return;
-      if (seen.size > 50000) return;
-      seen.add(obj);
-      queue.push(obj);
-    };
+    const seenObj = new Set<any>();
+    const seenArr = new Set<any>();
+    const roots: any[] = [];
 
     for (const [gName, ref] of ctx.globals.entries()) {
       if (gName === "GLOBALS" || gName === "wpdb") continue;
-      const foundObjs = new Set<any>();
-      snap.globalValues.push([gName, cloneValueForSnap(ref.value, foundObjs)]);
-      for (const o of foundObjs) enqueue(o);
+      snap.globalValues.push([gName, ref.value]);
+      roots.push(ref.value);
     }
     for (const rr of bridge.restRoutes.values()) {
-      if (rr.cb instanceof PhpArray) enqueue(rr.cb.get(0));
-      if (rr.permissionCb instanceof PhpArray) enqueue(rr.permissionCb.get(0));
+      if (rr.cb instanceof PhpArray) roots.push(rr.cb.get(0));
+      if (rr.permissionCb instanceof PhpArray) roots.push(rr.permissionCb.get(0));
     }
-    for (const cls of ctx.classes.values()) enqueue(cls);
+    for (const cls of ctx.classes.values()) roots.push(cls);
     for (const [tag, list] of bridge.hooks.entries()) {
       snap.hookLists.set(tag, list.slice());
       for (const rec of list) {
-        if (rec.cb instanceof PhpArray) enqueue(rec.cb.get(0));
+        if (rec.cb instanceof PhpArray) roots.push(rec.cb.get(0));
       }
     }
-
-    const skipFuncProps = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref"]);
-    while (queue.length > 0) {
-      const obj = queue.shift();
-      const keySet = new Set<string>();
-      for (const k of Object.getOwnPropertyNames(obj)) {
-        keySet.add(k);
-        if (typeof obj === "function" && skipFuncProps.has(k)) continue;
-        const desc = Object.getOwnPropertyDescriptor(obj, k);
-        if (!desc || !desc.writable || desc.get || desc.set) continue;
-        const foundObjs = new Set<any>();
-        snap.objectProps.push([obj, k, cloneValueForSnap(desc.value, foundObjs)]);
-        for (const o of foundObjs) enqueue(o);
-      }
-      snap.objectKeys.set(obj, keySet);
-    }
+    scanReachableIntoSnap(snap, roots, seenObj, seenArr);
     return snap;
   }
 
   /** Snapshots newly created objects (e.g. REST controllers registered during boot-time rest_api_init)
-   *  without overwriting any pre-init objects already captured in snap.objectKeys. */
+   *  without overwriting any pre-init objects already captured in snap. */
   function snapshotExtraObjects(snap: HeapSnapshot, roots: any[]): void {
-    const queue: any[] = [];
-    const seen = new Set<any>(snap.objectKeys.keys());
-    const enqueue = (obj: any) => {
-      if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
-      if (obj instanceof PhpArray || obj instanceof Map || obj instanceof Set || obj instanceof Date || obj instanceof RegExp) return;
-      if (seen.has(obj)) return;
-      if (seen.size > 60000) return;
-      seen.add(obj);
-      queue.push(obj);
-    };
-    for (const r of roots) enqueue(r);
-    const skipFuncProps = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref"]);
-    while (queue.length > 0) {
-      const obj = queue.shift();
-      const keySet = new Set<string>();
-      for (const k of Object.getOwnPropertyNames(obj)) {
-        keySet.add(k);
-        if (typeof obj === "function" && skipFuncProps.has(k)) continue;
-        const desc = Object.getOwnPropertyDescriptor(obj, k);
-        if (!desc || !desc.writable || desc.get || desc.set) continue;
-        const foundObjs = new Set<any>();
-        snap.objectProps.push([obj, k, cloneValueForSnap(desc.value, foundObjs)]);
-        for (const o of foundObjs) enqueue(o);
-      }
-      snap.objectKeys.set(obj, keySet);
-    }
+    const seenObj = new Set<any>();
+    for (let i = 0; i < snap.objectKeys.length; i++) seenObj.add(snap.objectKeys[i][0]);
+    const seenArr = new Set<any>();
+    for (let i = 0; i < snap.trackedArrays.length; i++) seenArr.add(snap.trackedArrays[i][0]);
+    for (let i = 0; i < snap.trackedJsArrays.length; i++) seenArr.add(snap.trackedJsArrays[i][0]);
+    scanReachableIntoSnap(snap, roots, seenObj, seenArr);
   }
 
   function restoreBootHeap(snap: HeapSnapshot): void {
-    const dummy = new Set<any>();
-    for (const k of Array.from(ctx.globals.keys())) {
-      if (!snap.globalKeys.has(k)) ctx.globals.delete(k);
+    // 1. Delete any request-added globals & restore changed boot globals
+    if (ctx.globals.size !== snap.globalKeys.size) {
+      for (const k of Array.from(ctx.globals.keys())) {
+        if (!snap.globalKeys.has(k)) ctx.globals.delete(k);
+      }
     }
-    for (const [gName, val] of snap.globalValues) {
+    for (let i = 0; i < snap.globalValues.length; i++) {
+      const [gName, val] = snap.globalValues[i];
       const ref = ctx.globals.get(gName);
-      if (ref) ref.value = cloneValueForSnap(val, dummy);
+      if (ref && ref.value !== val) ref.value = val;
     }
-    for (const [obj, origKeys] of snap.objectKeys.entries()) {
-      for (const k of Object.getOwnPropertyNames(obj)) {
-        if (!origKeys.has(k)) {
-          const desc = Object.getOwnPropertyDescriptor(obj, k);
-          if (desc && desc.configurable) {
+    // 2. O(changed) restore of mutated PhpArrays (dirty-tracked!)
+    for (let i = 0; i < snap.trackedArrays.length; i++) {
+      const [arr, entries, nextInt] = snap.trackedArrays[i];
+      if (arr._dirty) {
+        arr.restoreRaw(entries, nextInt);
+      }
+    }
+    // 3. Restore mutated JS arrays only if length or element changed
+    for (let i = 0; i < snap.trackedJsArrays.length; i++) {
+      const [arr, copy] = snap.trackedJsArrays[i];
+      let diff = arr.length !== copy.length;
+      if (!diff) {
+        for (let j = 0; j < copy.length; j++) {
+          if (arr[j] !== copy[j]) { diff = true; break; }
+        }
+      }
+      if (diff) {
+        arr.length = copy.length;
+        for (let j = 0; j < copy.length; j++) arr[j] = copy[j];
+      }
+    }
+    // 4. Delete dynamically added properties on tracked objects (O(1) fast-path check!)
+    for (let i = 0; i < snap.objectKeys.length; i++) {
+      const [obj, origEnumCount, origKeys] = snap.objectKeys[i];
+      const curKeys = Object.keys(obj);
+      if (curKeys.length > origEnumCount) {
+        for (let j = 0; j < curKeys.length; j++) {
+          const k = curKeys[j];
+          if (!origKeys.has(k)) {
             try { delete obj[k]; } catch {}
           }
         }
       }
     }
-    for (const [obj, k, val] of snap.objectProps) {
-      obj[k] = cloneValueForSnap(val, dummy);
+    // 5. Restore mutated object properties only when value changed
+    for (let i = 0; i < snap.objectProps.length; i++) {
+      const [obj, k, val] = snap.objectProps[i];
+      if (obj[k] !== val) obj[k] = val;
     }
+    // 6. Restore hooks, callbacks, REST routes & did_action counts
     bridge.hooks.clear();
     for (const [tag, list] of snap.hookLists.entries()) {
       bridge.hooks.set(tag, list.slice());
     }
-    for (const id of Array.from(bridge.callbacksById.keys())) {
-      if (!snap.callbackIds.has(id)) bridge.callbacksById.delete(id);
+    if (bridge.callbacksById.size !== snap.callbackIds.size) {
+      for (const id of Array.from(bridge.callbacksById.keys())) {
+        if (!snap.callbackIds.has(id)) bridge.callbacksById.delete(id);
+      }
     }
-    for (const id of Array.from(bridge.restRoutes.keys())) {
-      if (!snap.restRouteIds.has(id)) bridge.restRoutes.delete(id);
+    if (bridge.restRoutes.size !== snap.restRouteIds.size) {
+      for (const id of Array.from(bridge.restRoutes.keys())) {
+        if (!snap.restRouteIds.has(id)) bridge.restRoutes.delete(id);
+      }
     }
     bridge.didActionCounts.clear();
     for (const [tag, cnt] of snap.didActionCounts.entries()) {
       bridge.didActionCounts.set(tag, cnt);
     }
     bridge.filterStack.length = 0;
+    heapDirty = false;
   }
 
   function syncRemoteBridges(payload: any) {
@@ -307,7 +335,19 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     bridge.cfg.rpcUrl = payload.rpc_url ?? bridge.cfg.rpcUrl;
     bridge.cfg.siteUrl = payload.site_url ?? bridge.cfg.siteUrl;
     bridge.cfg.homeUrl = payload.home_url ?? bridge.cfg.homeUrl;
-    bridge.seedOptions(payload.options ?? {});
+    let bootOpts = payload.options;
+    let bootOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
+    if (!bootOpts && bridge.cfg.rpcUrl) {
+      const meta = bridge.callHost("get_routing_meta", {});
+      if (meta && typeof meta === "object") {
+        bootOpts = meta.options ?? {};
+        if (typeof meta.options_ver === "number") bootOptsVer = meta.options_ver;
+        syncRemoteBridges(meta);
+        if (typeof meta.routing_ver === "number" && meta.routing_ver > 0) lastRoutingVer = meta.routing_ver;
+      }
+    }
+    bridge.seedOptions(bootOpts ?? {});
+    if (bootOptsVer > 0) lastOptionsVer = bootOptsVer;
 
     // 1. Load active plugins in WordPress canonical order
     for (const p of bundle.pluginEntries) {
@@ -412,15 +452,18 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     const incomingReqId = typeof payload.req_id === "string" ? payload.req_id : "";
     const isSameRequest = incomingReqId !== "" && incomingReqId === lastReqId;
     if (!isSameRequest) {
-      if (bootCheckpoint !== null && typeof Slice !== "undefined" && typeof Slice.restore === "function") {
-        Slice.restore(bootCheckpoint);
-      }
-      if (bootHeap !== null) {
-        restoreBootHeap(bootHeap);
+      if (heapDirty) {
+        if (bootCheckpoint !== null && typeof Slice !== "undefined" && typeof Slice.restore === "function") {
+          Slice.restore(bootCheckpoint);
+        }
+        if (bootHeap !== null) {
+          restoreBootHeap(bootHeap);
+        }
       }
       lastReqId = incomingReqId;
       reqFiredActions.clear();
     }
+    heapDirty = true;
     syncRemoteBridges(payload);
     ctx.resetOutput();
     bridge.reqId = incomingReqId;
@@ -438,12 +481,30 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (payload.rpc_url) bridge.cfg.rpcUrl = payload.rpc_url;
     if (payload.site_url) bridge.cfg.siteUrl = payload.site_url;
     if (payload.home_url) bridge.cfg.homeUrl = payload.home_url;
+    const incomingOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
+    const incomingRoutingVer = typeof payload.routing_ver === "number" ? payload.routing_ver : 0;
+    const needOptsPull = incomingOptsVer > 0 && incomingOptsVer !== lastOptionsVer && !payload.options;
+    const needRoutingPull = incomingRoutingVer > 0 && incomingRoutingVer !== lastRoutingVer && !Array.isArray(payload.remote_hooks) && !Array.isArray(payload.remote_shortcodes);
+    if ((needOptsPull || needRoutingPull) && bridge.cfg.rpcUrl) {
+      const meta = bridge.callHost("get_routing_meta", {});
+      if (meta && typeof meta === "object") {
+        if (meta.options) {
+          bridge.seedOptions(meta.options);
+          if (typeof meta.options_ver === "number" && meta.options_ver > 0) lastOptionsVer = meta.options_ver;
+        }
+        syncRemoteBridges(meta);
+        if (typeof meta.routing_ver === "number" && meta.routing_ver > 0) lastRoutingVer = meta.routing_ver;
+      }
+    }
     if (payload.options) {
-      const incomingVer = typeof payload.options_ver === "number" ? payload.options_ver : -1;
+      const incomingVer = incomingOptsVer > 0 ? incomingOptsVer : -1;
       if (incomingVer <= 0 || incomingVer !== lastOptionsVer) {
         bridge.seedOptions(payload.options);
         if (incomingVer > 0) lastOptionsVer = incomingVer;
       }
+    }
+    if (incomingRoutingVer > 0 && (Array.isArray(payload.remote_hooks) || Array.isArray(payload.remote_shortcodes))) {
+      lastRoutingVer = incomingRoutingVer;
     }
 
     state.query = payload.query ?? null;
@@ -590,6 +651,70 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             const res = ctx.callFn(fnName, args);
             const plain = res instanceof PhpArray ? res.toPlain() : res;
             return jsonResponse({ ok: true, value: plain, output: ctx.flushRootOutput() });
+          }
+
+          case "invoke_hook_batch": {
+            resetPerRequest(payload);
+            const hookTag = typeof payload.hook === "string" ? payload.hook : "";
+            const cbIds: string[] = Array.isArray(payload.callback_ids) ? payload.callback_ids : [];
+            const isAction = Boolean(payload.is_action);
+            const baseArgs = Array.isArray(payload.args) ? payload.args : [];
+            let curVal: any = payload.value;
+            let didExit = false;
+            if (isAction && hookTag && !reqFiredActions.has(hookTag)) {
+              reqFiredActions.add(hookTag);
+              bridge.didActionCounts.set(hookTag, (bridge.didActionCounts.get(hookTag) ?? 0) + 1);
+            }
+            const ranIds = new Set<string>();
+            for (const cbId of cbIds) {
+              const rec = bridge.callbacksById.get(cbId);
+              if (!rec) continue;
+              const tag = hookTag || rec.tag;
+              const liveList = bridge.hooks.get(tag) ?? [];
+              let liveRec = liveList.find((r) => r.id === rec.id);
+              if (!liveRec) {
+                const sig = callableSignature(rec.cb);
+                if (sig) liveRec = liveList.find((r) => callableSignature(r.cb) === sig);
+              }
+              if (!liveRec) continue;
+              ranIds.add(liveRec.id);
+              const callArgs = isAction ? baseArgs : [curVal, ...baseArgs];
+              try {
+                const r = ctx.callCallable(liveRec.cb, callArgs.slice(0, Math.max(isAction ? 0 : 1, liveRec.acceptedArgs)));
+                if (!isAction && r !== undefined) curVal = r;
+              } catch (e) {
+                if (e instanceof PhpExitSignal) {
+                  didExit = true;
+                  break;
+                }
+                throw e;
+              }
+              if (bridge.pendingRedirect) break;
+            }
+            if (hookTag === "shutdown" && !reqFiredActions.has("__dyn_shutdown")) {
+              reqFiredActions.add("__dyn_shutdown");
+              const bootIds = bootHeap?.callbackIds;
+              for (const dyn of (bridge.hooks.get("shutdown") ?? []).slice()) {
+                if (ranIds.has(dyn.id) || (bootIds && bootIds.has(dyn.id))) continue;
+                try { ctx.callCallable(dyn.cb, []); } catch {}
+              }
+            }
+            const plain = curVal !== undefined ? (curVal instanceof PhpArray ? curVal.toPlain() : curVal) : payload.value;
+            const outText = ctx.flushRootOutput();
+            const meta = drainResponseMeta();
+            if (didExit) {
+              try { ctx.callFn("do_action", ["shutdown"]); } catch {}
+              const lateMeta = drainResponseMeta();
+              meta.response_headers.push(...lateMeta.response_headers);
+              Object.assign(meta.headers, lateMeta.headers);
+            }
+            return jsonResponse({
+              ok: true,
+              value: plain,
+              output: outText,
+              exited: didExit,
+              ...meta,
+            });
           }
 
           case "invoke_hook": {

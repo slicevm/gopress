@@ -36,7 +36,7 @@ func requireLiveStack(t *testing.T) (gopressURL, oracleURL string) {
 	t.Helper()
 	gopressURL = strings.TrimRight(envOr("GOPRESS_URL", "http://localhost:8080"), "/")
 	oracleURL = strings.TrimRight(envOr("ORACLE_URL", "http://localhost:8081"), "/")
-	c := &http.Client{Timeout: 2 * time.Second}
+	c := &http.Client{Timeout: 10 * time.Second}
 	if _, err := c.Get(gopressURL + "/_gopress/api/status"); err != nil {
 		t.Skipf("GoPress server not running at %s (skipping live parity test): %v", gopressURL, err)
 	}

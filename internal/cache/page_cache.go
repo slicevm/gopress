@@ -5,15 +5,30 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const PageCacheGroup = "page_edge"
+const maxL1Entries = 2048
 
 type cachedHTTPResponse struct {
 	Status      int    `json:"status"`
 	ContentType string `json:"content_type"`
 	Body        string `json:"body"`
+}
+
+type l1PageEntry struct {
+	resp      cachedHTTPResponse
+	bodyBytes []byte
+	expiresAt int64
+}
+
+type inflightRender struct {
+	done chan struct{}
+	resp cachedHTTPResponse
+	ok   bool
 }
 
 // PageCacheStats reports live full-page edge caching telemetry.
@@ -27,11 +42,17 @@ type PageCacheStats struct {
 	Purges     int64  `json:"purges"`
 }
 
-// PageCache wraps an http.Handler with a WordPress-safe full-page & public REST edge cache
-// backed by any ObjectCache (Valkey, Redis, Dragonfly, KeyDB, or Go LRU MemoryCache).
+// PageCache wraps an http.Handler with a two-tier WordPress-safe full-page & public REST edge cache:
+// L1 in-process RAM cache (sub-100us hits, zero TCP) + L2 shared ObjectCache (Valkey/Redis/Go-LRU)
+// + single-flight stampede protection for concurrent cold misses.
 type PageCache struct {
 	store      ObjectCache
 	ttlSeconds int64
+
+	l1Mu     sync.RWMutex
+	l1       map[string]l1PageEntry
+	sfMu     sync.Mutex
+	inflight map[string]*inflightRender
 
 	hits     atomic.Int64
 	misses   atomic.Int64
@@ -44,16 +65,55 @@ func NewPageCache(store ObjectCache, ttlSeconds int64) *PageCache {
 	return &PageCache{
 		store:      store,
 		ttlSeconds: ttlSeconds,
+		l1:         make(map[string]l1PageEntry, 128),
+		inflight:   make(map[string]*inflightRender),
 	}
 }
 
-// PurgeAll flushes every cached public page & REST fragment across the shared ObjectCache.
+// PurgeAll flushes every cached public page & REST fragment across L1 RAM and the shared ObjectCache.
 func (pc *PageCache) PurgeAll() {
-	if pc == nil || pc.store == nil {
+	if pc == nil {
 		return
 	}
-	pc.store.FlushGroup(PageCacheGroup)
+	pc.l1Mu.Lock()
+	pc.l1 = make(map[string]l1PageEntry, 128)
+	pc.l1Mu.Unlock()
+	if pc.store != nil {
+		pc.store.FlushGroup(PageCacheGroup)
+	}
 	pc.purges.Add(1)
+}
+
+func (pc *PageCache) getL1(key string) (l1PageEntry, bool) {
+	pc.l1Mu.RLock()
+	ent, ok := pc.l1[key]
+	pc.l1Mu.RUnlock()
+	if !ok || time.Now().UnixNano() > ent.expiresAt {
+		return l1PageEntry{}, false
+	}
+	return ent, true
+}
+
+func (pc *PageCache) setL1(key string, resp cachedHTTPResponse) {
+	pc.l1Mu.Lock()
+	if len(pc.l1) >= maxL1Entries {
+		// Evict expired entries or reset when full
+		now := time.Now().UnixNano()
+		for k, v := range pc.l1 {
+			if now > v.expiresAt {
+				delete(pc.l1, k)
+			}
+		}
+		if len(pc.l1) >= maxL1Entries {
+			pc.l1 = make(map[string]l1PageEntry, 128)
+		}
+	}
+	pc.l1[key] = l1PageEntry{
+		resp:      resp,
+		bodyBytes: []byte(resp.Body),
+		expiresAt: time.Now().Add(time.Duration(pc.ttlSeconds) * time.Second).UnixNano(),
+	}
+	pc.l1Mu.Unlock()
 }
 
 // Stats returns live edge cache hit/miss/bypass/purge metrics.
@@ -86,8 +146,24 @@ func (pc *PageCache) Middleware(next http.Handler) http.Handler {
 		}
 
 		cacheKey := r.Method + ":" + r.URL.RequestURI()
+		// Tier 1: Sub-100us in-process Go L1 RAM cache (zero TCP/JSON overhead)
+		if ent, ok := pc.getL1(cacheKey); ok {
+			pc.hits.Add(1)
+			if ent.resp.ContentType != "" {
+				w.Header().Set("Content-Type", ent.resp.ContentType)
+			}
+			w.Header().Set("X-GoPress-Cache", "HIT")
+			w.Header().Set("X-GoPress-Cache-Backend", "l1-ram+"+pc.store.Stats().Backend)
+			w.WriteHeader(ent.resp.Status)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(ent.bodyBytes)
+			}
+			return
+		}
+		// Tier 2: Shared Valkey/Redis/LRU ObjectCache
 		if raw, ok := pc.store.Get(cacheKey, PageCacheGroup); ok {
 			if entry, decoded := decodeCachedPage(raw); decoded {
+				pc.setL1(cacheKey, entry)
 				pc.hits.Add(1)
 				if entry.ContentType != "" {
 					w.Header().Set("Content-Type", entry.ContentType)
@@ -101,6 +177,34 @@ func (pc *PageCache) Middleware(next http.Handler) http.Handler {
 				return
 			}
 		}
+
+		// Single-flight stampede guard: if another goroutine is already rendering this exact cacheKey,
+		// wait for its result instead of slamming sandboxes with duplicate concurrent renders!
+		pc.sfMu.Lock()
+		if flight, waiting := pc.inflight[cacheKey]; waiting {
+			pc.sfMu.Unlock()
+			select {
+			case <-flight.done:
+				if flight.ok {
+					pc.hits.Add(1)
+					if flight.resp.ContentType != "" {
+						w.Header().Set("Content-Type", flight.resp.ContentType)
+					}
+					w.Header().Set("X-GoPress-Cache", "HIT")
+					w.Header().Set("X-GoPress-Cache-Backend", "singleflight")
+					w.WriteHeader(flight.resp.Status)
+					if r.Method != http.MethodHead {
+						_, _ = w.Write([]byte(flight.resp.Body))
+					}
+					return
+				}
+			case <-r.Context().Done():
+				return
+			}
+		}
+		flight := &inflightRender{done: make(chan struct{})}
+		pc.inflight[cacheKey] = flight
+		pc.sfMu.Unlock()
 
 		// Cache miss: capture response body & headers
 		rec := &pageCaptureWriter{
@@ -120,8 +224,15 @@ func (pc *PageCache) Middleware(next http.Handler) http.Handler {
 				ContentType: rec.Header().Get("Content-Type"),
 				Body:        rec.buf.String(),
 			}
+			pc.setL1(cacheKey, entry)
 			pc.store.Set(cacheKey, PageCacheGroup, entry, pc.ttlSeconds)
+			flight.resp = entry
+			flight.ok = true
 		}
+		pc.sfMu.Lock()
+		delete(pc.inflight, cacheKey)
+		pc.sfMu.Unlock()
+		close(flight.done)
 	})
 }
 
@@ -140,21 +251,28 @@ func isCacheableRequest(r *http.Request) bool {
 		strings.HasPrefix(p, "/wp-cron.php") ||
 		strings.HasPrefix(p, "/_gopress") ||
 		strings.HasPrefix(p, "/wp-json/gopress/") ||
+		strings.HasPrefix(p, "/wp-json/wc/store/v1/cart") ||
+		strings.HasPrefix(p, "/wp-json/wc/store/v1/checkout") ||
+		strings.HasPrefix(p, "/cart") ||
+		strings.HasPrefix(p, "/checkout") ||
+		strings.HasPrefix(p, "/my-account") ||
 		strings.HasPrefix(p, "/wp-content/") ||
 		strings.HasPrefix(p, "/wp-includes/") {
 		return false
 	}
 	q := r.URL.Query()
-	if q.Get("preview") == "true" || q.Get("nocache") == "1" {
+	if q.Get("preview") == "true" || q.Get("nocache") == "1" || q.Has("wc-ajax") || q.Has("add-to-cart") {
 		return false
 	}
-	// Never cache any request carrying WordPress auth/comment cookies
+	// Never cache any request carrying WordPress auth/comment or dynamic e-commerce session cookies
 	for _, c := range r.Cookies() {
 		name := strings.ToLower(c.Name)
 		if strings.HasPrefix(name, "wordpress_logged_in_") ||
 			strings.HasPrefix(name, "wordpress_sec_") ||
 			strings.HasPrefix(name, "wp-postpass_") ||
-			strings.HasPrefix(name, "comment_author_") {
+			strings.HasPrefix(name, "comment_author_") ||
+			strings.HasPrefix(name, "wp_woocommerce_session_") ||
+			name == "woocommerce_items_in_cart" {
 			return false
 		}
 	}

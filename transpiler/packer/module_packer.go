@@ -64,7 +64,56 @@ func DefaultOCapForModule(kind string, fileCount int) ModuleOCap {
 	}
 }
 
-// BuildPluginModule transpiles ONE WordPress plugin into its own clean TypeScript source tree
+// chunkedModWriter merges transpiled PHP files into ~2 MB TypeScript chunk files so SliceVM
+// avoids writing a ~110 KB BOACAS_PRECOMP snapshot header per tiny PHP file (~8x-10x smaller .cas!).
+type chunkedModWriter struct {
+	modsDir       string
+	maxChunkBytes int
+	chunkIdx      int
+	curBuf        strings.Builder
+	imports       []string
+	registrations []string
+}
+
+func newChunkedModWriter(tsDir string) *chunkedModWriter {
+	return &chunkedModWriter{
+		modsDir:       filepath.Join(tsDir, "mods"),
+		maxChunkBytes: 2 << 20, // 2 MB TS per chunk
+	}
+}
+
+func (cw *chunkedModWriter) add(stmt string) error {
+	if cw.curBuf.Len() > 0 && cw.curBuf.Len()+len(stmt) > cw.maxChunkBytes {
+		if err := cw.flush(); err != nil {
+			return err
+		}
+	}
+	cw.curBuf.WriteString(stmt)
+	return nil
+}
+
+func (cw *chunkedModWriter) flush() error {
+	if cw.curBuf.Len() == 0 {
+		return nil
+	}
+	cw.chunkIdx++
+	fileName := fmt.Sprintf("chunk_%03d.ts", cw.chunkIdx)
+	var out strings.Builder
+	out.WriteString(codegen.RuntimeImportLine("../runtime/php-rt/context.ts"))
+	out.WriteString("\nexport function register($ctx: PhpContext): void {\n")
+	out.WriteString(cw.curBuf.String())
+	out.WriteString("}\n")
+	if err := os.WriteFile(filepath.Join(cw.modsDir, fileName), []byte(out.String()), 0o644); err != nil {
+		return err
+	}
+	alias := fmt.Sprintf("chunk_%03d", cw.chunkIdx)
+	cw.imports = append(cw.imports, fmt.Sprintf(`import { register as %s } from "./mods/%s";`, alias, fileName))
+	cw.registrations = append(cw.registrations, fmt.Sprintf("    %s(ctx);", alias))
+	cw.curBuf.Reset()
+	return nil
+}
+
+// BuildPluginModule transpiles ONE WordPress plugin into chunked TypeScript modules
 // (`<bundleDir>/plugins/<slug>/ts/`) AND standalone Zero-Stat BLAKE3 archive (`plugin.cas`),
 // plus `manifest.json` and `report.json`.
 func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl PluginSpec, sliceBin string) (*ModuleManifest, *report.BundleReport, error) {
@@ -108,36 +157,22 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 		return nil, nil, fmt.Errorf("module packer: parse plugin %s: %w", pl.Slug, err)
 	}
 
+	byRefFns, byRefMethods := codegen.CollectByRefTargets(dump.Files)
 	var allReports []report.FileReport
-	var imports, registrations []string
-	for i, f := range dump.Files {
-		idx := i + 1
+	cw := newChunkedModWriter(tsDir)
+	for _, f := range dump.Files {
 		vfsPath := filepath.ToSlash(filepath.Join(vfsPrefix, f.Path))
-		// Preserve readable source structure under ts/mods/<relative>.ts!
-		cleanRel := strings.TrimSuffix(filepath.ToSlash(f.Path), ".php") + ".ts"
-		cleanRel = strings.TrimLeft(cleanRel, "/")
-		modRel := filepath.ToSlash(filepath.Join("mods", cleanRel))
-		dstFile := filepath.Join(tsDir, filepath.FromSlash(modRel))
-		if err := os.MkdirAll(filepath.Dir(dstFile), 0o755); err != nil {
-			return nil, nil, err
-		}
-
-		// Compute relative import path from dstFile back to ts/runtime/php-rt/context.ts
-		relCtx, _ := filepath.Rel(filepath.Dir(dstFile), filepath.Join(tsDir, "runtime", "php-rt", "context.ts"))
-		relCtx = filepath.ToSlash(relCtx)
-		if !strings.HasPrefix(relCtx, ".") {
-			relCtx = "./" + relCtx
-		}
-
-		tsCode, frep := codegen.EmitFile(f, vfsPath, relCtx)
-		if err := os.WriteFile(dstFile, []byte(tsCode), 0o644); err != nil {
+		stmt, frep := codegen.EmitModuleStmtWithByRef(f, vfsPath, byRefFns, byRefMethods)
+		if err := cw.add(stmt); err != nil {
 			return nil, nil, err
 		}
 		allReports = append(allReports, frep)
-		fnAlias := fmt.Sprintf("reg_%04d", idx)
-		imports = append(imports, fmt.Sprintf(`import { register as %s } from "./%s";`, fnAlias, modRel))
-		registrations = append(registrations, fmt.Sprintf("    %s(ctx);", fnAlias))
 	}
+	if err := cw.flush(); err != nil {
+		return nil, nil, err
+	}
+	imports := cw.imports
+	registrations := cw.registrations
 
 	// Write standalone plugin SliceVM worker entrypoint (ts/index.ts)
 	var entry strings.Builder
@@ -229,7 +264,7 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 
 	parser := astbridge.NewNikicParser(repoRoot)
 	var allReports []report.FileReport
-	var imports, registrations []string
+	cw := newChunkedModWriter(tsDir)
 	modIdx := 0
 
 	emitTheme := func(th ThemeSpec) (string, error) {
@@ -237,29 +272,15 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 		if err != nil {
 			return "", err
 		}
+		byRefFns, byRefMethods := codegen.CollectByRefTargets(dump.Files)
 		for _, f := range dump.Files {
 			modIdx++
 			vfsPath := filepath.ToSlash(filepath.Join("themes", th.Slug, f.Path))
-			cleanRel := strings.TrimSuffix(filepath.ToSlash(f.Path), ".php") + ".ts"
-			cleanRel = strings.TrimLeft(cleanRel, "/")
-			modRel := filepath.ToSlash(filepath.Join("mods", th.Slug, cleanRel))
-			dstFile := filepath.Join(tsDir, filepath.FromSlash(modRel))
-			if err := os.MkdirAll(filepath.Dir(dstFile), 0o755); err != nil {
-				return "", err
-			}
-			relCtx, _ := filepath.Rel(filepath.Dir(dstFile), filepath.Join(tsDir, "runtime", "php-rt", "context.ts"))
-			relCtx = filepath.ToSlash(relCtx)
-			if !strings.HasPrefix(relCtx, ".") {
-				relCtx = "./" + relCtx
-			}
-			tsCode, frep := codegen.EmitFile(f, vfsPath, relCtx)
-			if err := os.WriteFile(dstFile, []byte(tsCode), 0o644); err != nil {
+			stmt, frep := codegen.EmitModuleStmtWithByRef(f, vfsPath, byRefFns, byRefMethods)
+			if err := cw.add(stmt); err != nil {
 				return "", err
 			}
 			allReports = append(allReports, frep)
-			fnAlias := fmt.Sprintf("reg_%04d", modIdx)
-			imports = append(imports, fmt.Sprintf(`import { register as %s } from "./%s";`, fnAlias, modRel))
-			registrations = append(registrations, fmt.Sprintf("    %s(ctx);", fnAlias))
 		}
 		if _, err := os.Stat(filepath.Join(th.Source, "functions.php")); err == nil {
 			return fmt.Sprintf("themes/%s/functions.php", th.Slug), nil
@@ -278,6 +299,11 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 			return nil, nil, fmt.Errorf("module packer: parent theme %s: %w", parent.Slug, err)
 		}
 	}
+	if err := cw.flush(); err != nil {
+		return nil, nil, err
+	}
+	imports := cw.imports
+	registrations := cw.registrations
 
 	var entry strings.Builder
 	fmt.Fprintf(&entry, "/* Auto-generated GoPress Standalone Theme Sandbox: %s */\n", theme.Slug)

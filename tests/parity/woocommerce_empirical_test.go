@@ -90,6 +90,13 @@ func TestWooCommercePhaseBEmpirical(t *testing.T) {
 
 	tsDir := os.Getenv("GOPRESS_WC_TS_DIR")
 	if tsDir == "" {
+		if repoBundles, err := filepath.Abs(filepath.Join("..", "..", "bundles", "plugins", "woocommerce", "ts")); err == nil {
+			if _, statErr := os.Stat(filepath.Join(repoBundles, "index.ts")); statErr == nil {
+				tsDir = repoBundles
+			}
+		}
+	}
+	if tsDir == "" {
 		tsDir = `C:\Users\shlom\.gemini\antigravity\brain\66c59948-2ec5-4e15-9046-b549b0122f68\scratch\wc_bundle\plugins\woocommerce\ts`
 	}
 	entryPath := filepath.Join(tsDir, "index.ts")
@@ -104,9 +111,9 @@ func TestWooCommercePhaseBEmpirical(t *testing.T) {
 	var imports, regs []string
 	for _, l := range lines {
 		trim := strings.TrimSpace(l)
-		if strings.HasPrefix(trim, `import { register as reg_`) {
+		if strings.HasPrefix(trim, `import { register as reg_`) || strings.HasPrefix(trim, `import { register as chunk_`) {
 			imports = append(imports, trim)
-		} else if strings.HasPrefix(trim, "reg_") && strings.HasSuffix(trim, "(ctx);") {
+		} else if (strings.HasPrefix(trim, "reg_") || strings.HasPrefix(trim, "chunk_")) && strings.HasSuffix(trim, "(ctx);") {
 			regs = append(regs, "  "+trim)
 		}
 	}
@@ -327,6 +334,13 @@ func TestWooCommercePhaseDHTTPStorefrontAndCheckout(t *testing.T) {
 		t.Skip("set GOPRESS_WC_EMPIRICAL=1 to run live WooCommerce 11.3.1 HTTP storefront + checkout suite")
 	}
 	bundleDir := os.Getenv("GOPRESS_WC_BUNDLE_DIR")
+	if bundleDir == "" {
+		if repoBundles, err := filepath.Abs(filepath.Join("..", "..", "bundles")); err == nil {
+			if _, statErr := os.Stat(filepath.Join(repoBundles, "plugins", "woocommerce", "plugin.cas")); statErr == nil {
+				bundleDir = repoBundles
+			}
+		}
+	}
 	if bundleDir == "" {
 		bundleDir = `C:\Users\shlom\.gemini\antigravity\brain\66c59948-2ec5-4e15-9046-b549b0122f68\scratch\wc_bundle`
 	}

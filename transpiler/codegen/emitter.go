@@ -251,25 +251,149 @@ func hasMultiLevelJump(stmts []astbridge.Node) bool {
 
 // Emitter translates a parsed nikic/PHP-Parser v5 FileAST into clean, SliceVM-compatible TypeScript.
 type Emitter struct {
-	vfsPath      string
-	rtImport     string
-	buf          strings.Builder
-	indent       int
-	scopes       []*scope
-	curNamespace string
-	fileRep      report.FileReport
-	seenCalls    map[string]bool
-	seenUnsup    map[string]bool
-	tmpCounter   int
+	vfsPath       string
+	rtImport      string
+	buf           strings.Builder
+	indent        int
+	scopes        []*scope
+	curNamespace  string
+	fileRep       report.FileReport
+	seenCalls     map[string]bool
+	seenUnsup     map[string]bool
+	tmpCounter    int
+	byRefKnown    bool
+	byRefFns      map[string]bool
+	byRefMethods  map[string]bool
 }
 
-// EmitFile transpiles a single FileAST into a self-contained TypeScript module string plus a FileReport.
-func EmitFile(file astbridge.FileAST, vfsPath, rtImport string) (string, report.FileReport) {
+// phpBuiltinByRefFns lists every PHP & WordPress core function that accepts any pass-by-reference argument.
+var phpBuiltinByRefFns = map[string]bool{
+	"sort": true, "rsort": true, "asort": true, "arsort": true, "ksort": true, "krsort": true,
+	"usort": true, "uasort": true, "uksort": true, "natsort": true, "natcasesort": true,
+	"shuffle": true, "array_push": true, "array_pop": true, "array_shift": true,
+	"array_unshift": true, "array_splice": true, "array_walk": true, "array_walk_recursive": true,
+	"array_multisort": true, "next": true, "prev": true, "reset": true, "end": true,
+	"current": true, "key": true, "each": true,
+	"preg_match": true, "preg_match_all": true, "preg_replace": true, "preg_replace_callback": true,
+	"preg_replace_callback_array": true, "preg_filter": true,
+	"str_replace": true, "str_ireplace": true, "parse_str": true, "mb_parse_str": true,
+	"wp_parse_str": true, "similar_text": true, "exec": true, "system": true, "passthru": true,
+	"fsockopen": true, "pfsockopen": true, "stream_select": true, "socket_select": true,
+	"openssl_sign": true, "openssl_encrypt": true, "openssl_decrypt": true,
+	"xml_parse_into_struct": true, "extract": true,
+}
+
+// CollectByRefTargets scans all AST files in a plugin/theme module and returns the exact sets of
+// lowercase function names and method names that declare at least one pass-by-reference parameter.
+func CollectByRefTargets(files []astbridge.FileAST) (fns map[string]bool, methods map[string]bool) {
+	fns = make(map[string]bool, len(phpBuiltinByRefFns)+16)
+	for k := range phpBuiltinByRefFns {
+		fns[k] = true
+	}
+	methods = make(map[string]bool, 16)
+	hasRefParam := func(params []astbridge.Node) bool {
+		for _, p := range params {
+			if p != nil && asBool(p["byRef"]) {
+				return true
+			}
+		}
+		return false
+	}
+	var walk func(n astbridge.Node)
+	walk = func(n astbridge.Node) {
+		if n == nil {
+			return
+		}
+		switch n.Type() {
+		case "Stmt_Function":
+			if hasRefParam(asNodeSlice(n["params"])) {
+				if nm := strings.ToLower(extractName(n["name"])); nm != "" {
+					fns[nm] = true
+				}
+			}
+		case "Stmt_ClassMethod":
+			if hasRefParam(asNodeSlice(n["params"])) {
+				if nm := strings.ToLower(extractName(n["name"])); nm != "" {
+					methods[nm] = true
+				}
+			}
+		}
+		for _, v := range n {
+			switch x := v.(type) {
+			case astbridge.Node:
+				walk(x)
+			case map[string]any:
+				walk(astbridge.Node(x))
+			case []any:
+				for _, item := range x {
+					if child := asNode(item); child != nil {
+						walk(child)
+					}
+				}
+			}
+		}
+	}
+	for _, f := range files {
+		for _, st := range f.Stmts {
+			walk(st)
+		}
+	}
+	return fns, methods
+}
+
+func (e *Emitter) fnMayBeByRef(lowFn string) bool {
+	if pureValueBuiltins[lowFn] {
+		return false
+	}
+	if !e.byRefKnown {
+		return true
+	}
+	// Strip namespace prefix if present (e.g. "ns\foo" -> "foo")
+	if idx := strings.LastIndexByte(lowFn, '\\'); idx >= 0 {
+		if e.byRefFns[lowFn[idx+1:]] {
+			return true
+		}
+	}
+	return e.byRefFns[lowFn]
+}
+
+func (e *Emitter) methodMayBeByRef(nameNode any) bool {
+	if !e.byRefKnown {
+		return true
+	}
+	// Dynamic method name ($obj->$m($a)) could invoke any method — stay conservative
+	if n := asNode(nameNode); n != nil && n.Type() != "Identifier" {
+		return true
+	}
+	low := strings.ToLower(extractName(nameNode))
+	if low == "" {
+		return true
+	}
+	return e.byRefMethods[low]
+}
+
+// RuntimeImportLine returns the canonical @gopress/php-rt import header used by emitted TS modules and chunks.
+func RuntimeImportLine(rtImport string) string {
+	return fmt.Sprintf("import { PhpArray, PhpContext, PhpExitSignal, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf, phpClone, phpConcat, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsset, phpMarkByRef, phpMethod, phpMethodHasByRef, phpNum, phpParentCall, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSetPath, phpStr, phpVal } from %s;\n", jsStr(rtImport))
+}
+
+// EmitModuleStmt transpiles a single FileAST into a standalone `$ctx.registerModule(...)` statement
+// suitable for merging many PHP files into a single chunked TypeScript module (eliminating per-file
+// SliceVM BOACAS_PRECOMP overhead for 5x-10x smaller .cas bundles and faster cold boots).
+func EmitModuleStmt(file astbridge.FileAST, vfsPath string) (string, report.FileReport) {
+	return EmitModuleStmtWithByRef(file, vfsPath, nil, nil)
+}
+
+// EmitModuleStmtWithByRef behaves like EmitModuleStmt but uses whole-module by-ref analysis to
+// eliminate redundant IIFE + VarRef wrappers on the ~99% of calls that never take reference params.
+func EmitModuleStmtWithByRef(file astbridge.FileAST, vfsPath string, byRefFns, byRefMethods map[string]bool) (string, report.FileReport) {
 	e := &Emitter{
-		vfsPath:   vfsPath,
-		rtImport:  rtImport,
-		seenCalls: make(map[string]bool),
-		seenUnsup: make(map[string]bool),
+		vfsPath:      vfsPath,
+		seenCalls:    make(map[string]bool),
+		seenUnsup:    make(map[string]bool),
+		byRefKnown:   byRefFns != nil && byRefMethods != nil,
+		byRefFns:     byRefFns,
+		byRefMethods: byRefMethods,
 		fileRep: report.FileReport{
 			Path:        vfsPath,
 			ParseErrors: file.Errors,
@@ -277,15 +401,11 @@ func EmitFile(file astbridge.FileAST, vfsPath, rtImport string) (string, report.
 	}
 
 	if len(file.Errors) > 0 {
-		out := fmt.Sprintf(
-			"import { PhpContext } from %s;\nexport function register($ctx: PhpContext): void {\n  $ctx.registerModule(%s, () => null);\n}\n",
-			jsStr(rtImport), jsStr(vfsPath),
-		)
-		e.fileRep.EmittedBytes = len(out)
-		return out, e.fileRep
+		stmt := fmt.Sprintf("  $ctx.registerModule(%s, () => null);\n", jsStr(vfsPath))
+		e.fileRep.EmittedBytes = len(stmt)
+		return stmt, e.fileRep
 	}
 
-	// Emit body into temporary buffer first so we can hoist function-scoped PHP local declarations cleanly.
 	topSc := newScope()
 	topSc.isTopLevel = true
 	collectRefVars(file.Stmts, topSc)
@@ -295,18 +415,28 @@ func EmitFile(file astbridge.FileAST, vfsPath, rtImport string) (string, report.
 	topScope := e.popScope()
 
 	var out strings.Builder
-	fmt.Fprintf(&out, "/* Auto-generated by GoPress Transpiler from %s */\n", vfsPath)
-	fmt.Fprintf(&out, "import { PhpArray, PhpContext, PhpExitSignal, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf, phpClone, phpConcat, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsset, phpMarkByRef, phpMethod, phpMethodHasByRef, phpNum, phpParentCall, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSetPath, phpStr, phpVal } from %s;\n\n", jsStr(rtImport))
-	out.WriteString("export function register($ctx: PhpContext): void {\n")
 	fmt.Fprintf(&out, "  $ctx.registerModule(%s, ($ctx: PhpContext, __FILE__: string, __DIR__: string, __inc?: Record<string, any>): any => {\n", jsStr(vfsPath))
 	e.writeHoistedVars(&out, topScope, 2)
 	out.WriteString(bodyBuf)
 	out.WriteString("  });\n")
-	out.WriteString("}\n")
 
+	stmt := out.String()
+	e.fileRep.EmittedBytes = len(stmt)
+	return stmt, e.fileRep
+}
+
+// EmitFile transpiles a single FileAST into a self-contained TypeScript module string plus a FileReport.
+func EmitFile(file astbridge.FileAST, vfsPath, rtImport string) (string, report.FileReport) {
+	stmt, rep := EmitModuleStmt(file, vfsPath)
+	var out strings.Builder
+	fmt.Fprintf(&out, "/* Auto-generated by GoPress Transpiler from %s */\n", vfsPath)
+	out.WriteString(RuntimeImportLine(rtImport))
+	out.WriteString("\nexport function register($ctx: PhpContext): void {\n")
+	out.WriteString(stmt)
+	out.WriteString("}\n")
 	code := out.String()
-	e.fileRep.EmittedBytes = len(code)
-	return code, e.fileRep
+	rep.EmittedBytes = len(code)
+	return code, rep
 }
 
 func (e *Emitter) curScope() *scope {

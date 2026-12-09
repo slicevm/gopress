@@ -349,7 +349,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 				}
 			}
 			var args []string
-			if pureValueBuiltins[lowFn] {
+			if !e.fnMayBeByRef(lowFn) {
 				args = e.emitArgs(argNodes)
 			} else {
 				args = e.emitArgsMaybeRef(argNodes, func(i int) string {
@@ -373,7 +373,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		obj := e.emitExpr(asNode(n["var"]))
 		mName := e.emitPropName(n["name"])
 		argNodes := asNodeSlice(n["args"])
-		if hasLvalueArg(argNodes) {
+		if e.methodMayBeByRef(n["name"]) && hasLvalueArg(argNodes) {
 			objTmp := e.nextTmp("obj")
 			args := e.emitArgsMaybeRef(argNodes, func(i int) string {
 				return fmt.Sprintf("phpMethodHasByRef(%s, %s, %d)", objTmp, mName, i)
@@ -395,7 +395,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 			}
 			return fmt.Sprintf("super[%s]?.(%s)", jsStr("__m_"+rawName), strings.Join(args, ", "))
 		}
-		if hasLvalueArg(argNodes) {
+		if e.methodMayBeByRef(n["name"]) && hasLvalueArg(argNodes) {
 			clsTmp := e.nextTmp("cls")
 			args := e.emitArgsMaybeRef(argNodes, func(i int) string {
 				return fmt.Sprintf("phpMethodHasByRef(%s, %s, %d)", clsTmp, mName, i)

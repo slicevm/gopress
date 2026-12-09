@@ -401,8 +401,12 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   };
   const loadDomainFromHost = (domain: string, dir = ""): boolean => {
     const d = phpStr(domain);
+    const dirStr = phpStr(dir);
     const locale = phpStr(ctx.callFn("determine_locale"));
-    const res = bridge.callHost("load_textdomain", { domain: d, dir: phpStr(dir), locale });
+    const dedupKey = `mo:${d}:${dirStr}:${locale}`;
+    if (bridge.registeredHostItems.has(dedupKey)) return textDomains.has(d);
+    bridge.registeredHostItems.add(dedupKey);
+    const res = bridge.callHost("load_textdomain", { domain: d, dir: dirStr, locale });
     if (res && typeof res === "object" && res.entries && typeof res.entries === "object") {
       textDomains.set(d, { ...(textDomains.get(d) ?? {}), ...res.entries });
     }

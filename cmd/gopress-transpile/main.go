@@ -29,7 +29,8 @@ func main() {
 			"contact-form-7=reference/plugins/contact-form-7:wp-contact-form-7.php,"+
 			"advanced-custom-fields=reference/plugins/advanced-custom-fields:acf.php,"+
 			"redirection=reference/plugins/redirection:redirection.php,"+
-			"autodescription=reference/plugins/autodescription:autodescription.php",
+			"autodescription=reference/plugins/autodescription:autodescription.php,"+
+			"woocommerce=reference/plugins/woocommerce:woocommerce.php",
 		"Comma-separated plugin specs: slug=path:entry.php")
 	workDir := flag.String("work", "bundles/ts", "Monolith mode: Output directory for generated TypeScript")
 	outCAS := flag.String("out", "bundles/site.cas", "Monolith mode: Output SliceVM .cas archive path")

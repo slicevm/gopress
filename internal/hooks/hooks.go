@@ -259,7 +259,52 @@ func (r *Registry) execute(ctx context.Context, kind, tag string, value any, arg
 	})
 
 	cur := value
-	for _, e := range entries {
+	canParallel := kind == "action" && (tag == "init" || tag == "wp_enqueue_scripts" || tag == "shutdown") && dispatcher != nil
+	for i := 0; i < len(entries); {
+		// Group entries sharing the exact same priority bucket.
+		j := i + 1
+		if canParallel {
+			for j < len(entries) && entries[j].priority == entries[i].priority {
+				j++
+			}
+		}
+		bucket := entries[i:j]
+		if canParallel && len(bucket) > 1 && allDistinctExternalSources(bucket) {
+			var wg sync.WaitGroup
+			errs := make([]error, len(bucket))
+			for k, ent := range bucket {
+				idx := k
+				e := ent
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					start := time.Now()
+					_, err := dispatcher.InvokeHook(ctx, tag, e.externalID, nil, args)
+					errs[idx] = err
+					if traceOn {
+						r.appendTrace(TraceEvent{
+							Hook:       tag,
+							Kind:       kind,
+							Source:     e.source,
+							Label:      e.id,
+							Priority:   e.priority,
+							DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+						})
+					}
+				}()
+			}
+			wg.Wait()
+			for _, err := range errs {
+				if err != nil {
+					return cur, err
+				}
+			}
+			i = j
+			continue
+		}
+
+		e := entries[i]
+		i++
 		start := time.Now()
 		var err error
 		if e.externalID != "" {
@@ -284,6 +329,17 @@ func (r *Registry) execute(ctx context.Context, kind, tag string, value any, arg
 		}
 	}
 	return cur, nil
+}
+
+func allDistinctExternalSources(bucket []callbackEntry) bool {
+	seen := make(map[string]bool, len(bucket))
+	for _, e := range bucket {
+		if e.externalID == "" || e.source == "" || seen[e.source] {
+			return false
+		}
+		seen[e.source] = true
+	}
+	return true
 }
 
 func (r *Registry) appendTrace(ev TraceEvent) {

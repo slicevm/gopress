@@ -203,6 +203,14 @@ func (s *Store) Update(ctx context.Context, name string, value any) error {
 	if err != nil {
 		return err
 	}
+	// Canonical WordPress short-circuit: skip DB SELECT/UPDATE and version bump when value is unchanged!
+	s.mu.RLock()
+	if cachedRaw, ok := s.cache[name]; ok && cachedRaw == raw {
+		s.mu.RUnlock()
+		return nil
+	}
+	s.mu.RUnlock()
+
 	table := s.wpdb.MustTable("options")
 	row, err := s.wpdb.GetRow(ctx, "SELECT option_id, option_value FROM `"+table+"` WHERE option_name = ? LIMIT 1", name)
 	if err != nil {
@@ -212,7 +220,15 @@ func (s *Store) Update(ctx context.Context, name string, value any) error {
 		_, err = s.Add(ctx, name, value, "yes")
 		return err
 	}
-	oldVal := phpser.MaybeUnserialize(fmt.Sprint(row["option_value"]))
+	oldRaw := fmt.Sprint(row["option_value"])
+	if oldRaw == raw {
+		s.mu.Lock()
+		s.cache[name] = raw
+		delete(s.miss, name)
+		s.mu.Unlock()
+		return nil
+	}
+	oldVal := phpser.MaybeUnserialize(oldRaw)
 	if s.hooks != nil {
 		_ = s.hooks.DoAction(ctx, "update_option", name, oldVal, value)
 	}

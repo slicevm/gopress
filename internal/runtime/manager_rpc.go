@@ -16,16 +16,35 @@ import (
 	"github.com/gopress/gopress/internal/security"
 )
 
-// basePayload builds a minimal hot-path RPC payload reusing the cached immutable Options snapshot.
+// basePayload builds a minimal hot-path RPC payload (always includes options when target is unknown).
 func (m *SandboxManager) basePayload(op string) map[string]any {
-	return map[string]any{
+	return m.basePayloadFor(nil, op)
+}
+
+// basePayloadFor omits the large wp_options JSON map when the target sandbox already has
+// the latest options_ver cached in memory (cutting per-RPC payload from ~50KB to ~300 bytes!).
+func (m *SandboxManager) basePayloadFor(inst *SliceInstance, op string) map[string]any {
+	optsVer := m.engine.Options.Version()
+	p := map[string]any{
 		"op":          op,
 		"rpc_url":     m.hostRPCURL,
 		"site_url":    m.engine.Cfg.SiteURL,
 		"home_url":    m.engine.Cfg.HomeURL,
-		"options":     m.engine.Options.Snapshot(),
-		"options_ver": m.engine.Options.Version(),
+		"options_ver": optsVer,
 		"routing_ver": m.routingVer.Load(),
+	}
+	if inst == nil || inst.lastOptionsVer.Load() != optsVer {
+		p["options"] = m.engine.Options.Snapshot()
+	}
+	return p
+}
+
+func markOptionsSynced(inst *SliceInstance, payload map[string]any) {
+	if inst == nil {
+		return
+	}
+	if v, ok := payload["options_ver"].(uint64); ok && v > 0 {
+		inst.lastOptionsVer.Store(v)
 	}
 }
 
@@ -124,6 +143,29 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch req.Op {
+	case "get_routing_meta":
+		m.mu.RLock()
+		remoteFns := m.allRemoteFns
+		remoteClasses := m.allRemoteClasses
+		remoteShortcodes := m.allShortcodes
+		m.mu.RUnlock()
+		caller.mu.RLock()
+		otherHooks := caller.otherHooks
+		caller.mu.RUnlock()
+		writeJSON(w, lifecycle.HostCallResponse{
+			OK: true,
+			Data: map[string]any{
+				"options":           m.engine.Options.Snapshot(),
+				"options_ver":       m.engine.Options.Version(),
+				"routing_ver":       m.routingVer.Load(),
+				"remote_fns":        remoteFns,
+				"remote_classes":    remoteClasses,
+				"remote_shortcodes": remoteShortcodes,
+				"remote_hooks":      otherHooks,
+			},
+		})
+		return
+
 	case "invoke_remote_shortcode":
 		tag := fmt.Sprint(req.Params["tag"])
 		inner := ""
@@ -191,7 +233,7 @@ func (m *SandboxManager) InvokeRemoteFn(ctx context.Context, fnName string, args
 	if target == nil {
 		return nil, "", fmt.Errorf("remote fn %q not found", fnName)
 	}
-	payload := m.basePayload("invoke_fn")
+	payload := m.basePayloadFor(target, "invoke_fn")
 	payload["fn"] = fnName
 	payload["args"] = args
 	if postID > 0 {
@@ -208,6 +250,7 @@ func (m *SandboxManager) InvokeRemoteFn(ctx context.Context, fnName string, args
 	if err := target.call(ctx, payload, &out); err != nil {
 		return nil, "", err
 	}
+	markOptionsSynced(target, payload)
 	if !out.OK {
 		return nil, "", fmt.Errorf("remote fn %s: %s", fnName, out.Error)
 	}
@@ -278,7 +321,7 @@ func (m *SandboxManager) doRemoteAction(ctx context.Context, tag string, args []
 		if inst == nil {
 			continue
 		}
-		payload := m.basePayload("invoke_hook")
+		payload := m.basePayloadFor(inst, "invoke_hook")
 		cleanup := m.attachRequestContext(ctx, payload)
 		payload["hook"] = tag
 		payload["callback_id"] = hr.callbackID
@@ -292,6 +335,8 @@ func (m *SandboxManager) doRemoteAction(ctx context.Context, tag string, args []
 		}
 		if err := inst.call(ctx, payload, &out); err != nil {
 			log.Printf("[gopress:sandbox] doRemoteAction(%s -> %s:%s) err: %v", tag, hr.moduleSlug, hr.callbackID, err)
+		} else {
+			markOptionsSynced(inst, payload)
 		}
 		cleanup()
 		applySandboxResponseMeta(ctx, out.sandboxResponseMeta, out.Output)
@@ -306,16 +351,28 @@ func (m *SandboxManager) doRemoteAction(ctx context.Context, tag string, args []
 
 func (m *SandboxManager) InvokeHook(ctx context.Context, hookName, callbackID string, value any, args []any) (any, error) {
 	m.mu.RLock()
+	batch, isBatch := m.hookBatchByCB[callbackID]
 	inst := m.hookByCB[callbackID]
 	m.mu.RUnlock()
+	if isBatch {
+		inst = batch.inst
+	}
 	if inst == nil {
 		return value, nil
 	}
-	payload := m.basePayload("invoke_hook")
+	op := "invoke_hook"
+	if isBatch {
+		op = "invoke_hook_batch"
+	}
+	payload := m.basePayloadFor(inst, op)
 	cleanup := m.attachRequestContext(ctx, payload)
 	defer cleanup()
 	payload["hook"] = hookName
-	payload["callback_id"] = callbackID
+	if isBatch {
+		payload["callback_ids"] = batch.callbackIDs
+	} else {
+		payload["callback_id"] = callbackID
+	}
 	payload["is_action"] = value == nil
 	payload["value"] = value
 	payload["args"] = args
@@ -330,6 +387,7 @@ func (m *SandboxManager) InvokeHook(ctx context.Context, hookName, callbackID st
 		log.Printf("[gopress:sandbox] InvokeHook(%s, %s) FAILED: %v", hookName, callbackID, err)
 		return value, err
 	}
+	markOptionsSynced(inst, payload)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, out.Output)
 	if !out.OK {
 		return value, fmt.Errorf("sandbox hook %s: %s", hookName, out.Error)
@@ -356,11 +414,8 @@ func (m *SandboxManager) RenderTemplate(ctx context.Context, req lifecycle.Templ
 		return "", fmt.Errorf("no warm theme sandbox for %q", slug)
 	}
 
-	inst.mu.RLock()
-	otherHooks := inst.otherHooks
-	inst.mu.RUnlock()
-
-	payload := m.basePayload("render_template")
+	curRoutingVer := m.routingVer.Load()
+	payload := m.basePayloadFor(inst, "render_template")
 	cleanup := m.attachRequestContext(ctx, payload)
 	defer cleanup()
 	payload["template_rel"] = req.TemplateRel
@@ -369,15 +424,20 @@ func (m *SandboxManager) RenderTemplate(ctx context.Context, req lifecycle.Templ
 	payload["url"] = req.URL
 	payload["query"] = req.Query
 	payload["user"] = req.User
-	if req.Options != nil {
+	if req.Options != nil && inst.lastOptionsVer.Load() != m.engine.Options.Version() {
 		payload["options"] = req.Options
 	}
 	payload["get"] = req.GetParams
 	payload["post"] = req.PostParams
-	payload["remote_fns"] = remoteFns
-	payload["remote_classes"] = remoteClasses
-	payload["remote_shortcodes"] = remoteShortcodes
-	payload["remote_hooks"] = otherHooks
+	if inst.lastRoutingVer.Load() != curRoutingVer {
+		inst.mu.RLock()
+		otherHooks := inst.otherHooks
+		inst.mu.RUnlock()
+		payload["remote_fns"] = remoteFns
+		payload["remote_classes"] = remoteClasses
+		payload["remote_shortcodes"] = remoteShortcodes
+		payload["remote_hooks"] = otherHooks
+	}
 
 	var out struct {
 		OK    bool   `json:"ok"`
@@ -389,6 +449,8 @@ func (m *SandboxManager) RenderTemplate(ctx context.Context, req lifecycle.Templ
 	if err := inst.call(ctx, payload, &out); err != nil {
 		return "", err
 	}
+	markOptionsSynced(inst, payload)
+	inst.lastRoutingVer.Store(curRoutingVer)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
 	if !out.OK {
 		return "", fmt.Errorf("theme sandbox %s (%s): %s\n%s", slug, req.TemplateRel, out.Error, out.Stack)
@@ -404,18 +466,21 @@ func (m *SandboxManager) InvokeShortcode(ctx context.Context, tag string, atts m
 	if inst == nil {
 		return "", nil
 	}
-	inst.mu.RLock()
-	otherHooks := inst.otherHooks
-	inst.mu.RUnlock()
 
-	payload := m.basePayload("invoke_shortcode")
+	curRoutingVer := m.routingVer.Load()
+	payload := m.basePayloadFor(inst, "invoke_shortcode")
 	cleanup := m.attachRequestContext(ctx, payload)
 	defer cleanup()
 	payload["tag"] = tag
 	payload["atts"] = atts
 	payload["inner"] = inner
-	payload["remote_classes"] = remoteClasses
-	payload["remote_hooks"] = otherHooks
+	if inst.lastRoutingVer.Load() != curRoutingVer {
+		inst.mu.RLock()
+		otherHooks := inst.otherHooks
+		inst.mu.RUnlock()
+		payload["remote_classes"] = remoteClasses
+		payload["remote_hooks"] = otherHooks
+	}
 
 	var out struct {
 		OK    bool   `json:"ok"`
@@ -426,6 +491,8 @@ func (m *SandboxManager) InvokeShortcode(ctx context.Context, tag string, atts m
 	if err := inst.call(ctx, payload, &out); err != nil {
 		return "", err
 	}
+	markOptionsSynced(inst, payload)
+	inst.lastRoutingVer.Store(curRoutingVer)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
 	if !out.OK {
 		return "", fmt.Errorf("shortcode[%s] %s: %s", inst.Manifest.Slug, tag, out.Error)
@@ -440,7 +507,7 @@ func (m *SandboxManager) InvokeREST(ctx context.Context, callbackID string, req 
 	if inst == nil {
 		return &rest.Response{Status: 404, Data: map[string]any{"error": "sandbox rest handler not active"}}, nil
 	}
-	payload := m.basePayload("invoke_rest")
+	payload := m.basePayloadFor(inst, "invoke_rest")
 	cleanup := m.attachRequestContext(ctx, payload)
 	defer cleanup()
 	payload["callback_id"] = callbackID
@@ -456,6 +523,7 @@ func (m *SandboxManager) InvokeREST(ctx context.Context, callbackID string, req 
 	if err := inst.call(ctx, payload, &out); err != nil {
 		return nil, err
 	}
+	markOptionsSynced(inst, payload)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
 	if !out.OK {
 		return &rest.Response{Status: 500, Data: map[string]any{"error": out.Error}}, nil
@@ -499,13 +567,15 @@ func (m *SandboxManager) InvokeAdminNotices(ctx context.Context) (string, error)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			payload := m.basePayload("invoke_admin_notices")
+			payload := m.basePayloadFor(target, "invoke_admin_notices")
 			payload["is_admin"] = true
 			var out struct {
 				OK   bool   `json:"ok"`
 				HTML string `json:"html"`
 			}
-			_ = target.call(ctx, payload, &out)
+			if err := target.call(ctx, payload, &out); err == nil {
+				markOptionsSynced(target, payload)
+			}
 			if out.OK {
 				results[idx] = out.HTML
 			}
@@ -526,14 +596,16 @@ func (m *SandboxManager) InvokeAdminPage(ctx context.Context, pageSlug string) (
 	m.mu.RUnlock()
 
 	for _, inst := range plugins {
-		payload := m.basePayload("invoke_admin_page")
+		payload := m.basePayloadFor(inst, "invoke_admin_page")
 		payload["is_admin"] = true
 		payload["page_slug"] = pageSlug
 		var out struct {
 			OK   bool   `json:"ok"`
 			HTML string `json:"html"`
 		}
-		_ = inst.call(ctx, payload, &out)
+		if err := inst.call(ctx, payload, &out); err == nil {
+			markOptionsSynced(inst, payload)
+		}
 		if out.OK && strings.TrimSpace(out.HTML) != "" {
 			return out.HTML, nil
 		}
@@ -554,7 +626,7 @@ func (m *SandboxManager) InvokeCronHook(ctx context.Context, hookName string, ar
 
 	var firstErr error
 	for _, inst := range plugins {
-		payload := m.basePayload("invoke_cron")
+		payload := m.basePayloadFor(inst, "invoke_cron")
 		payload["is_cron"] = true
 		payload["hook"] = hookName
 		payload["args"] = args
@@ -568,6 +640,7 @@ func (m *SandboxManager) InvokeCronHook(ctx context.Context, hookName string, ar
 			}
 			continue
 		}
+		markOptionsSynced(inst, payload)
 		if !out.OK && firstErr == nil {
 			firstErr = fmt.Errorf("cron[%s] %s: %s", inst.Manifest.Slug, hookName, out.Error)
 		}

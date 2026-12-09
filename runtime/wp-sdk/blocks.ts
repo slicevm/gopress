@@ -148,7 +148,7 @@ export function installBlocksAPI(ctx: PhpContext, bridge: HostBridge, state: Req
       }
     }
     const rec = WP_Block_Type_Registry_RT.get_instance().register(blockName, a);
-    bridge.callHost("register_block_type", { name: blockName, has_callback: Boolean(rec.render_callback) });
+    bridge.callHostOnce(`block:${blockName}`, "register_block_type", { name: blockName, has_callback: Boolean(rec.render_callback) });
     return rec;
   };
 
