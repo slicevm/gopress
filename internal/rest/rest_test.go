@@ -61,4 +61,25 @@ func TestRESTCoreAndPluginRouteRegistration(t *testing.T) {
 	if payload["form_id"] != "42" {
 		t.Fatalf("expected named regex param id=42, got %#v", payload)
 	}
+
+	// 3. PHP PCRE named group (?<slug>...) + multi-Set-Cookie + method merging in discovery
+	err = srv.RegisterRoute("store/v1", `/items/(?<slug>[a-z0-9-]+)`, []string{"GET"}, func(_ context.Context, r *Request) (*Response, error) {
+		return &Response{
+			Status:  200,
+			Headers: map[string]string{"Cart-Token": "tok_abc"},
+			Cookies: []string{"s1=a; Path=/", "s2=b; Path=/"},
+			Data:    map[string]any{"slug": r.Params["slug"]},
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("register PCRE route: %v", err)
+	}
+	_ = srv.RegisterRoute("store/v1", `/items/(?<slug>[a-z0-9-]+)`, []string{"POST"}, func(_ context.Context, r *Request) (*Response, error) {
+		return &Response{Status: 201, Data: map[string]any{"created": r.Params["slug"]}}, nil
+	})
+	w3 := httptest.NewRecorder()
+	srv.ServeREST(ctx, "/store/v1/items/keyboard-01", w3, httptest.NewRequest(http.MethodGet, "/wp-json/store/v1/items/keyboard-01", nil), nil)
+	if w3.Code != 200 || w3.Header().Get("Cart-Token") != "tok_abc" || len(w3.Result().Cookies()) != 2 {
+		t.Fatalf("unexpected PCRE route response: code=%d token=%q cookies=%d body=%s", w3.Code, w3.Header().Get("Cart-Token"), len(w3.Result().Cookies()), w3.Body.String())
+	}
 }

@@ -95,7 +95,10 @@ func main() {
 	}
 
 	// Default: Per-Module Standalone .cas + Saved TypeScript Source Tree
-	absBundleDir := filepath.Join(absRepo, *bundleDir)
+	absBundleDir := *bundleDir
+	if !filepath.IsAbs(absBundleDir) {
+		absBundleDir = filepath.Join(absRepo, absBundleDir)
+	}
 	start := time.Now()
 	fmt.Printf("[gopress-transpile] Modular mode: building isolated .cas + TS bundles in %s\n", absBundleDir)
 
@@ -140,10 +143,14 @@ func main() {
 			man.Slug, man.TSFiles, man.CASBytes/1024, man.OCap.FuelLimit/1_000_000, man.OCap.MemoryMB, time.Since(t0).Milliseconds())
 	}
 
-	// 3. Write aggregate bundles/report.json for X-Ray dashboard parity
+	// 3. Write aggregate report.json for X-Ray dashboard parity
 	agg := report.Build(combinedFiles)
 	rawRep, _ := json.MarshalIndent(agg, "", "  ")
-	_ = os.WriteFile(filepath.Join(absRepo, *repPath), rawRep, 0o644)
+	absRepPath := *repPath
+	if !filepath.IsAbs(absRepPath) {
+		absRepPath = filepath.Join(absRepo, absRepPath)
+	}
+	_ = os.WriteFile(absRepPath, rawRep, 0o644)
 
 	fmt.Printf("[gopress-transpile] ALL MODULES READY in %v (%d/%d clean PHP files, %d KB TS)\n",
 		time.Since(start).Round(time.Millisecond), agg.CleanFiles, agg.TotalFiles, agg.TotalEmittedBytes/1024)

@@ -56,6 +56,9 @@ func (m *SandboxManager) attachRequestContext(ctx context.Context, payload map[s
 	if rc.PostParams != nil {
 		payload["post"] = rc.PostParams
 	}
+	if rc.RawBody != "" {
+		payload["raw_body"] = rc.RawBody
+	}
 	if rc.User != nil {
 		payload["user"] = rc.User
 	}
@@ -324,6 +327,7 @@ func (m *SandboxManager) InvokeHook(ctx context.Context, hookName, callbackID st
 		sandboxResponseMeta
 	}
 	if err := inst.call(ctx, payload, &out); err != nil {
+		log.Printf("[gopress:sandbox] InvokeHook(%s, %s) FAILED: %v", hookName, callbackID, err)
 		return value, err
 	}
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, out.Output)

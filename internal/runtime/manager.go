@@ -25,6 +25,22 @@ type hookRoute struct {
 	priority   int
 }
 
+type prefixedWriter struct {
+	prefix string
+	buf    *bytes.Buffer
+	mu     *sync.Mutex
+}
+
+func (w *prefixedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Write(p)
+	if s := strings.TrimSpace(string(p)); s != "" {
+		log.Printf("%s%s", w.prefix, s)
+	}
+	return len(p), nil
+}
+
 // SandboxManager orchestrates a pool of warm, ready-to-run per-plugin and per-theme SliceVM sandboxes,
 // each backed by its own .cas archive, saved TS source, and least-privilege OCap policy.
 type SandboxManager struct {
@@ -53,15 +69,21 @@ type SandboxManager struct {
 	allShortcodes    []string
 }
 
-// isBootOnlyHook returns true for lifecycle hooks already executed during each sandbox's boot + Slice.checkpoint().
-// Skipping these from per-request Engine.BaseHooks avoids redundant loopback RPCs per HTTP request.
-// Note: "init" and "template_redirect" are NOT boot-only because real WP plugins (e.g. redirectors, routers,
-// canonical handlers) inspect per-request $_SERVER['REQUEST_URI'] and WP_Query on those hooks!
-func isBootOnlyHook(tag string) bool {
+// shouldRegisterEngineHook returns true ONLY for top-level WordPress lifecycle, template,
+// AJAX, and content hooks dispatched by GoPress Core Engine into sandboxes.
+// Internal micro-hooks (option_*, default_option_*, updated_option, gettext, sanitize_*,
+// pre_get_posts, rewrite_rules_array, plugin-internal hooks, etc.) execute natively in-process
+// inside each sandbox's bridge.hooks without reentrant Host-RPC <-> Sandbox bounces.
+func shouldRegisterEngineHook(tag string) bool {
+	if strings.HasPrefix(tag, "wp_ajax_") {
+		return true
+	}
 	switch tag {
-	case "muplugins_loaded", "plugins_loaded", "sanitize_comment_cookies",
-		"setup_theme", "after_setup_theme", "widgets_init",
-		"wp_loaded", "rest_api_init", "parse_request", "send_headers", "admin_init":
+	case "init", "wp_loaded", "template_redirect", "template_include", "shutdown",
+		"wp_head", "wp_footer", "wp_body_open", "wp_enqueue_scripts",
+		"the_content", "the_title", "document_title_parts", "pre_get_document_title",
+		"document_title_separator", "wp_robots", "body_class", "post_class",
+		"admin_menu", "admin_notices", "admin_head":
 		return true
 	}
 	return false
@@ -70,7 +92,7 @@ func isBootOnlyHook(tag string) bool {
 // isCrossSandboxHook returns true for WordPress render/plugin-extension hooks that bridge across sandboxes,
 // filtering out noisy hot-path micro-filters (gettext, option_*, sanitize_*, etc.).
 func isCrossSandboxHook(tag string) bool {
-	if isBootOnlyHook(tag) || tag == "init" {
+	if tag == "init" || tag == "wp_loaded" || tag == "shutdown" {
 		return false
 	}
 	if strings.HasPrefix(tag, "option_") || strings.HasPrefix(tag, "pre_option_") ||
@@ -224,16 +246,21 @@ func (m *SandboxManager) spawnAndBoot(ctx context.Context, man *ModuleManifest) 
 	}
 
 	inst.cmd = buildSliceCmd(context.Background(), m.sliceBin, args...)
-	inst.cmd.Env = append(os.Environ(), "GOPRESS_BRIDGE_ID="+token)
+	inst.cmd.Env = append(os.Environ(), "GOPRESS_BRIDGE_ID="+token, "RUST_MIN_STACK=16777216")
 	var stderrBuf bytes.Buffer
-	inst.cmd.Stderr = &stderrBuf
+	var stderrMu sync.Mutex
+	inst.cmd.Stderr = &prefixedWriter{
+		prefix: "[slice:" + man.Slug + "] ",
+		buf:    &stderrBuf,
+		mu:     &stderrMu,
+	}
 	if err := inst.cmd.Start(); err != nil {
 		m.unmapToken(token)
 		inst.close()
 		return nil, fmt.Errorf("spawn %s: %w", man.Slug, err)
 	}
 
-	deadline := time.Now().Add(25 * time.Second)
+	deadline := time.Now().Add(45 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
 		var out struct {
@@ -315,7 +342,7 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 				})
 				hookSet[h.Tag] = true
 			}
-			if !isBootOnlyHook(h.Tag) {
+			if shouldRegisterEngineHook(h.Tag) {
 				m.engine.BaseHooks.AddExternalFilter(h.Tag, h.Source, h.ID, h.Priority, h.AcceptedArgs)
 			}
 		}
@@ -330,9 +357,11 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 		for _, rr := range bm.RestRoutes {
 			cbID := rr.CallbackID
 			m.restOwner[cbID] = inst
-			_ = m.engine.REST.RegisterRoute(rr.Namespace, rr.Route, rr.Methods, func(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+			if err := m.engine.REST.RegisterRoute(rr.Namespace, rr.Route, rr.Methods, func(ctx context.Context, req *rest.Request) (*rest.Response, error) {
 				return m.InvokeREST(ctx, cbID, req)
-			})
+			}); err != nil {
+				log.Printf("[gopress:sandbox] skip invalid REST route %s/%s: %v", rr.Namespace, rr.Route, err)
+			}
 		}
 		if inst.Manifest.Kind == "plugin" {
 			for _, fn := range bm.ExportedFunctions {

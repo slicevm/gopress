@@ -985,7 +985,9 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       const methods = rawMethods instanceof PhpArray
         ? rawMethods.values().map(phpStr)
         : phpStr(rawMethods).split(",").map((m) => m.trim()).filter(Boolean);
-      const cbId = bridge.registerRestRoute(phpStr(ns), phpStr(route), methods, cfg.get("callback"));
+      const permCb = cfg.has("permission_callback") ? cfg.get("permission_callback") : null;
+      const routeArgs = cfg.has("args") ? cfg.get("args") : null;
+      const cbId = bridge.registerRestRoute(phpStr(ns), phpStr(route), methods, cfg.get("callback"), permCb, routeArgs);
       bridge.callHost("register_rest_route", { namespace: phpStr(ns), route: phpStr(route), methods, callback_id: cbId });
     }
     return true;
@@ -1019,6 +1021,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   });
   ctx.defineFn("wp_send_json", (resp: any, statusCode?: any) => {
     if (statusCode) ctx.responseStatusCode = phpInt(statusCode) || 200;
+    ctx.callFn("header", ["Content-Type: application/json; charset=UTF-8", true]);
     bridge.pendingHeaders["Content-Type"] = "application/json; charset=UTF-8";
     ctx.echo(ctx.callFn("wp_json_encode", [resp]));
     throw new PhpExitSignal(0);

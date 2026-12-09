@@ -1,11 +1,15 @@
 package parity
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +21,8 @@ import (
 	"github.com/gopress/gopress/internal/config"
 	"github.com/gopress/gopress/internal/db"
 	"github.com/gopress/gopress/internal/lifecycle"
+	"github.com/gopress/gopress/internal/query"
+	gpruntime "github.com/gopress/gopress/internal/runtime"
 )
 
 func TestWooCommercePhaseBEmpirical(t *testing.T) {
@@ -311,4 +317,221 @@ try {
 			t.Errorf("missing expected WooCommerce empirical output %q", want)
 		}
 	}
+}
+
+// TestWooCommercePhaseDHTTPStorefrontAndCheckout boots a REAL warm WooCommerce 11.3.1 SliceVM
+// sandbox behind GoPress's live Engine + SandboxManager + MariaDB 11.4 and exercises full
+// multi-request HTTP storefront, Store API, AJAX cart, session cookie persistence, and checkout!
+func TestWooCommercePhaseDHTTPStorefrontAndCheckout(t *testing.T) {
+	if os.Getenv("GOPRESS_WC_EMPIRICAL") != "1" {
+		t.Skip("set GOPRESS_WC_EMPIRICAL=1 to run live WooCommerce 11.3.1 HTTP storefront + checkout suite")
+	}
+	bundleDir := os.Getenv("GOPRESS_WC_BUNDLE_DIR")
+	if bundleDir == "" {
+		bundleDir = `C:\Users\shlom\.gemini\antigravity\brain\66c59948-2ec5-4e15-9046-b549b0122f68\scratch\wc_bundle`
+	}
+	if _, err := os.Stat(filepath.Join(bundleDir, "plugins", "woocommerce", "plugin.cas")); err != nil {
+		t.Skipf("woocommerce plugin.cas not found in %s: %v", bundleDir, err)
+	}
+
+	ctx := context.Background()
+	dsn := "wordpress:wordpress_dev_pass@tcp(127.0.0.1:3307)/wc_phaseb_test?parseTime=false"
+	wpdb, err := db.Open("mysql", dsn, "wp_")
+	if err != nil {
+		t.Fatalf("open mysql: %v", err)
+	}
+	defer wpdb.Close()
+
+	cfg := config.FromEnv()
+	cfg.DBDriver = "mysql"
+	cfg.DBDSN = dsn
+	cfg.MailHost = ""
+
+	eng, err := lifecycle.NewEngine(ctx, cfg, wpdb)
+	if err != nil {
+		t.Fatalf("new engine: %v", err)
+	}
+	// Enable WooCommerce plugin + COD gateway for end-to-end checkout verification
+	_ = eng.Options.Update(ctx, "active_plugins", []any{"woocommerce/woocommerce.php"})
+	_ = eng.Options.Update(ctx, "permalink_structure", "/%postname%/")
+	_ = eng.Options.Update(ctx, "woocommerce_cod_settings", map[string]any{
+		"enabled":      "yes",
+		"title":        "Cash on delivery",
+		"description":  "Pay with cash upon delivery.",
+		"instructions": "Pay with cash upon delivery.",
+	})
+	eng.ReloadSiteState(ctx)
+
+	// Ensure Shop, Cart, and Checkout pages exist and wire WooCommerce's page ID options to them
+	// (preventing stale IDs from earlier test runs from colliding with products or orders).
+	ensurePage := func(slug, title, content string) int64 {
+		if existing, _ := eng.Repo.GetPostByPath(ctx, slug, "page"); existing != nil {
+			return existing.ID
+		}
+		id, _ := eng.Repo.InsertPost(ctx, query.Post{
+			PostAuthor:  1,
+			PostTitle:   title,
+			PostName:    slug,
+			PostContent: content,
+			PostStatus:  "publish",
+			PostType:    "page",
+		})
+		return id
+	}
+	shopPageID := ensurePage("shop", "Shop", `[products cache="false"]`)
+	cartPageID := ensurePage("cart", "Cart", `[woocommerce_cart]`)
+	checkoutPageID := ensurePage("checkout", "Checkout", `[woocommerce_checkout]`)
+	_ = eng.Options.Update(ctx, "woocommerce_shop_page_id", shopPageID)
+	_ = eng.Options.Update(ctx, "woocommerce_cart_page_id", cartPageID)
+	_ = eng.Options.Update(ctx, "woocommerce_checkout_page_id", checkoutPageID)
+	_ = eng.Options.Update(ctx, "woocommerce_myaccount_page_id", 0)
+
+	srv := httptest.NewServer(eng)
+	defer srv.Close()
+	cfg.SiteURL = srv.URL
+	cfg.HomeURL = srv.URL
+	_ = eng.Options.Update(ctx, "siteurl", srv.URL)
+	_ = eng.Options.Update(ctx, "home", srv.URL)
+
+	tBoot := time.Now()
+	mgr, err := gpruntime.StartSandboxManager(ctx, eng, bundleDir, "", cfg.SecretList())
+	if err != nil {
+		t.Fatalf("StartSandboxManager: %v", err)
+	}
+	defer mgr.Close()
+	t.Logf("[D0] Warm WooCommerce SandboxManager online in %v", time.Since(tBoot))
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar, Timeout: 30 * time.Second}
+
+	// 1. Live HTTP Storefront Page: GET /shop/ (renders [products cache="false"] via warm sandbox)
+	resp1, err := client.Get(srv.URL + "/shop/")
+	if err != nil {
+		t.Fatalf("GET /shop/: %v", err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	t.Logf("[D1] GET /shop/ -> status=%d len=%d", resp1.StatusCode, len(body1))
+	if resp1.StatusCode != 200 || !strings.Contains(string(body1), "GoPress Mechanical Keyboard") {
+		t.Fatalf("GET /shop/ expected 200 with product HTML, got status=%d preview=%q", resp1.StatusCode, string(body1[:minInt(len(body1), 400)]))
+	}
+
+	// 2. Live HTTP Store API: GET /wp-json/wc/store/v1/products
+	resp2, err := client.Get(srv.URL + "/wp-json/wc/store/v1/products")
+	if err != nil {
+		t.Fatalf("GET /wp-json/wc/store/v1/products: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	t.Logf("[D2] GET /wp-json/wc/store/v1/products -> status=%d ct=%q", resp2.StatusCode, resp2.Header.Get("Content-Type"))
+	if resp2.StatusCode != 200 || !strings.Contains(string(body2), "GoPress Mechanical Keyboard") {
+		t.Fatalf("GET /wp-json/wc/store/v1/products failed: status=%d body=%s", resp2.StatusCode, string(body2))
+	}
+
+	// 3. Live HTTP Store API Cart: GET /wp-json/wc/store/v1/cart (obtains Nonce + Cart-Token)
+	resp3, err := client.Get(srv.URL + "/wp-json/wc/store/v1/cart")
+	if err != nil {
+		t.Fatalf("GET /wp-json/wc/store/v1/cart: %v", err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	nonce := resp3.Header.Get("Nonce")
+	cartToken := resp3.Header.Get("Cart-Token")
+	t.Logf("[D3] GET /wp-json/wc/store/v1/cart -> status=%d Nonce=%q Cart-Token-len=%d", resp3.StatusCode, nonce, len(cartToken))
+	if resp3.StatusCode != 200 || nonce == "" || len(cartToken) < 50 {
+		t.Fatalf("GET /wp-json/wc/store/v1/cart failed: status=%d nonce=%q tokenLen=%d body=%s", resp3.StatusCode, nonce, len(cartToken), string(body3))
+	}
+
+	// 4. Live HTTP AJAX Add-to-Cart: POST /?wc-ajax=add_to_cart (form body + real Set-Cookie!)
+	form := url.Values{"product_id": {"1"}, "quantity": {"2"}}
+	req4, _ := http.NewRequest(http.MethodPost, srv.URL+"/?wc-ajax=add_to_cart", strings.NewReader(form.Encode()))
+	req4.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req4.Header.Set("X-Requested-With", "XMLHttpRequest")
+	resp4, err := client.Do(req4)
+	if err != nil {
+		t.Fatalf("POST /?wc-ajax=add_to_cart: %v", err)
+	}
+	body4, _ := io.ReadAll(resp4.Body)
+	resp4.Body.Close()
+	cookies4 := strings.Join(resp4.Header.Values("Set-Cookie"), "; ")
+	t.Logf("[D4] POST /?wc-ajax=add_to_cart -> status=%d ct=%q cookies=%d", resp4.StatusCode, resp4.Header.Get("Content-Type"), len(resp4.Header.Values("Set-Cookie")))
+	if resp4.StatusCode != 200 || !strings.Contains(resp4.Header.Get("Content-Type"), "application/json") ||
+		!strings.Contains(string(body4), `"fragments"`) || !strings.Contains(cookies4, "wp_woocommerce_session_") {
+		t.Fatalf("POST /?wc-ajax=add_to_cart failed: status=%d ct=%q cookies=%q body=%s",
+			resp4.StatusCode, resp4.Header.Get("Content-Type"), cookies4, string(body4[:minInt(len(body4), 400)]))
+	}
+
+	// 5. Live HTTP Store API Cart Add Item (JSON POST with Nonce + Cart-Token -> persists wp_woocommerce_sessions on shutdown)
+	addPayload := `{"id":1,"quantity":2}`
+	req5, _ := http.NewRequest(http.MethodPost, srv.URL+"/wp-json/wc/store/v1/cart/add-item", bytes.NewBufferString(addPayload))
+	req5.Header.Set("Content-Type", "application/json")
+	req5.Header.Set("Nonce", nonce)
+	req5.Header.Set("Cart-Token", cartToken)
+	resp5, err := client.Do(req5)
+	if err != nil {
+		t.Fatalf("POST /wp-json/wc/store/v1/cart/add-item: %v", err)
+	}
+	body5, _ := io.ReadAll(resp5.Body)
+	resp5.Body.Close()
+	if ct2 := resp5.Header.Get("Cart-Token"); ct2 != "" {
+		cartToken = ct2
+	}
+	if n2 := resp5.Header.Get("Nonce"); n2 != "" {
+		nonce = n2
+	}
+	t.Logf("[D5] POST /wp-json/wc/store/v1/cart/add-item -> status=%d", resp5.StatusCode)
+	if resp5.StatusCode != 201 || !strings.Contains(string(body5), `"items_count":2`) || !strings.Contains(string(body5), `"29998"`) {
+		t.Fatalf("POST /wp-json/wc/store/v1/cart/add-item failed: status=%d body=%s", resp5.StatusCode, string(body5[:minInt(len(body5), 500)]))
+	}
+
+	// 6. Brand-new HTTP GET /wp-json/wc/store/v1/cart carrying ONLY Cookie Jar + Cart-Token -> verify cross-request DB session persistence!
+	req6, _ := http.NewRequest(http.MethodGet, srv.URL+"/wp-json/wc/store/v1/cart", nil)
+	req6.Header.Set("Cart-Token", cartToken)
+	resp6, err := client.Do(req6)
+	if err != nil {
+		t.Fatalf("GET /wp-json/wc/store/v1/cart (verify): %v", err)
+	}
+	body6, _ := io.ReadAll(resp6.Body)
+	resp6.Body.Close()
+	t.Logf("[D6] GET /wp-json/wc/store/v1/cart (cross-request) -> status=%d", resp6.StatusCode)
+	if resp6.StatusCode != 200 || !strings.Contains(string(body6), `"items_count":2`) || !strings.Contains(string(body6), `"29998"`) {
+		t.Fatalf("cross-request cart reload failed: status=%d body=%s", resp6.StatusCode, string(body6[:minInt(len(body6), 500)]))
+	}
+
+	// 7. Live HTTP Store API Checkout: POST /wp-json/wc/store/v1/checkout (COD payment gateway -> persisted order in MariaDB!)
+	checkoutBody := `{"billing_address":{"first_name":"Grace","last_name":"Hopper","address_1":"101 Compiler Way","city":"Arlington","state":"VA","postcode":"22201","country":"US","email":"grace@gopress.dev","phone":"555-0100"},"shipping_address":{"first_name":"Grace","last_name":"Hopper","address_1":"101 Compiler Way","city":"Arlington","state":"VA","postcode":"22201","country":"US"},"payment_method":"cod"}`
+	req7, _ := http.NewRequest(http.MethodPost, srv.URL+"/wp-json/wc/store/v1/checkout", bytes.NewBufferString(checkoutBody))
+	req7.Header.Set("Content-Type", "application/json")
+	req7.Header.Set("Nonce", nonce)
+	req7.Header.Set("Cart-Token", cartToken)
+	resp7, err := client.Do(req7)
+	if err != nil {
+		t.Fatalf("POST /wp-json/wc/store/v1/checkout: %v", err)
+	}
+	body7, _ := io.ReadAll(resp7.Body)
+	resp7.Body.Close()
+	var chkResp struct {
+		OrderID       int64  `json:"order_id"`
+		PaymentMethod string `json:"payment_method"`
+	}
+	_ = json.Unmarshal(body7, &chkResp)
+	t.Logf("[D7] POST /wp-json/wc/store/v1/checkout -> status=%d order_id=%d payment_method=%q", resp7.StatusCode, chkResp.OrderID, chkResp.PaymentMethod)
+	if resp7.StatusCode != 200 || chkResp.OrderID <= 0 || chkResp.PaymentMethod != "cod" {
+		t.Fatalf("checkout failed: status=%d body=%s", resp7.StatusCode, string(body7[:minInt(len(body7), 500)]))
+	}
+	// Verify order persisted directly in MariaDB
+	rawEmail, _ := wpdb.GetVar(ctx, "SELECT meta_value FROM wp_postmeta WHERE post_id = ? AND meta_key = '_billing_email' LIMIT 1", chkResp.OrderID)
+	rawTotal, _ := wpdb.GetVar(ctx, "SELECT meta_value FROM wp_postmeta WHERE post_id = ? AND meta_key = '_order_total' LIMIT 1", chkResp.OrderID)
+	orderEmail, orderTotal := fmt.Sprint(rawEmail), fmt.Sprint(rawTotal)
+	t.Logf("[D7-DB] MariaDB order #%d verified: email=%q total=%q", chkResp.OrderID, orderEmail, orderTotal)
+	if orderEmail != "grace@gopress.dev" || orderTotal != "299.98" {
+		t.Fatalf("MariaDB order #%d mismatch: email=%q total=%q", chkResp.OrderID, orderEmail, orderTotal)
+	}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

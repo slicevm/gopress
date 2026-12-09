@@ -7,18 +7,61 @@ import { phpFloat, phpInt, phpStr } from "./coercion.ts";
 
 export function formatSprintf(fmt: string, args: any[]): string {
   let idx = 0;
-  return fmt.replace(/%(?:(\d+)\$)?([+-]?\d*(?:\.\d+)?)([%sdufxX])/g, (_m, pos, _pad, spec) => {
+  return fmt.replace(/%(?:(\d+)\$)?([+-]?'?0? ?\d*(?:\.\d+)?)([%sdufFeEgGxXboc])/g, (_m, pos, flags, spec) => {
     if (spec === "%") return "%";
     const i = pos ? Number(pos) - 1 : idx++;
     const v = args[i];
+    const precMatch = /\.(\d+)$/.exec(flags || "");
+    const prec = precMatch ? Number(precMatch[1]) : null;
+    const widthMatch = /([+-]?)('?.|0)?(\d+)(?:\.\d+)?$/.exec(flags || "");
+    const sign = widthMatch?.[1] || "";
+    const padChar = widthMatch?.[2] === "0" ? "0" : (widthMatch?.[2]?.startsWith("'") ? widthMatch[2][1] : " ");
+    const width = widthMatch?.[3] ? Number(widthMatch[3]) : 0;
+    let out: string;
     switch (spec) {
-      case "s": return phpStr(v);
-      case "d": case "u": return String(phpInt(v));
-      case "f": return String(phpFloat(v));
-      case "x": return phpInt(v).toString(16);
-      case "X": return phpInt(v).toString(16).toUpperCase();
-      default: return phpStr(v);
+      case "s": {
+        out = phpStr(v);
+        if (prec !== null) out = out.slice(0, prec);
+        break;
+      }
+      case "d":
+      case "u": {
+        const n = spec === "u" ? (phpInt(v) >>> 0) : phpInt(v);
+        out = String(n);
+        break;
+      }
+      case "f":
+      case "F": {
+        const f = phpFloat(v);
+        out = f.toFixed(prec !== null ? prec : 6);
+        break;
+      }
+      case "e":
+      case "E": {
+        const f = phpFloat(v);
+        out = f.toExponential(prec !== null ? prec : 6);
+        if (spec === "E") out = out.toUpperCase();
+        break;
+      }
+      case "g":
+      case "G": {
+        const f = phpFloat(v);
+        out = prec !== null ? f.toPrecision(Math.max(1, prec)) : String(f);
+        if (spec === "G") out = out.toUpperCase();
+        break;
+      }
+      case "x": out = (phpInt(v) >>> 0).toString(16); break;
+      case "X": out = (phpInt(v) >>> 0).toString(16).toUpperCase(); break;
+      case "b": out = (phpInt(v) >>> 0).toString(2); break;
+      case "o": out = (phpInt(v) >>> 0).toString(8); break;
+      case "c": out = String.fromCharCode(phpInt(v) & 0xff); break;
+      default: out = phpStr(v); break;
     }
+    if (width > out.length) {
+      const pad = padChar.repeat(width - out.length);
+      out = sign === "-" ? out + pad : pad + out;
+    }
+    return out;
   });
 }
 

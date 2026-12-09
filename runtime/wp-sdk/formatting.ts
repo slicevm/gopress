@@ -70,6 +70,49 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   ctx.defineFn("wp_scrub_utf8", (s: any) => phpStr(s));
   ctx.defineFn("wp_check_invalid_utf8", (s: any) => phpStr(s));
   ctx.defineFn("wp_html_split", (s: any) => PhpArray.from(phpStr(s).split(/(<!--[\s\S]*?-->|<[^>]*>)/)));
+  ctx.defineFn("force_balance_tags", (text: any) => {
+    const s = phpStr(text);
+    if (!s.includes("<")) return s;
+    const voidTags = new Set([
+      "area", "base", "basefont", "br", "col", "command", "embed", "frame",
+      "hr", "img", "input", "isindex", "link", "meta", "param", "source", "track", "wbr",
+    ]);
+    const stack: string[] = [];
+    let out = "";
+    const parts = s.split(/(<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<[^>]+>)/);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.startsWith("<!--") || part.startsWith("<![CDATA[") || !part.startsWith("<") || !part.endsWith(">")) {
+        out += part;
+        continue;
+      }
+      const closeMatch = /^<\/\s*([a-zA-Z][a-zA-Z0-9:-]*)\s*>$/.exec(part);
+      if (closeMatch) {
+        const tag = closeMatch[1].toLowerCase();
+        const idx = stack.lastIndexOf(tag);
+        if (idx === -1) continue; // drop unmatched closing tag
+        while (stack.length - 1 > idx) {
+          out += `</${stack.pop()}>`;
+        }
+        stack.pop();
+        out += `</${tag}>`;
+        continue;
+      }
+      const openMatch = /^<\s*([a-zA-Z][a-zA-Z0-9:-]*)(\s[^>]*)?(\/?)>$/.exec(part);
+      if (openMatch) {
+        const tag = openMatch[1].toLowerCase();
+        const selfClosing = openMatch[3] === "/" || voidTags.has(tag);
+        out += part;
+        if (!selfClosing) stack.push(tag);
+        continue;
+      }
+      out += part;
+    }
+    while (stack.length > 0) {
+      out += `</${stack.pop()}>`;
+    }
+    return out;
+  });
   ctx.defineFn("wp_unslash", (v: any) => {
     const d = deref(v);
     if (d instanceof PhpArray) {

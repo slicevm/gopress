@@ -1,8 +1,10 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -434,10 +436,27 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rc.Cookies = flattenCookies(r)
 	rc.GetParams = flattenQuery(r)
 	if (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) &&
-		!strings.HasPrefix(r.URL.Path, "/wp-json/") &&
-		strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/x-www-form-urlencoded") {
-		_ = r.ParseForm()
-		rc.PostParams = flattenPostForm(r)
+		!strings.HasPrefix(r.URL.Path, "/wp-json/") {
+		ct := strings.ToLower(r.Header.Get("Content-Type"))
+		if strings.Contains(ct, "application/x-www-form-urlencoded") {
+			_ = r.ParseForm()
+			rc.PostParams = flattenPostForm(r)
+		} else if strings.Contains(ct, "multipart/form-data") {
+			if err := r.ParseMultipartForm(16 << 20); err == nil && r.MultipartForm != nil {
+				postMap := make(map[string]string, len(r.MultipartForm.Value))
+				for k, vals := range r.MultipartForm.Value {
+					if len(vals) > 0 {
+						postMap[k] = vals[0]
+					}
+				}
+				rc.PostParams = postMap
+			}
+		} else if r.Body != nil {
+			if rawBytes, err := io.ReadAll(io.LimitReader(r.Body, 4<<20)); err == nil {
+				rc.RawBody = string(rawBytes)
+				r.Body = io.NopCloser(bytes.NewReader(rawBytes))
+			}
+		}
 	}
 	rc.User = curUser
 	ctx = WithRequestContext(ctx, rc)
@@ -448,12 +467,13 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rc.IsAjax = true
 	}
 
-	// Stage 2: Request Init hooks (run on frontend/feed requests so redirect/routing plugins execute per-request)
-	if match.Kind == "front" || match.Kind == "feed" {
+	// Stage 2: Request Init hooks (canonical WordPress order on front, feed, rest, and ajax requests)
+	if match.Kind == "front" || match.Kind == "feed" || match.Kind == "rest" || match.Kind == "ajax" {
 		_ = reqHooks.DoAction(ctx, "init")
 		if redir := rc.Redirect(); redir != nil {
 			rc.FlushHeaders(w)
 			writeRedirectResponse(w, redir)
+			_ = reqHooks.DoAction(ctx, "shutdown")
 			e.recordRequestTrace(RequestTrace{
 				Timestamp:  start,
 				Method:     r.Method,
@@ -471,7 +491,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/html; charset=UTF-8")
 			}
 			w.WriteHeader(rc.StatusCode())
-			_, _ = w.Write([]byte(out))
+			_, _ = w.Write([]byte(security.RedactSecrets(out, e.Cfg.SecretList())))
+			_ = reqHooks.DoAction(ctx, "shutdown")
 			return
 		}
 	}
@@ -486,8 +507,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch match.Kind {
 	case "rest":
 		_ = reqHooks.DoAction(ctx, "rest_api_init", e.REST)
-		e.REST.ServeREST(ctx, match.RestRoute, statusCapture, r, curUser)
 		rc.FlushHeaders(statusCapture)
+		e.REST.ServeREST(ctx, match.RestRoute, statusCapture, r, curUser)
 
 	case "login":
 		e.handleLogin(ctx, statusCapture, r)
@@ -636,6 +657,7 @@ func (e *Engine) renderFrontend(
 			Method:      r.Method,
 			URL:         r.URL.RequestURI(),
 			GetParams:   flattenQuery(r),
+			PostParams:  RequestContextFrom(ctx).PostParams,
 		})
 		if err == nil && out != "" {
 			return out, nil

@@ -72,18 +72,30 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     globalKeys: Set<string>;
     objectProps: Array<[any, string, any]>;
     objectKeys: Map<any, Set<string>>;
-    hookCounts: Map<string, number>;
+    hookLists: Map<string, any[]>;
+    callbackIds: Set<string>;
+    didActionCounts: Map<string, number>;
   }
   let bootHeap: HeapSnapshot | null = null;
 
-  function cloneValueForSnap(v: any, seenObj: Set<any>): any {
+  function cloneValueForSnap(v: any, seenObj: Set<any>, seenArr = new WeakMap<any, any>(), depth = 0): any {
     if (v === null || v === undefined || typeof v !== "object") return v;
+    if (v === ctx.globals.get("GLOBALS")?.value) return v;
+    if (depth > 16) return v;
     if (v instanceof PhpArray) {
+      if (seenArr.has(v)) return seenArr.get(v);
       const c = new PhpArray();
-      for (const [k, item] of v.entries()) c.set(k, cloneValueForSnap(item, seenObj));
+      seenArr.set(v, c);
+      for (const [k, item] of v.entries()) c.set(k, cloneValueForSnap(item, seenObj, seenArr, depth + 1));
       return c;
     }
-    if (Array.isArray(v)) return v.map((item) => cloneValueForSnap(item, seenObj));
+    if (Array.isArray(v)) {
+      if (seenArr.has(v)) return seenArr.get(v);
+      const out: any[] = [];
+      seenArr.set(v, out);
+      for (const item of v) out.push(cloneValueForSnap(item, seenObj, seenArr, depth + 1));
+      return out;
+    }
     // Preserve live PHP class instances / functions by reference (their own props are snapshotted separately)
     seenObj.add(v);
     return v;
@@ -95,7 +107,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       globalKeys: new Set(ctx.globals.keys()),
       objectProps: [],
       objectKeys: new Map(),
-      hookCounts: new Map(),
+      hookLists: new Map(),
+      callbackIds: new Set(bridge.callbacksById.keys()),
+      didActionCounts: new Map(bridge.didActionCounts),
     };
     const seen = new Set<any>();
     const queue: any[] = [];
@@ -103,6 +117,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
       if (obj instanceof PhpArray || obj instanceof Map || obj instanceof Set || obj instanceof Date || obj instanceof RegExp) return;
       if (seen.has(obj)) return;
+      if (seen.size > 50000) return;
       seen.add(obj);
       queue.push(obj);
     };
@@ -113,13 +128,17 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       snap.globalValues.push([gName, cloneValueForSnap(ref.value, foundObjs)]);
       for (const o of foundObjs) enqueue(o);
     }
+    for (const rr of bridge.restRoutes.values()) {
+      if (rr.cb instanceof PhpArray) enqueue(rr.cb.get(0));
+      if (rr.permissionCb instanceof PhpArray) enqueue(rr.permissionCb.get(0));
+    }
     for (const cls of ctx.classes.values()) enqueue(cls);
-    for (const list of bridge.hooks.values()) {
+    for (const [tag, list] of bridge.hooks.entries()) {
+      snap.hookLists.set(tag, list.slice());
       for (const rec of list) {
         if (rec.cb instanceof PhpArray) enqueue(rec.cb.get(0));
       }
     }
-    for (const [tag, list] of bridge.hooks.entries()) snap.hookCounts.set(tag, list.length);
 
     const skipFuncProps = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref"]);
     while (queue.length > 0) {
@@ -137,6 +156,37 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       snap.objectKeys.set(obj, keySet);
     }
     return snap;
+  }
+
+  /** Snapshots newly created objects (e.g. REST controllers registered during boot-time rest_api_init)
+   *  without overwriting any pre-init objects already captured in snap.objectKeys. */
+  function snapshotExtraObjects(snap: HeapSnapshot, roots: any[]): void {
+    const queue: any[] = [];
+    const seen = new Set<any>(snap.objectKeys.keys());
+    const enqueue = (obj: any) => {
+      if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
+      if (obj instanceof PhpArray || obj instanceof Map || obj instanceof Set || obj instanceof Date || obj instanceof RegExp) return;
+      if (seen.has(obj)) return;
+      if (seen.size > 60000) return;
+      seen.add(obj);
+      queue.push(obj);
+    };
+    for (const r of roots) enqueue(r);
+    const skipFuncProps = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref"]);
+    while (queue.length > 0) {
+      const obj = queue.shift();
+      const keySet = new Set<string>();
+      for (const k of Object.getOwnPropertyNames(obj)) {
+        keySet.add(k);
+        if (typeof obj === "function" && skipFuncProps.has(k)) continue;
+        const desc = Object.getOwnPropertyDescriptor(obj, k);
+        if (!desc || !desc.writable || desc.get || desc.set) continue;
+        const foundObjs = new Set<any>();
+        snap.objectProps.push([obj, k, cloneValueForSnap(desc.value, foundObjs)]);
+        for (const o of foundObjs) enqueue(o);
+      }
+      snap.objectKeys.set(obj, keySet);
+    }
   }
 
   function restoreBootHeap(snap: HeapSnapshot): void {
@@ -161,11 +211,18 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     for (const [obj, k, val] of snap.objectProps) {
       obj[k] = cloneValueForSnap(val, dummy);
     }
-    for (const [tag, list] of bridge.hooks.entries()) {
-      const origLen = snap.hookCounts.get(tag);
-      if (origLen === undefined) bridge.hooks.delete(tag);
-      else if (list.length > origLen) list.length = origLen;
+    bridge.hooks.clear();
+    for (const [tag, list] of snap.hookLists.entries()) {
+      bridge.hooks.set(tag, list.slice());
     }
+    for (const id of Array.from(bridge.callbacksById.keys())) {
+      if (!snap.callbackIds.has(id)) bridge.callbacksById.delete(id);
+    }
+    bridge.didActionCounts.clear();
+    for (const [tag, cnt] of snap.didActionCounts.entries()) {
+      bridge.didActionCounts.set(tag, cnt);
+    }
+    bridge.filterStack.length = 0;
   }
 
   function syncRemoteBridges(payload: any) {
@@ -279,6 +336,14 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     }
     try { ctx.callFn("do_action", ["setup_theme"]); } catch {}
     try { ctx.callFn("do_action", ["after_setup_theme"]); } catch {}
+
+    // Snapshot clean canonical post-after_setup_theme / pre-init heap BEFORE boot-time manifest
+    // discovery so every incoming HTTP request runs init() with its real $_SERVER/$_COOKIE/$_GET/$_POST
+    // and clean did_action() counts (identical to real WordPress PHP-FPM).
+    const preInitSnap = snapshotBootHeap();
+
+    // Run boot-time init + rest_api_init strictly to harvest the full plugin/theme manifest
+    // (hooks, shortcodes, REST routes, exported functions/classes) for SandboxManager routing.
     try { ctx.callFn("do_action", ["init"]); } catch {}
     try { ctx.callFn("do_action", ["rest_api_init"]); } catch {}
     bridge.pendingRedirect = null;
@@ -286,6 +351,16 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     ctx.responseHeaders.length = 0;
     ctx.responseStatusCode = 200;
     ctx.resetOutput();
+
+    // Preserve all boot-discovered callback IDs (so Go BaseHooks can invoke them) and snapshot
+    // newly created REST controller instances (so per-request caches like has_cart_token reset).
+    preInitSnap.callbackIds = new Set(bridge.callbacksById.keys());
+    const restRoots: any[] = [];
+    for (const rr of bridge.restRoutes.values()) {
+      if (rr.cb instanceof PhpArray) restRoots.push(rr.cb.get(0));
+      if (rr.permissionCb instanceof PhpArray) restRoots.push(rr.permissionCb.get(0));
+    }
+    snapshotExtraObjects(preInitSnap, restRoots);
 
     // Record all PHP functions & classes defined by THIS module so SandboxManager can wire cross-sandbox stubs
     for (const name of ctx.functions.keys()) {
@@ -300,15 +375,31 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     }
     syncRemoteBridges(payload);
 
-    // 3. Snapshot clean post-boot state (Slice checkpoint + shared-nothing JS heap snapshot)
+    // 3. Snapshot clean post-boot state (Slice checkpoint + shared-nothing pre-init JS heap snapshot)
     if (typeof Slice !== "undefined" && typeof Slice.checkpoint === "function") {
       bootCheckpoint = Slice.checkpoint();
     }
-    bootHeap = snapshotBootHeap();
+    bootHeap = preInitSnap;
     booted = true;
   }
 
+  function callableSignature(cb: any): string {
+    if (typeof cb === "string") return "fn:" + cb.toLowerCase();
+    if (cb instanceof PhpArray && cb.length >= 2) {
+      const target = cb.get(0);
+      const method = phpStr(cb.get(1)).toLowerCase();
+      const cls =
+        typeof target === "string"
+          ? target.replace(/^\\+/, "").toLowerCase()
+          : (target?.constructor?.__php_meta?.n || target?.constructor?.name || "").replace(/^\\+/, "").toLowerCase();
+      return `m:${cls}::${method}`;
+    }
+    if (typeof cb === "function" && cb.name) return "cl:" + cb.name;
+    return "";
+  }
+
   let lastReqId = "";
+  const reqFiredActions = new Set<string>();
 
   function resetPerRequest(payload: any) {
     ensureBooted(payload);
@@ -322,6 +413,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         restoreBootHeap(bootHeap);
       }
       lastReqId = incomingReqId;
+      reqFiredActions.clear();
     }
     syncRemoteBridges(payload);
     ctx.resetOutput();
@@ -399,6 +491,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     ctx.setGlobal("_POST", postArr);
     ctx.setGlobal("_COOKIE", cookieArr);
     ctx.setGlobal("_REQUEST", PhpArray.from({ ...(payload.get ?? {}), ...(payload.post ?? {}) }));
+    ctx.rawInputBody = phpStr(payload.raw_body ?? payload.request?.raw_body ?? "");
     const reqUri = typeof payload.url === "string" && payload.url ? payload.url : "/";
     const hostHeader = (payload.headers?.host || bridge.cfg.homeUrl.replace(/^https?:\/\//, "").replace(/\/.*$/, ""));
     const serverMap: Record<string, string> = {
@@ -416,6 +509,12 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (payload.headers && typeof payload.headers === "object") {
       for (const [hk, hv] of Object.entries(payload.headers)) {
         serverMap["HTTP_" + hk.toUpperCase().replace(/-/g, "_")] = phpStr(hv);
+      }
+    }
+    if (payload.request?.headers && typeof payload.request.headers === "object") {
+      for (const [hk, hv] of Object.entries(payload.request.headers)) {
+        const key = "HTTP_" + hk.toUpperCase().replace(/-/g, "_");
+        if (!serverMap[key]) serverMap[key] = phpStr(hv);
       }
     }
     ctx.setGlobal("_SERVER", PhpArray.from(serverMap));
@@ -485,13 +584,33 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             resetPerRequest(payload);
             const rec = bridge.callbacksById.get(payload.callback_id);
             if (!rec) return jsonResponse({ ok: true, value: payload.value, output: "", ...drainResponseMeta() });
+            // Resolve against live request-scoped bridge.hooks so hooks conditionally registered
+            // only during boot-time init (e.g. frontend-only hooks on a REST request) do NOT fire
+            // stale boot instances, while hooks re-registered by this request's init() fire on
+            // the fresh request-scoped object instance!
+            const hookTag = typeof payload.hook === "string" && payload.hook ? payload.hook : rec.tag;
+            const liveList = bridge.hooks.get(hookTag) ?? [];
+            let liveRec = liveList.find((r) => r.id === rec.id);
+            if (!liveRec) {
+              const sig = callableSignature(rec.cb);
+              if (sig) {
+                liveRec = liveList.find((r) => callableSignature(r.cb) === sig);
+              }
+            }
+            if (!liveRec) {
+              return jsonResponse({ ok: true, value: payload.value, output: "", ...drainResponseMeta() });
+            }
+            if (payload.is_action && hookTag && !reqFiredActions.has(hookTag)) {
+              reqFiredActions.add(hookTag);
+              bridge.didActionCounts.set(hookTag, (bridge.didActionCounts.get(hookTag) ?? 0) + 1);
+            }
             const args = payload.is_action
               ? (Array.isArray(payload.args) ? payload.args : [])
               : [payload.value, ...(Array.isArray(payload.args) ? payload.args : [])];
             let res: any = payload.value;
             let didExit = false;
             try {
-              res = ctx.callCallable(rec.cb, args.slice(0, Math.max(payload.is_action ? 0 : 1, rec.acceptedArgs)));
+              res = ctx.callCallable(liveRec.cb, args.slice(0, Math.max(payload.is_action ? 0 : 1, liveRec.acceptedArgs)));
             } catch (e) {
               if (e instanceof PhpExitSignal) {
                 didExit = true;
@@ -499,13 +618,31 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
                 throw e;
               }
             }
+            // When Go dispatches shutdown, also fire dynamically registered in-sandbox shutdown hooks
+            // (e.g. session/customer save callbacks added during init) once per request.
+            if (hookTag === "shutdown" && !reqFiredActions.has("__dyn_shutdown")) {
+              reqFiredActions.add("__dyn_shutdown");
+              const bootIds = bootHeap?.callbackIds;
+              for (const dyn of (bridge.hooks.get("shutdown") ?? []).slice()) {
+                if (dyn.id === liveRec.id || (bootIds && bootIds.has(dyn.id))) continue;
+                try { ctx.callCallable(dyn.cb, []); } catch {}
+              }
+            }
             const plain = res !== undefined ? (res instanceof PhpArray ? res.toPlain() : res) : payload.value;
+            const outText = ctx.flushRootOutput();
+            const meta = drainResponseMeta();
+            if (didExit) {
+              try { ctx.callFn("do_action", ["shutdown"]); } catch {}
+              const lateMeta = drainResponseMeta();
+              meta.response_headers.push(...lateMeta.response_headers);
+              Object.assign(meta.headers, lateMeta.headers);
+            }
             return jsonResponse({
               ok: true,
               value: plain,
-              output: ctx.flushRootOutput(),
+              output: outText,
               exited: didExit,
-              ...drainResponseMeta(),
+              ...meta,
             });
           }
 
@@ -532,6 +669,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
 
           case "invoke_shortcode": {
             resetPerRequest(payload);
+            if ((bridge.didActionCounts.get("init") ?? 0) === 0) {
+              try { ctx.callFn("do_action", ["init"]); } catch {}
+            }
             const cb = bridge.shortcodes.get(payload.tag);
             if (!cb) return jsonResponse({ ok: true, html: "", ...drainResponseMeta() });
             const res = ctx.callCallable(cb, [PhpArray.from(payload.atts ?? {}), payload.inner ?? "", payload.tag]);
@@ -550,33 +690,68 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             if (typeof wpReq.set_body_params === "function") wpReq.set_body_params(payload.request?.body ?? {});
             if (typeof wpReq.set_body === "function" && payload.request?.raw_body) wpReq.set_body(payload.request.raw_body);
             if (typeof wpReq.set_headers === "function") wpReq.set_headers(payload.request?.headers ?? {});
-            const rawRes = ctx.callCallable(route.cb, [wpReq]);
-            let status = 200;
-            let data: any = rawRes;
+            if (route.args && typeof wpReq.set_default_params === "function") {
+              const defs = new PhpArray();
+              for (const [ak, av] of PhpArray.from(route.args).entries()) {
+                const spec = av instanceof PhpArray ? av : null;
+                if (spec && spec.has("default")) defs.set(ak, spec.get("default"));
+              }
+              if (defs.length > 0) wpReq.set_default_params(defs);
+            }
             const RespCls = ctx.getClass("WP_REST_Response", false);
             const ErrCls = ctx.getClass("WP_Error", false);
-            if (RespCls && rawRes instanceof RespCls) {
-              status = Number(rawRes.get_status?.() ?? 200) || 200;
-              data = rawRes.get_data?.();
-              const hdrs = rawRes.get_headers?.();
+            let rawRes: any = null;
+            let allowed = true;
+            if (route.permissionCb) {
+              const perm = ctx.callCallable(route.permissionCb, [wpReq]);
+              if (ErrCls && perm instanceof ErrCls) {
+                rawRes = perm;
+                allowed = false;
+              } else if (perm === false || perm === null || perm === 0 || perm === "") {
+                const code = ctx.callFn("rest_authorization_required_code");
+                rawRes = ErrCls ? new ErrCls("rest_forbidden", "Sorry, you are not allowed to do that.", PhpArray.from({ status: code })) : { code: "rest_forbidden", status: code };
+                allowed = false;
+              }
+            }
+            if (allowed) {
+              rawRes = ctx.callCallable(route.cb, [wpReq]);
+            }
+            let ensured = ctx.callFn("rest_ensure_response", [rawRes]);
+            ensured = ctx.callFn("apply_filters", ["rest_post_dispatch", ensured, ctx.callFn("rest_get_server"), wpReq]);
+            let status = 200;
+            let data: any = ensured;
+            if (RespCls && ensured instanceof RespCls) {
+              status = Number(ensured.get_status?.() ?? 200) || 200;
+              data = ensured.get_data?.();
+              const hdrs = ensured.get_headers?.();
               if (hdrs instanceof PhpArray) {
                 for (const [hk, hv] of hdrs.entries()) {
                   bridge.pendingHeaders[phpStr(hk)] = phpStr(hv);
                 }
               }
-            } else if (ErrCls && rawRes instanceof ErrCls) {
-              const code = rawRes.get_error_code?.() || "rest_error";
-              const msg = rawRes.get_error_message?.() || "REST error";
-              const errData = rawRes.error_data?.[code];
+            } else if (ErrCls && ensured instanceof ErrCls) {
+              const code = ensured.get_error_code?.() || "rest_error";
+              const msg = ensured.get_error_message?.() || "REST error";
+              const errDataRaw = ensured.error_data?.[code];
+              const errData = errDataRaw instanceof PhpArray ? errDataRaw.toPlain() : errDataRaw;
               status = Number(errData?.status ?? 400) || 400;
               data = { code, message: msg, data: errData ?? { status } };
             }
             const plain = data instanceof PhpArray ? data.toPlain() : data;
-            return jsonResponse({ ok: true, status, data: plain, ...drainResponseMeta() });
+            const meta = drainResponseMeta();
+            // Fire dynamically-registered in-sandbox shutdown hooks (e.g. session/cart persistence) before returning!
+            try { ctx.callFn("do_action", ["shutdown"]); } catch {}
+            const lateMeta = drainResponseMeta();
+            meta.response_headers.push(...lateMeta.response_headers);
+            Object.assign(meta.headers, lateMeta.headers);
+            return jsonResponse({ ok: true, status, data: plain, ...meta });
           }
 
           case "invoke_admin_notices": {
             resetPerRequest({ ...payload, is_admin: true });
+            if ((bridge.didActionCounts.get("init") ?? 0) === 0) {
+              try { ctx.callFn("do_action", ["init"]); } catch {}
+            }
             ctx.callFn("do_action", ["admin_head"]);
             ctx.callFn("do_action", ["admin_notices"]);
             return jsonResponse({
@@ -588,6 +763,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
 
           case "invoke_admin_page": {
             resetPerRequest({ ...payload, is_admin: true });
+            if ((bridge.didActionCounts.get("init") ?? 0) === 0) {
+              try { ctx.callFn("do_action", ["init"]); } catch {}
+            }
             ctx.callFn("do_action", ["admin_menu"]);
             const slug = phpStr(payload.page_slug ?? "");
             const menu = bridge.adminMenus.find((m: any) => phpStr(m.slug) === slug);
@@ -606,8 +784,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             ok: true,
             output: ctx.flushRootOutput(),
             html: "",
-            redirect: bridge.pendingRedirect,
-            headers: bridge.pendingHeaders,
+            exited: true,
+            ...drainResponseMeta(),
           });
         }
         return jsonResponse({ ok: false, error: String(err?.message ?? err), stack: String(err?.stack ?? "") }, 500);

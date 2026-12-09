@@ -157,4 +157,28 @@ func TestFullWordPressExecutionLifecycle(t *testing.T) {
 	if wEarly.Code != http.StatusCreated || wEarly.Body.String() != `{"early":true}` {
 		t.Fatalf("expected early exit 201 JSON, got status=%d body=%s", wEarly.Code, wEarly.Body.String())
 	}
+
+	// 8. Verify shutdown ALWAYS runs after init early-exit & raw JSON POST body is captured
+	shutdownCount := 0
+	var capturedRaw string
+	eng.BaseHooks.AddAction("init", "test:init_early", 10, func(actCtx context.Context, _ ...any) error {
+		rc := RequestContextFrom(actCtx)
+		if rc.GetParams["init_json"] == "1" {
+			capturedRaw = rc.RawBody
+			rc.AddResponseHeaders([]ResponseHeader{{Name: "Content-Type", Value: "application/json"}})
+			rc.RecordEarlyExit(`{"ok":true}`)
+		}
+		return nil
+	})
+	eng.BaseHooks.AddAction("shutdown", "test:shutdown_counter", 10, func(_ context.Context, _ ...any) error {
+		shutdownCount++
+		return nil
+	})
+	reqRaw := httptest.NewRequest(http.MethodPost, "/?init_json=1", strings.NewReader(`{"sku":"GP-1"}`))
+	reqRaw.Header.Set("Content-Type", "application/json")
+	wInit := httptest.NewRecorder()
+	eng.ServeHTTP(wInit, reqRaw)
+	if wInit.Code != 200 || wInit.Body.String() != `{"ok":true}` || capturedRaw != `{"sku":"GP-1"}` || shutdownCount != 1 {
+		t.Fatalf("init early-exit + raw body + shutdown failed: code=%d body=%s raw=%q shutdowns=%d", wInit.Code, wInit.Body.String(), capturedRaw, shutdownCount)
+	}
 }

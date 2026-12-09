@@ -1232,3 +1232,108 @@ console.log(ctx.flushRootOutput());
 		}
 	}
 }
+
+func TestPhaseDTraitParentCallForceBalanceTagsAndSprintf(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+trait GuardTrait {
+	public function is_available($flag = true) {
+		if (!$flag) { return false; }
+		return parent::is_available();
+	}
+}
+class BaseGateway {
+	public $enabled = "yes";
+	public function is_available() {
+		return $this->enabled === "yes";
+	}
+}
+class CodGateway extends BaseGateway {
+	use GuardTrait;
+}
+class SubCodGateway extends CodGateway {}
+
+$g1 = new CodGateway();
+$g2 = new SubCodGateway();
+$g3 = new CodGateway();
+$g3->enabled = "no";
+
+echo json_encode([
+	"cod_ok" => $g1->is_available(true),
+	"cod_blocked" => $g1->is_available(false),
+	"sub_ok" => $g2->is_available(true),
+	"disabled_ok" => $g3->is_available(true),
+	"balanced_plain" => force_balance_tags("Cash on delivery"),
+	"balanced_html" => force_balance_tags("<b>Pay <i>now"),
+	"callable_fbt" => is_callable("force_balance_tags"),
+	"fmt_float" => sprintf("%.6F", 1234.5),
+	"fmt_pad" => sprintf("%04d-%.2f", 7, 19.9),
+]);
+`
+	astFile, err := parser.ParseSource(ctx, "phased_test.php", phpCode)
+	if err != nil {
+		t.Fatalf("parse php: %v", err)
+	}
+	tmpDir := t.TempDir()
+	for _, sub := range []string{"php-rt", "wp-sdk"} {
+		srcDir := filepath.Join(repoRoot, "runtime", sub)
+		entries, _ := os.ReadDir(srcDir)
+		_ = os.MkdirAll(filepath.Join(tmpDir, sub), 0o755)
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+				data, _ := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+				_ = os.WriteFile(filepath.Join(tmpDir, sub, ent.Name()), data, 0o644)
+			}
+		}
+	}
+	tsCode, _ := EmitFile(*astFile, "phased_test.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "phased_test.ts"), []byte(tsCode), 0o644)
+
+	runner := `import { PhpContext } from "./php-rt/context.ts";
+import { HostBridge } from "./wp-sdk/bridge.ts";
+import { installWordPressAPI } from "./wp-sdk/wp_api.ts";
+import { register } from "./phased_test.ts";
+
+const ctx = new PhpContext();
+const bridge = new HostBridge({ rpcUrl: "", token: "", homeUrl: "http://localhost:8080", siteUrl: "http://localhost:8080", themeSlug: "twentytwentyone" });
+const state = { query: null, posts: [], postIdx: -1, currentPost: null, user: null, themeSlug: "twentytwentyone", parentThemeSlug: "", isAdmin: false };
+installWordPressAPI(ctx, bridge, state);
+register(ctx);
+ctx.requireFile("phased_test.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "runner.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s", err, string(outBytes))
+	}
+	gotStr := strings.TrimSpace(string(outBytes))
+	for _, want := range []string{
+		`"cod_ok":true`,
+		`"cod_blocked":false`,
+		`"sub_ok":true`,
+		`"disabled_ok":false`,
+		`"balanced_plain":"Cash on delivery"`,
+		`"balanced_html":"<b>Pay <i>now</i></b>"`,
+		`"callable_fbt":true`,
+		`"fmt_float":"1234.500000"`,
+		`"fmt_pad":"0007-19.90"`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing %s in output:\n%s", want, gotStr)
+		}
+	}
+}

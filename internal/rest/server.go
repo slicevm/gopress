@@ -72,6 +72,8 @@ func NewServer(repo *query.Repo, opts *options.Store, authSvc *auth.Service, sit
 	return s
 }
 
+var phpNamedGroupRe = regexp.MustCompile(`\(\?<([A-Za-z_][A-Za-z0-9_]*)>`)
+
 // RegisterRoute mimics WordPress's register_rest_route($namespace, $route, $args).
 func (s *Server) RegisterRoute(namespace, route string, methods []string, fn HandlerFunc) error {
 	ns := strings.Trim(namespace, "/")
@@ -80,8 +82,11 @@ func (s *Server) RegisterRoute(namespace, route string, methods []string, fn Han
 	if rt == "/" {
 		full = "/" + ns
 	}
+	// Translate PHP PCRE named groups (?<name>...) -> Go RE2 (?P<name>...) and strip stray anchors
+	pat := strings.TrimRight(strings.TrimSuffix(strings.TrimPrefix(full, "^"), "$"), "/")
+	pat = phpNamedGroupRe.ReplaceAllString(pat, "(?P<$1>")
 	// Anchor exact full match (accept optional trailing slash)
-	re, err := regexp.Compile("^" + strings.TrimRight(full, "/") + "/?$")
+	re, err := regexp.Compile("^" + pat + "/?$")
 	if err != nil {
 		return fmt.Errorf("rest: invalid route pattern %q: %w", full, err)
 	}
@@ -176,9 +181,25 @@ func (s *Server) buildDiscoveryIndex(ctx context.Context) map[string]any {
 	s.mu.RLock()
 	routesMap := make(map[string]any, len(s.routes))
 	for _, r := range s.routes {
+		if existing, ok := routesMap[r.Pattern].(map[string]any); ok {
+			prev, _ := existing["methods"].([]string)
+			seen := make(map[string]bool, len(prev))
+			for _, m := range prev {
+				seen[m] = true
+			}
+			for _, m := range r.Methods {
+				if !seen[m] {
+					prev = append(prev, m)
+					seen[m] = true
+				}
+			}
+			existing["methods"] = prev
+			continue
+		}
+		methodsCopy := append([]string{}, r.Methods...)
 		routesMap[r.Pattern] = map[string]any{
 			"namespace": r.Namespace,
-			"methods":   r.Methods,
+			"methods":   methodsCopy,
 		}
 	}
 	s.mu.RUnlock()
@@ -392,10 +413,16 @@ func (s *Server) serializePost(ctx context.Context, p query.Post) map[string]any
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, status int, hdrs map[string]string, data any) {
+	hasCT := false
 	for k, v := range hdrs {
+		if strings.EqualFold(k, "Content-Type") {
+			hasCT = true
+		}
 		w.Header().Set(k, v)
 	}
-	w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+	if !hasCT {
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
 }
@@ -410,7 +437,12 @@ func buildRequest(route string, r *http.Request, user *auth.User) *Request {
 	hdrs := make(map[string]string)
 	for k, vals := range r.Header {
 		if len(vals) > 0 {
-			hdrs[strings.ToLower(k)] = vals[0]
+			low := strings.ToLower(k)
+			if low == "cookie" {
+				hdrs[low] = strings.Join(vals, "; ")
+			} else {
+				hdrs[low] = strings.Join(vals, ", ")
+			}
 		}
 	}
 

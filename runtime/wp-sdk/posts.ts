@@ -557,9 +557,36 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   ctx.defineFn("the_custom_logo", () => {});
   ctx.defineFn("is_home", () => Boolean(state.query?.IsHome));
   ctx.defineFn("is_front_page", () => Boolean(state.query?.IsFrontPage || state.query?.IsHome));
-  ctx.defineFn("is_single", () => Boolean(state.query?.IsSingle));
-  ctx.defineFn("is_page", () => Boolean(state.query?.IsPage));
-  ctx.defineFn("is_singular", () => Boolean(state.query?.IsSingular || state.query?.IsSingle || state.query?.IsPage));
+  const matchPostSpec = (post: any, spec: any): boolean => {
+    spec = deref(spec);
+    if (spec === undefined || spec === null || spec === "") return true;
+    if (spec instanceof PhpArray && spec.length === 0) return true;
+    if (!post) return false;
+    const list = spec instanceof PhpArray ? spec.values() : Array.isArray(spec) ? spec : [spec];
+    if (list.length === 0) return true;
+    for (const raw of list) {
+      const item = deref(raw);
+      if (item === "" || item === null || item === undefined) continue;
+      if (typeof item === "number" || (typeof item === "string" && /^-?\d+$/.test(item))) {
+        const id = phpInt(item);
+        if (id > 0 && Number(post.ID) === id) return true;
+      } else {
+        const s = phpStr(item);
+        if (s && (post.post_name === s || post.post_title === s)) return true;
+      }
+    }
+    return false;
+  };
+  ctx.defineFn("is_single", (post: any = "") => Boolean(state.query?.IsSingle) && matchPostSpec(state.currentPost, post));
+  ctx.defineFn("is_page", (page: any = "") => Boolean(state.query?.IsPage) && matchPostSpec(state.currentPost, page));
+  ctx.defineFn("is_singular", (postTypes: any = "") => {
+    if (!Boolean(state.query?.IsSingular || state.query?.IsSingle || state.query?.IsPage)) return false;
+    postTypes = deref(postTypes);
+    if (postTypes === undefined || postTypes === null || postTypes === "") return true;
+    const list = postTypes instanceof PhpArray ? postTypes.values().map(phpStr) : [phpStr(postTypes)];
+    if (list.length === 0) return true;
+    return list.includes(phpStr(state.currentPost?.post_type ?? ""));
+  });
   ctx.defineFn("is_archive", () => Boolean(state.query?.IsArchive));
   ctx.defineFn("is_category", () => Boolean(state.query?.IsCategory));
   ctx.defineFn("is_tag", () => Boolean(state.query?.IsTag));

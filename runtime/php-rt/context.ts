@@ -67,6 +67,31 @@ export function phpMethod(obj: any, name: string, args: any[]): any {
   return null;
 }
 
+/**
+ * Resolves PHP `parent::method(...)` inside a trait method where JS `super` is statically bound
+ * to Object.prototype instead of the adopting class's parent prototype.
+ */
+export function phpParentCall(self: any, name: string, args: any[]): any {
+  self = deref(self);
+  if (self === null || self === undefined) return null;
+  const mKey = "__m_" + name;
+  const targetM = mKey.toLowerCase();
+  const targetRaw = name.toLowerCase();
+  let cur = typeof self === "function" ? self : Object.getPrototypeOf(self);
+  // Advance past the subclass prototype that defines/adopted this method to reach its parent prototype.
+  while (cur && cur !== Object.prototype && cur !== Function.prototype) {
+    const hasOwn = Object.getOwnPropertyNames(cur).some((k) => {
+      const low = k.toLowerCase();
+      return (low === targetM || low === targetRaw) && typeof cur[k] === "function";
+    });
+    cur = Object.getPrototypeOf(cur);
+    if (hasOwn) break;
+  }
+  const hit = findMethodOnTarget(cur, mKey, name);
+  if (hit) return hit.fn.apply(self, args);
+  return null;
+}
+
 export function phpMethodHasByRef(obj: any, name: string, idx: number): boolean {
   obj = deref(obj);
   if (obj === null || obj === undefined) return false;
@@ -94,6 +119,7 @@ export class PhpContext {
   private nextObjectId = 1;
   readonly responseHeaders: Array<{ name: string; value: string }> = [];
   responseStatusCode = 200;
+  rawInputBody = "";
 
   private obStack: string[] = [""];
 
@@ -350,7 +376,12 @@ export class PhpContext {
     );
     this.defineFn("ini_get", () => "");
     this.defineFn("extension_loaded", (ext: string) => ["json", "pcre", "mbstring", "ctype", "filter", "hash", "spl", "date"].includes(phpStr(ext).toLowerCase()));
-    this.defineFn("error_log", () => true);
+    this.defineFn("error_log", (msg: any) => {
+      if (typeof console !== "undefined" && typeof console.error === "function") {
+        console.error("[php]", phpStr(msg));
+      }
+      return true;
+    });
     this.defineFn("trigger_error", () => true);
 
     // Core Built-in PHP Classes
@@ -656,7 +687,11 @@ export class PhpContext {
       }
       return false;
     });
-    this.defineFn("file_get_contents", (p: string) => this.vfsFiles.get(this.normalizeVfsPath(p)) ?? false);
+    this.defineFn("file_get_contents", (p: string) => {
+      const raw = phpStr(p);
+      if (raw === "php://input") return this.rawInputBody;
+      return this.vfsFiles.get(this.normalizeVfsPath(raw)) ?? false;
+    });
     this.defineFn("file_put_contents", (p: string, data: any) => {
       const s = phpStr(data);
       this.vfsFiles.set(this.normalizeVfsPath(p), s);

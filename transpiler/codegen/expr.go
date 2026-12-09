@@ -384,6 +384,9 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		if strings.EqualFold(extractName(n["class"]), "parent") {
 			rawName := extractName(n["name"])
 			args := e.emitArgs(argNodes)
+			if e.inTraitScope() {
+				return fmt.Sprintf("phpParentCall(__this, %s, [%s])", jsStr(rawName), strings.Join(args, ", "))
+			}
 			return fmt.Sprintf("super[%s]?.(%s)", jsStr("__m_"+rawName), strings.Join(args, ", "))
 		}
 		if hasLvalueArg(argNodes) {

@@ -34,6 +34,7 @@ type RequestContext struct {
 	Cookies       map[string]string
 	GetParams     map[string]string
 	PostParams    map[string]string
+	RawBody       string
 	User          *auth.User
 	IsAjax        bool
 	CaptureOutput bool
