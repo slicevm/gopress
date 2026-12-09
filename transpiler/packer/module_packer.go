@@ -49,7 +49,7 @@ func DefaultOCapForModule(kind string, fileCount int) ModuleOCap {
 	if fileCount > 1000 {
 		return ModuleOCap{
 			AllowNet:     []string{},
-			FuelLimit:    1_000_000_000,
+			FuelLimit:    2_000_000_000,
 			MemoryMB:     1024,
 			AllowDBWrite: true,
 			AllowMail:    true,

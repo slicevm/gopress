@@ -146,7 +146,7 @@ export class HostBridge {
   }
 
   registerRestRoute(namespace: string, route: string, methods: string[], cb: any, permissionCb?: any, args?: any): string {
-    const callbackId = `${this.moduleSlug}:rest_${this.nextCbId++}`;
+    const callbackId = `${this.moduleSlug}:rest:${namespace}:${route}:${methods.join(",")}`;
     this.restRoutes.set(callbackId, { namespace, route, methods, callbackId, cb, permissionCb, args });
     return callbackId;
   }

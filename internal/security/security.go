@@ -168,13 +168,27 @@ func RedactSecrets(text string, secrets []string) string {
 	return out
 }
 
-// HeadersMiddleware attaches baseline defensive HTTP headers without breaking WordPress embeds/APIs.
+// HeadersMiddleware attaches baseline defensive HTTP headers and blocks raw path traversal probes.
 func HeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		h.Set("X-Powered-By", "GoPress")
+		rawPath := r.URL.Path
+		if r.RequestURI != "" {
+			if idx := strings.IndexByte(r.RequestURI, '?'); idx >= 0 {
+				rawPath = r.RequestURI[:idx]
+			} else {
+				rawPath = r.RequestURI
+			}
+		}
+		lowPath := strings.ToLower(rawPath)
+		if strings.Contains(lowPath, "/../") || strings.HasSuffix(lowPath, "/..") ||
+			strings.Contains(lowPath, "\\..") || strings.Contains(lowPath, "%2e%2e") {
+			http.Error(w, "400 Bad Request: path traversal blocked", http.StatusBadRequest)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }

@@ -219,6 +219,30 @@ func (s *Server) registerCoreV2Routes() {
 	_ = s.RegisterRoute("wp/v2", "/posts", []string{"GET"}, func(ctx context.Context, req *Request) (*Response, error) {
 		return s.handlePostsCollection(ctx, req, "post")
 	})
+	// POST /wp/v2/posts (WordPress canonical 401/403 capability check for unauthenticated writes)
+	_ = s.RegisterRoute("wp/v2", "/posts", []string{"POST"}, func(_ context.Context, req *Request) (*Response, error) {
+		if req.User == nil {
+			return &Response{
+				Status: http.StatusUnauthorized,
+				Data: map[string]any{
+					"code":    "rest_cannot_create",
+					"message": "Sorry, you are not allowed to create posts as this user.",
+					"data":    map[string]any{"status": http.StatusUnauthorized},
+				},
+			}, nil
+		}
+		if !req.User.Can("edit_posts") {
+			return &Response{
+				Status: http.StatusForbidden,
+				Data: map[string]any{
+					"code":    "rest_cannot_create",
+					"message": "Sorry, you are not allowed to create posts as this user.",
+					"data":    map[string]any{"status": http.StatusForbidden},
+				},
+			}, nil
+		}
+		return &Response{Status: http.StatusMethodNotAllowed, Data: map[string]any{"code": "rest_not_implemented"}}, nil
+	})
 	// GET /wp/v2/posts/(?P<id>\d+)
 	_ = s.RegisterRoute("wp/v2", `/posts/(?P<id>\d+)`, []string{"GET"}, func(ctx context.Context, req *Request) (*Response, error) {
 		return s.handleSinglePost(ctx, req, "post")

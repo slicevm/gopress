@@ -228,6 +228,7 @@ func (m *SandboxManager) spawnAndBoot(ctx context.Context, man *ModuleManifest) 
 		httpClient: newKeepAliveClient(),
 		bootedAt:   t0,
 	}
+	inst.slotCond = sync.NewCond(&inst.slotMu)
 
 	m.mu.Lock()
 	m.byToken[token] = inst

@@ -26,6 +26,10 @@ type SliceInstance struct {
 	hostRPCURL string
 	cmd        *exec.Cmd
 	httpClient *http.Client
+	slotMu     sync.Mutex
+	slotCond   *sync.Cond
+	slotOwner  string // req_id currently executing inside this sandbox (allows same-request re-entrancy!)
+	slotDepth  int
 	bootedAt   time.Time
 	bootMs     int64
 
@@ -82,7 +86,56 @@ func (inst *SliceInstance) close() {
 	}
 }
 
+func (inst *SliceInstance) acquireSlot(ctx context.Context, reqID string) func() {
+	if inst.slotCond == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			inst.slotMu.Lock()
+			inst.slotCond.Broadcast()
+			inst.slotMu.Unlock()
+		case <-done:
+		}
+	}()
+
+	inst.slotMu.Lock()
+	for inst.slotDepth > 0 && (reqID == "" || inst.slotOwner != reqID) {
+		if ctx.Err() != nil {
+			inst.slotMu.Unlock()
+			close(done)
+			return nil
+		}
+		inst.slotCond.Wait()
+	}
+	if inst.slotDepth == 0 {
+		inst.slotOwner = reqID
+	}
+	inst.slotDepth++
+	inst.slotMu.Unlock()
+	close(done)
+
+	return func() {
+		inst.slotMu.Lock()
+		inst.slotDepth--
+		if inst.slotDepth <= 0 {
+			inst.slotDepth = 0
+			inst.slotOwner = ""
+			inst.slotCond.Broadcast()
+		}
+		inst.slotMu.Unlock()
+	}
+}
+
 func (inst *SliceInstance) call(ctx context.Context, payload map[string]any, dst any) error {
+	reqID, _ := payload["req_id"].(string)
+	release := inst.acquireSlot(ctx, reqID)
+	if release == nil {
+		return ctx.Err()
+	}
+	defer release()
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err

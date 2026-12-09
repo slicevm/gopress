@@ -198,6 +198,10 @@ func (pc *PageCache) Middleware(next http.Handler) http.Handler {
 					}
 					return
 				}
+				// Preceding inflight response was uncacheable (e.g. Set-Cookie or non-200); serve directly.
+				w.Header().Set("X-GoPress-Cache", "MISS")
+				next.ServeHTTP(w, r)
+				return
 			case <-r.Context().Done():
 				return
 			}
@@ -205,6 +209,12 @@ func (pc *PageCache) Middleware(next http.Handler) http.Handler {
 		flight := &inflightRender{done: make(chan struct{})}
 		pc.inflight[cacheKey] = flight
 		pc.sfMu.Unlock()
+		defer func() {
+			pc.sfMu.Lock()
+			delete(pc.inflight, cacheKey)
+			pc.sfMu.Unlock()
+			close(flight.done)
+		}()
 
 		// Cache miss: capture response body & headers
 		rec := &pageCaptureWriter{
@@ -229,10 +239,6 @@ func (pc *PageCache) Middleware(next http.Handler) http.Handler {
 			flight.resp = entry
 			flight.ok = true
 		}
-		pc.sfMu.Lock()
-		delete(pc.inflight, cacheKey)
-		pc.sfMu.Unlock()
-		close(flight.done)
 	})
 }
 

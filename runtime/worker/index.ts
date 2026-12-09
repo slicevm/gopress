@@ -387,26 +387,30 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     // and clean did_action() counts (identical to real WordPress PHP-FPM).
     const preInitSnap = snapshotBootHeap();
 
-    // Run boot-time init + rest_api_init strictly to harvest the full plugin/theme manifest
-    // (hooks, shortcodes, REST routes, exported functions/classes) for SandboxManager routing.
-    try { ctx.callFn("do_action", ["init"]); } catch {}
-    try { ctx.callFn("do_action", ["rest_api_init"]); } catch {}
-    bridge.pendingRedirect = null;
-    bridge.pendingHeaders = {};
-    ctx.responseHeaders.length = 0;
-    ctx.responseStatusCode = 200;
-    ctx.resetOutput();
+    // Only run boot-time init + rest_api_init manifest discovery during explicit `boot`/`warm` RPCs!
+    // Secondary isolates warming lazily on a live request skip double-executing init/rest_api_init
+    // (saving ~75% CPU fuel & latency; the live request immediately executes its own init/rest_api_init).
+    if (payload.op === "boot" || payload.op === "warm") {
+      try { ctx.callFn("do_action", ["init"]); } catch {}
+      try { ctx.callFn("do_action", ["rest_api_init"]); } catch {}
+      bridge.pendingRedirect = null;
+      bridge.pendingHeaders = {};
+      ctx.responseHeaders.length = 0;
+      ctx.responseStatusCode = 200;
+      ctx.resetOutput();
 
-    // Preserve all boot-discovered callback IDs & REST route IDs (so Go BaseHooks / REST can invoke them)
-    // and snapshot newly created REST controller instances (so per-request caches like has_cart_token reset).
-    preInitSnap.callbackIds = new Set(bridge.callbacksById.keys());
-    preInitSnap.restRouteIds = new Set(bridge.restRoutes.keys());
-    const restRoots: any[] = [];
-    for (const rr of bridge.restRoutes.values()) {
-      if (rr.cb instanceof PhpArray) restRoots.push(rr.cb.get(0));
-      if (rr.permissionCb instanceof PhpArray) restRoots.push(rr.permissionCb.get(0));
+      // Preserve all boot-discovered callback IDs & REST route IDs (so Go BaseHooks / REST can invoke them)
+      // and snapshot newly created REST controller instances (so per-request caches like has_cart_token reset).
+      preInitSnap.callbackIds = new Set(bridge.callbacksById.keys());
+      preInitSnap.restRouteIds = new Set(bridge.restRoutes.keys());
+      const restRoots: any[] = [];
+      for (const rr of bridge.restRoutes.values()) {
+        if (rr.cb instanceof PhpArray) restRoots.push(rr.cb.get(0));
+        if (rr.permissionCb instanceof PhpArray) restRoots.push(rr.permissionCb.get(0));
+      }
+      snapshotExtraObjects(preInitSnap, restRoots);
+      restoreBootHeap(preInitSnap);
     }
-    snapshotExtraObjects(preInitSnap, restRoots);
 
     // Record all PHP functions & classes defined by THIS module so SandboxManager can wire cross-sandbox stubs
     for (const name of ctx.functions.keys()) {
@@ -818,14 +822,16 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
 
           case "invoke_rest": {
             resetPerRequest(payload);
-            const route = bridge.restRoutes.get(payload.callback_id);
-            if (!route) return jsonResponse({ ok: false, error: "rest callback not found" }, 404);
-            // Fire canonical WordPress rest_api_init once per REST request so plugins hooking
-            // rest_api_init (e.g. REST auth, legacy payment proxies, rest_post_dispatch filters)
-            // register their request-scoped callbacks before route execution.
+            // Ensure init + rest_api_init have fired on this isolate for the current request so
+            // controllers & Store API routes registered during init/rest_api_init are always present.
+            if ((bridge.didActionCounts.get("init") ?? 0) === 0) {
+              try { ctx.callFn("do_action", ["init"]); } catch {}
+            }
             if ((bridge.didActionCounts.get("rest_api_init") ?? 0) === 0) {
               try { ctx.callFn("do_action", ["rest_api_init", ctx.callFn("rest_get_server")]); } catch {}
             }
+            const route = bridge.restRoutes.get(payload.callback_id);
+            if (!route) return jsonResponse({ ok: false, error: "rest callback not found" }, 404);
             const ReqCls = ctx.getClass("WP_REST_Request", false);
             const wpReq = ReqCls ? new ReqCls(payload.request?.method ?? "GET", payload.request?.route ?? "") : {};
             if (typeof wpReq.set_url_params === "function") wpReq.set_url_params(payload.request?.params ?? {});

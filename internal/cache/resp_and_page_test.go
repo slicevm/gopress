@@ -237,4 +237,26 @@ func TestPageCacheSingleFlightAndEcommerceBypass(t *testing.T) {
 	if recCookie.Header().Get("X-GoPress-Cache") != "BYPASS" {
 		t.Errorf("expected BYPASS for cart cookie, got %q", recCookie.Header().Get("X-GoPress-Cache"))
 	}
+
+	// Regression test: concurrent requests hitting an uncacheable (Set-Cookie) response must never double-unlock!
+	setCookieOrigin := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+		w.Header().Set("Set-Cookie", "sess=1; Path=/")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "session")
+	})
+	hCookie := NewPageCache(NewMemoryCache(64), 60).Middleware(setCookieOrigin)
+	var wg2 sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg2.Add(1)
+		go func() {
+			defer wg2.Done()
+			rec := httptest.NewRecorder()
+			hCookie.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dynamic-cookie", nil))
+			if rec.Code != 200 {
+				t.Errorf("expected 200, got %d", rec.Code)
+			}
+		}()
+	}
+	wg2.Wait()
 }
