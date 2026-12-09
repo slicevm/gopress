@@ -59,7 +59,7 @@ func measureWindowsProcesses(ctx context.Context, rep *MemoryReport) {
 $gp = Get-CimInstance Win32_Process -Filter "Name='gopress.exe'" | Select-Object ProcessId, WorkingSetSize
 $gpPids = @($gp | ForEach-Object { $_.ProcessId })
 $all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CommandLine, WorkingSetSize
-$children = @($all | Where-Object { ($gpPids -contains $_.ParentProcessId) -or ($_.CommandLine -match 'slice.*serve.*\.cas') })
+$children = @($all | Where-Object { ($_.Name -eq 'slice.exe') -and (($gpPids -contains $_.ParentProcessId) -or ($_.CommandLine -match 'slice.*serve.*\.cas')) })
 $gpMB = ($gp | Measure-Object -Property WorkingSetSize -Sum).Sum / 1MB
 $slMB = ($children | Measure-Object -Property WorkingSetSize -Sum).Sum / 1MB
 @{ gp_mb = [math]::Round($gpMB, 2); slice_mb = [math]::Round($slMB, 2); slice_cnt = $children.Count } | ConvertTo-Json -Compress

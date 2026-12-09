@@ -7,14 +7,18 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gopress/gopress/internal/lifecycle"
 	"github.com/gopress/gopress/internal/rest"
 	"github.com/gopress/gopress/internal/security"
 )
+
+var profileRPC = os.Getenv("GOPRESS_PROFILE_RPC") == "1"
 
 // basePayload builds a minimal hot-path RPC payload (always includes options when target is unknown).
 func (m *SandboxManager) basePayload(op string) map[string]any {
@@ -110,6 +114,13 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"ok":false,"error":"bad json"}`, http.StatusBadRequest)
 		return
 	}
+	var profStart time.Time
+	if profileRPC {
+		profStart = time.Now()
+		defer func() {
+			log.Printf("[rpc-prof] mod=%s req=%s op=%s dur=%.2fms", caller.Manifest.Slug, req.ReqID, req.Op, float64(time.Since(profStart).Microseconds())/1000.0)
+		}()
+	}
 
 	// Re-attach the originating HTTP RequestContext so remote cross-sandbox hooks (e.g. wp_head)
 	// see the exact live WP_Query, current post, URL, and user!
@@ -143,6 +154,20 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch req.Op {
+	case "load_lazy_module":
+		vfsPath := fmt.Sprint(req.Params["path"])
+		if caller.lazyStore == nil || vfsPath == "" {
+			writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: "lazy module not found"})
+			return
+		}
+		code, ok := caller.lazyStore.Get(vfsPath)
+		if !ok {
+			writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: "lazy module not found"})
+			return
+		}
+		writeJSON(w, lifecycle.HostCallResponse{OK: true, Data: map[string]any{"code": code}})
+		return
+
 	case "get_routing_meta":
 		m.mu.RLock()
 		remoteFns := m.allRemoteFns
@@ -377,15 +402,19 @@ func (m *SandboxManager) InvokeHook(ctx context.Context, hookName, callbackID st
 	payload["value"] = value
 	payload["args"] = args
 	var out struct {
-		OK     bool   `json:"ok"`
-		Value  any    `json:"value"`
-		Output string `json:"output"`
-		Error  string `json:"error"`
+		OK     bool     `json:"ok"`
+		Value  any      `json:"value"`
+		Output string   `json:"output"`
+		Error  string   `json:"error"`
+		Prof   []string `json:"prof,omitempty"`
 		sandboxResponseMeta
 	}
 	if err := inst.call(ctx, payload, &out); err != nil {
 		log.Printf("[gopress:sandbox] InvokeHook(%s, %s) FAILED: %v", hookName, callbackID, err)
 		return value, err
+	}
+	if len(out.Prof) > 0 && profileRPC {
+		log.Printf("[hook-prof] %s %s: %s", inst.Manifest.Slug, callbackID, strings.Join(out.Prof, " | "))
 	}
 	markOptionsSynced(inst, payload)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, out.Output)

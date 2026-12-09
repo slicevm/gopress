@@ -77,9 +77,9 @@ func renderFullMarkdownReport(rep *FullBenchmarkReport) string {
 		rep.SecurityPassed, rep.SecurityTotal, rep.Summary.SecurityPassRatePct)
 
 	// 1. Warm Concurrent Throughput
-	fmt.Fprintf(&b, "## 1. Throughput & Latency — Warm Concurrent Benchmark (`c=%d, n=%d`)\n\n",
+	fmt.Fprintf(&b, "## 1. Throughput & Latency — Built-In Edge Cache (`c=%d, n=%d`)\n\n",
 		rep.Environment.Concurrency, rep.Environment.Samples)
-	b.WriteString("Both GoPress (`:8080`) and the Official PHP 8.4 WordPress Oracle (`:8081`) serve the **exact same MariaDB database, theme, and 7 active plugins (including WooCommerce 11.3.1)**.\n\n")
+	b.WriteString("Both GoPress (`:8080`) and the Official PHP 8.4 WordPress Oracle (`:8081`) serve the **exact same MariaDB database, theme, and 7 active plugins (including WooCommerce 11.3.1)**. Section 1 compares GoPress's **built-in zero-config L1 RAM + Valkey full-page edge cache** (automatically bypassing cart/checkout/cookies/POST) against stock `wordpress:php8.4-apache`; Section 2 below compares **pure uncached dynamic execution** head-to-head.\n\n")
 	b.WriteString("| Route | Category | GoPress RPS | GoPress P50 | GoPress P95 | GoPress P99 | PHP WP RPS | PHP WP P50 | Speedup |\n")
 	b.WriteString("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n")
 	for _, r := range rep.CachedRoutes {
@@ -92,12 +92,16 @@ func renderFullMarkdownReport(rep *FullBenchmarkReport) string {
 
 	// 2. Uncached / Dynamic SSR
 	fmt.Fprintf(&b, "## 2. Uncached / Dynamic SSR & Session API (`nocache=1`, `n=%d`)\n\n", rep.Environment.UncachedSamples)
-	b.WriteString("Bypasses the full-page edge cache on every request (`?nocache=1&bench_seq=...`) to measure raw dynamic PHP/SliceVM + MariaDB execution.\n\n")
-	b.WriteString("| Route | GoPress P50 | GoPress Avg | GoPress RPS | PHP WP P50 | PHP WP RPS |\n")
-	b.WriteString("| :--- | :---: | :---: | :---: | :---: | :---: |\n")
+	b.WriteString("Bypasses the full-page edge cache on every request (`?nocache=1&bench_seq=...`) to measure **pure uncached dynamic PHP/SliceVM + MariaDB execution** head-to-head against stock PHP 8.4 WordPress.\n\n")
+	b.WriteString("| Route | GoPress P50 | GoPress Avg | GoPress RPS | PHP WP P50 | PHP WP RPS | Dynamic Speedup |\n")
+	b.WriteString("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |\n")
 	for _, r := range rep.UncachedRoutes {
-		fmt.Fprintf(&b, "| `%s` (%s) | **%.1f ms** | %.1f ms | %.2f | %.1f ms | %.2f |\n",
-			r.Path, r.Name, r.GoPress.P50Ms, r.GoPress.AvgMs, r.GoPress.RPS, r.Oracle.P50Ms, r.Oracle.RPS)
+		dynSpd := "—"
+		if r.GoPress.P50Ms > 0 && r.Oracle.P50Ms > 0 {
+			dynSpd = fmt.Sprintf("**%.2f×**", r.Oracle.P50Ms/r.GoPress.P50Ms)
+		}
+		fmt.Fprintf(&b, "| `%s` (%s) | **%.1f ms** | %.1f ms | %.2f | %.1f ms | %.2f | %s |\n",
+			r.Path, r.Name, r.GoPress.P50Ms, r.GoPress.AvgMs, r.GoPress.RPS, r.Oracle.P50Ms, r.Oracle.RPS, dynSpd)
 	}
 	b.WriteString("\n")
 
@@ -113,8 +117,8 @@ func renderFullMarkdownReport(rep *FullBenchmarkReport) string {
 		fmt.Fprintf(&b, "| **PHP 8.4 WordPress Oracle (`%s`)** | **%.1f MB** (`%s`) | Unsandboxed Apache prefork + mod_php8.4 (scales linearly per worker!) |\n",
 			"gopress-wp-oracle", rep.Memory.OracleRSSMB, rep.Memory.OracleMemRaw)
 	}
-	fmt.Fprintf(&b, "| **Packed `.cas` Archive Footprint** | **%.1f MB** | Chunked BLAKE3 archives across %d modules (`4,665` clean PHP files) |\n",
-		rep.Memory.TotalCASMB, len(rep.Sandboxes))
+	fmt.Fprintf(&b, "| **Packed `.cas` Archive Footprint** | **%.1f MB** | Zero-Stat BLAKE3 archives + SHA-256 lazy cold modules across %d modules (`%d` clean PHP files) |\n",
+		rep.Memory.TotalCASMB, len(rep.Sandboxes), rep.Summary.CleanPHPFiles)
 	if rep.Memory.MariaDBMemRaw != "" {
 		fmt.Fprintf(&b, "| **Shared MariaDB 11.4** | `%s` | Shared WordPress + WooCommerce HPOS database |\n", rep.Memory.MariaDBMemRaw)
 	}
@@ -175,16 +179,36 @@ func renderFullMarkdownReport(rep *FullBenchmarkReport) string {
 func renderReadmeBenchSnippet(rep *FullBenchmarkReport) string {
 	var b strings.Builder
 	b.WriteString(readmeStartMarker + "\n")
-	fmt.Fprintf(&b, "> **Measured Live Benchmarks** (auto-updated `%s` via `gopress-bench --update-docs` with **7 active plugins including WooCommerce 11.3.1** on shared MariaDB 11.4 — see full [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)):\n\n", rep.GeneratedAt[:10])
-	b.WriteString("| Route (`c=8, n=100`) | GoPress (`:8080`) | PHP 8.4 WordPress (`:8081`) | Speedup |\n")
+	fmt.Fprintf(&b, "> **Measured Live Benchmarks** (auto-updated `%s` via `gopress-bench --update-docs` with **7 active plugins including WooCommerce 11.3.1** on shared MariaDB 11.4 — see full [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)). Built-in L1 RAM + Valkey edge cache vs stock PHP 8.4 WordPress, plus pure uncached dynamic execution below:\n\n", rep.GeneratedAt[:10])
+	b.WriteString("| Route (`c=8, n=100` Built-In Edge Cache) | GoPress (`:8080`) | PHP 8.4 WordPress (`:8081`) | Speedup |\n")
 	b.WriteString("| :--- | :---: | :---: | :---: |\n")
 	for _, r := range rep.CachedRoutes {
 		fmt.Fprintf(&b, "| **`%s`** (%s) | **%.0f RPS** (`p50 %.2f ms`) | %.1f RPS (`p50 %.0f ms`) | **%.0f× faster** |\n",
 			r.Path, r.Name, r.GoPress.RPS, r.GoPress.P50Ms, r.Oracle.RPS, r.Oracle.P50Ms, r.Speedup)
 	}
 	b.WriteString("\n")
-	fmt.Fprintf(&b, "- **Security & Safety Audit:** **%d / %d PASS** — Per-plugin OCap MicroVMs (`%d` warm sandboxes, `%.1f MB` total `.cas`), Zero POP-Chain `unserialize`, Parameterized SQL, SSRF Guard, Egress DLP, and XML-RPC disabled.\n",
-		rep.SecurityPassed, rep.SecurityTotal, rep.Summary.WarmSandboxes, rep.Summary.TotalCASMB)
+	if len(rep.UncachedRoutes) > 0 {
+		b.WriteString("| Pure Uncached Dynamic Route (`nocache=1`) | GoPress P50 | PHP 8.4 WordPress P50 | Dynamic Latency |\n")
+		b.WriteString("| :--- | :---: | :---: | :---: |\n")
+		for _, r := range rep.UncachedRoutes {
+			ratio := "—"
+			if r.GoPress.P50Ms > 0 && r.Oracle.P50Ms > 0 {
+				spd := r.Oracle.P50Ms / r.GoPress.P50Ms
+				if spd >= 1.0 {
+					ratio = fmt.Sprintf("**%.2f× faster**", spd)
+				} else {
+					ratio = fmt.Sprintf("%.2f× (`%.1f×` slower)", spd, 1.0/spd)
+				}
+			}
+			fmt.Fprintf(&b, "| **`%s`** (%s) | **%.1f ms** | %.1f ms | %s |\n",
+				r.Path, r.Name, r.GoPress.P50Ms, r.Oracle.P50Ms, ratio)
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b, "- **Memory & Bundle Footprint:** Go Core **`%.1f MB RSS`**, SliceVM Warm Pool (`%d` isolated sandboxes) **`%.1f MB RSS`** (**`%.1f MB`** total stack, **`%.1f MB`** `.cas` bundles with SHA-256 on-demand lazy cold modules).\n",
+		rep.Memory.GoPressCoreRSSMB, rep.Memory.SliceProcessCount, rep.Memory.SlicePoolRSSMB, rep.Memory.GoPressTotalRSSMB, rep.Memory.TotalCASMB)
+	fmt.Fprintf(&b, "- **Security & Safety Audit:** **%d / %d PASS** — Per-plugin OCap MicroVMs, Zero POP-Chain `unserialize`, Parameterized SQL, SSRF Guard, Egress DLP, and XML-RPC disabled.\n",
+		rep.SecurityPassed, rep.SecurityTotal)
 	fmt.Fprintf(&b, "- **Real-World PHP Transpilation:** **%d / %d clean PHP files (%.2f%%)** including unmodified **WooCommerce 11.3.1** (3,660 files), **ACF**, **Contact Form 7**, **Redirection**, **The SEO Framework**, and **Akismet**.\n",
 		rep.Summary.CleanPHPFiles, rep.Summary.TotalPHPFiles, safePct(rep.Summary.CleanPHPFiles, rep.Summary.TotalPHPFiles))
 	b.WriteString(readmeEndMarker)

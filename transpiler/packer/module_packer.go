@@ -113,13 +113,18 @@ func (cw *chunkedModWriter) flush() error {
 	return nil
 }
 
+// lazyModuleThreshold determines when a module switches from eager in-.cas chunk bundling to
+// on-demand SHA-256-verified lazy loading (eliminating 80%+ unused admin/CLI/legacy PHP files from Boa RAM).
+const lazyModuleThreshold = 25
+
 // BuildPluginModule transpiles ONE WordPress plugin into chunked TypeScript modules
 // (`<bundleDir>/plugins/<slug>/ts/`) AND standalone Zero-Stat BLAKE3 archive (`plugin.cas`),
-// plus `manifest.json` and `report.json`.
+// plus optional SHA-256-verified `lazy_mods.bin`, `manifest.json`, and `report.json`.
 func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl PluginSpec, sliceBin string) (*ModuleManifest, *report.BundleReport, error) {
 	modRoot := filepath.Join(bundleDir, "plugins", pl.Slug)
 	tsDir := filepath.Join(modRoot, "ts")
 	casPath := filepath.Join(modRoot, "plugin.cas")
+	lazyPath := filepath.Join(modRoot, "lazy_mods.bin")
 	repPath := filepath.Join(modRoot, "report.json")
 	manPath := filepath.Join(modRoot, "manifest.json")
 
@@ -160,8 +165,22 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	byRefFns, byRefMethods := codegen.CollectByRefTargets(dump.Files)
 	var allReports []report.FileReport
 	cw := newChunkedModWriter(tsDir)
+	useLazy := len(dump.Files) > lazyModuleThreshold
+	var lazyMods map[string]string
+	var vfsPaths []string
+	if useLazy {
+		lazyMods = make(map[string]string, len(dump.Files))
+		vfsPaths = make([]string, 0, len(dump.Files))
+	}
 	for _, f := range dump.Files {
 		vfsPath := filepath.ToSlash(filepath.Join(vfsPrefix, f.Path))
+		if useLazy && vfsPath != entryVFS {
+			body, frep := codegen.EmitModuleBodyJS(f, vfsPath, byRefFns, byRefMethods)
+			lazyMods[vfsPath] = body
+			vfsPaths = append(vfsPaths, vfsPath)
+			allReports = append(allReports, frep)
+			continue
+		}
 		stmt, frep := codegen.EmitModuleStmtWithByRef(f, vfsPath, byRefFns, byRefMethods)
 		if err := cw.add(stmt); err != nil {
 			return nil, nil, err
@@ -173,6 +192,18 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	}
 	imports := cw.imports
 	registrations := cw.registrations
+
+	var lazyFile, lazySHA string
+	var lazyBytes int64
+	if useLazy && len(lazyMods) > 0 {
+		lazyBytes, lazySHA, err = gpruntime.WriteLazyModuleArchive(lazyPath, lazyMods)
+		if err != nil {
+			return nil, nil, fmt.Errorf("module packer: write lazy archive %s: %w", pl.Slug, err)
+		}
+		lazyFile = "lazy_mods.bin"
+	} else {
+		_ = os.Remove(lazyPath)
+	}
 
 	// Write standalone plugin SliceVM worker entrypoint (ts/index.ts)
 	var entry strings.Builder
@@ -189,6 +220,10 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	entry.WriteString("  pluginEntries: [\n")
 	fmt.Fprintf(&entry, "    { slug: %q, entry: %q },\n", pl.Slug, entryVFS)
 	entry.WriteString("  ],\n")
+	if len(vfsPaths) > 0 {
+		rawPaths, _ := json.Marshal(vfsPaths)
+		fmt.Fprintf(&entry, "  vfsPaths: %s,\n", string(rawPaths))
+	}
 	entry.WriteString("  registerAll(ctx: PhpContext) {\n")
 	for _, r := range registrations {
 		entry.WriteString(r + "\n")
@@ -223,20 +258,23 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	}
 
 	manifest := &ModuleManifest{
-		Slug:        pl.Slug,
-		Kind:        "plugin",
-		Name:        metaName,
-		Version:     metaVer,
-		EntryFile:   entryWPFile,
-		CASFile:     "plugin.cas",
-		TSDir:       "ts",
-		CASBytes:    casBytes,
-		CASSHA256:   casSHA,
-		TSFiles:     len(dump.Files),
-		PHPFiles:    bundleRep.TotalFiles,
-		ParseErrors: bundleRep.FilesWithParseErr,
-		BuiltAt:     time.Now().UTC(),
-		OCap:        ocap,
+		Slug:           pl.Slug,
+		Kind:           "plugin",
+		Name:           metaName,
+		Version:        metaVer,
+		EntryFile:      entryWPFile,
+		CASFile:        "plugin.cas",
+		TSDir:          "ts",
+		CASBytes:       casBytes,
+		CASSHA256:      casSHA,
+		LazyModsFile:   lazyFile,
+		LazyModsBytes:  lazyBytes,
+		LazyModsSHA256: lazySHA,
+		TSFiles:        len(dump.Files),
+		PHPFiles:       bundleRep.TotalFiles,
+		ParseErrors:    bundleRep.FilesWithParseErr,
+		BuiltAt:        time.Now().UTC(),
+		OCap:           ocap,
 	}
 	rawMan, _ := json.MarshalIndent(manifest, "", "  ")
 	_ = os.WriteFile(manPath, rawMan, 0o644)
@@ -249,6 +287,7 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 	modRoot := filepath.Join(bundleDir, "themes", theme.Slug)
 	tsDir := filepath.Join(modRoot, "ts")
 	casPath := filepath.Join(modRoot, "theme.cas")
+	lazyPath := filepath.Join(modRoot, "lazy_mods.bin")
 	repPath := filepath.Join(modRoot, "report.json")
 	manPath := filepath.Join(modRoot, "manifest.json")
 
@@ -266,16 +305,27 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 	var allReports []report.FileReport
 	cw := newChunkedModWriter(tsDir)
 	modIdx := 0
+	lazyMods := make(map[string]string)
+	var vfsPaths []string
 
 	emitTheme := func(th ThemeSpec) (string, error) {
 		dump, err := parser.ParsePath(ctx, th.Source, th.Source)
 		if err != nil {
 			return "", err
 		}
+		useLazy := len(dump.Files) > lazyModuleThreshold
 		byRefFns, byRefMethods := codegen.CollectByRefTargets(dump.Files)
 		for _, f := range dump.Files {
 			modIdx++
 			vfsPath := filepath.ToSlash(filepath.Join("themes", th.Slug, f.Path))
+			isEager := !useLazy || strings.EqualFold(filepath.ToSlash(f.Path), "functions.php")
+			if !isEager {
+				body, frep := codegen.EmitModuleBodyJS(f, vfsPath, byRefFns, byRefMethods)
+				lazyMods[vfsPath] = body
+				vfsPaths = append(vfsPaths, vfsPath)
+				allReports = append(allReports, frep)
+				continue
+			}
 			stmt, frep := codegen.EmitModuleStmtWithByRef(f, vfsPath, byRefFns, byRefMethods)
 			if err := cw.add(stmt); err != nil {
 				return "", err
@@ -305,6 +355,18 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 	imports := cw.imports
 	registrations := cw.registrations
 
+	var lazyFile, lazySHA string
+	var lazyBytes int64
+	if len(lazyMods) > 0 {
+		lazyBytes, lazySHA, err = gpruntime.WriteLazyModuleArchive(lazyPath, lazyMods)
+		if err != nil {
+			return nil, nil, fmt.Errorf("module packer: write theme lazy archive %s: %w", theme.Slug, err)
+		}
+		lazyFile = "lazy_mods.bin"
+	} else {
+		_ = os.Remove(lazyPath)
+	}
+
 	var entry strings.Builder
 	fmt.Fprintf(&entry, "/* Auto-generated GoPress Standalone Theme Sandbox: %s */\n", theme.Slug)
 	entry.WriteString(`import { createGoPressWorker } from "./runtime/worker/index.ts";` + "\n")
@@ -326,6 +388,10 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 		fmt.Fprintf(&entry, "  parentThemeFunctions: %q,\n", parentFns)
 	}
 	entry.WriteString("  pluginEntries: [],\n")
+	if len(vfsPaths) > 0 {
+		rawPaths, _ := json.Marshal(vfsPaths)
+		fmt.Fprintf(&entry, "  vfsPaths: %s,\n", string(rawPaths))
+	}
 	entry.WriteString("  registerAll(ctx: PhpContext) {\n")
 	for _, r := range registrations {
 		entry.WriteString(r + "\n")
@@ -350,20 +416,23 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 		metaName = theme.Slug
 	}
 	manifest := &ModuleManifest{
-		Slug:        theme.Slug,
-		Kind:        "theme",
-		Name:        metaName,
-		Version:     metaVer,
-		ParentTheme: parent.Slug,
-		CASFile:     "theme.cas",
-		TSDir:       "ts",
-		CASBytes:    casBytes,
-		CASSHA256:   casSHA,
-		TSFiles:     modIdx,
-		PHPFiles:    bundleRep.TotalFiles,
-		ParseErrors: bundleRep.FilesWithParseErr,
-		BuiltAt:     time.Now().UTC(),
-		OCap:        DefaultOCapForModule("theme", modIdx),
+		Slug:           theme.Slug,
+		Kind:           "theme",
+		Name:           metaName,
+		Version:        metaVer,
+		ParentTheme:    parent.Slug,
+		CASFile:        "theme.cas",
+		TSDir:          "ts",
+		CASBytes:       casBytes,
+		CASSHA256:      casSHA,
+		LazyModsFile:   lazyFile,
+		LazyModsBytes:  lazyBytes,
+		LazyModsSHA256: lazySHA,
+		TSFiles:        modIdx,
+		PHPFiles:       bundleRep.TotalFiles,
+		ParseErrors:    bundleRep.FilesWithParseErr,
+		BuiltAt:        time.Now().UTC(),
+		OCap:           DefaultOCapForModule("theme", modIdx),
 	}
 	rawMan, _ := json.MarshalIndent(manifest, "", "  ")
 	_ = os.WriteFile(manPath, rawMan, 0o644)

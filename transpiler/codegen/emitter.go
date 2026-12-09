@@ -384,9 +384,9 @@ func EmitModuleStmt(file astbridge.FileAST, vfsPath string) (string, report.File
 	return EmitModuleStmtWithByRef(file, vfsPath, nil, nil)
 }
 
-// EmitModuleStmtWithByRef behaves like EmitModuleStmt but uses whole-module by-ref analysis to
-// eliminate redundant IIFE + VarRef wrappers on the ~99% of calls that never take reference params.
-func EmitModuleStmtWithByRef(file astbridge.FileAST, vfsPath string, byRefFns, byRefMethods map[string]bool) (string, report.FileReport) {
+// EmitModuleBodyJS transpiles a single FileAST into a pure ES2022 JS function body
+// (compatible with both static TS chunks AND on-demand lazy compilation via `new Function`).
+func EmitModuleBodyJS(file astbridge.FileAST, vfsPath string, byRefFns, byRefMethods map[string]bool) (string, report.FileReport) {
 	e := &Emitter{
 		vfsPath:      vfsPath,
 		seenCalls:    make(map[string]bool),
@@ -401,9 +401,9 @@ func EmitModuleStmtWithByRef(file astbridge.FileAST, vfsPath string, byRefFns, b
 	}
 
 	if len(file.Errors) > 0 {
-		stmt := fmt.Sprintf("  $ctx.registerModule(%s, () => null);\n", jsStr(vfsPath))
-		e.fileRep.EmittedBytes = len(stmt)
-		return stmt, e.fileRep
+		body := "return null;\n"
+		e.fileRep.EmittedBytes = len(body)
+		return body, e.fileRep
 	}
 
 	topSc := newScope()
@@ -415,14 +415,31 @@ func EmitModuleStmtWithByRef(file astbridge.FileAST, vfsPath string, byRefFns, b
 	topScope := e.popScope()
 
 	var out strings.Builder
-	fmt.Fprintf(&out, "  $ctx.registerModule(%s, ($ctx: PhpContext, __FILE__: string, __DIR__: string, __inc?: Record<string, any>): any => {\n", jsStr(vfsPath))
 	e.writeHoistedVars(&out, topScope, 2)
 	out.WriteString(bodyBuf)
+
+	body := out.String()
+	e.fileRep.EmittedBytes = len(body)
+	return body, e.fileRep
+}
+
+// EmitModuleStmtWithByRef behaves like EmitModuleStmt but uses whole-module by-ref analysis to
+// eliminate redundant IIFE + VarRef wrappers on the ~99% of calls that never take reference params.
+func EmitModuleStmtWithByRef(file astbridge.FileAST, vfsPath string, byRefFns, byRefMethods map[string]bool) (string, report.FileReport) {
+	body, rep := EmitModuleBodyJS(file, vfsPath, byRefFns, byRefMethods)
+	if len(file.Errors) > 0 {
+		stmt := fmt.Sprintf("  $ctx.registerModule(%s, () => null);\n", jsStr(vfsPath))
+		rep.EmittedBytes = len(stmt)
+		return stmt, rep
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "  $ctx.registerModule(%s, ($ctx, __FILE__, __DIR__, __inc) => {\n", jsStr(vfsPath))
+	out.WriteString(body)
 	out.WriteString("  });\n")
 
 	stmt := out.String()
-	e.fileRep.EmittedBytes = len(stmt)
-	return stmt, e.fileRep
+	rep.EmittedBytes = len(stmt)
+	return stmt, rep
 }
 
 // EmitFile transpiles a single FileAST into a self-contained TypeScript module string plus a FileReport.
@@ -512,7 +529,7 @@ func (e *Emitter) writeHoistedVars(dst *strings.Builder, s *scope, indentLevel i
 		}
 	}
 	if s.hasExtract {
-		fmt.Fprintf(dst, "%sconst __ext: Record<string, any> = {};\n", pad)
+		fmt.Fprintf(dst, "%sconst __ext = {};\n", pad)
 	}
 	if len(s.refs) > 0 {
 		rNames := make([]string, 0, len(s.refs))
@@ -524,9 +541,9 @@ func (e *Emitter) writeHoistedVars(dst *strings.Builder, s *scope, indentLevel i
 		sort.Strings(rNames)
 		for _, n := range rNames {
 			if s.isTopLevel {
-				fmt.Fprintf(dst, "%slet %s: any = new Ref(__inc?.[%s] ?? null);\n", pad, phpVarIdent(n), jsStr(n))
+				fmt.Fprintf(dst, "%slet %s = new Ref(__inc?.[%s] ?? null);\n", pad, phpVarIdent(n), jsStr(n))
 			} else {
-				fmt.Fprintf(dst, "%slet %s: any = new Ref(null);\n", pad, phpVarIdent(n))
+				fmt.Fprintf(dst, "%slet %s = new Ref(null);\n", pad, phpVarIdent(n))
 			}
 		}
 	}
@@ -542,9 +559,9 @@ func (e *Emitter) writeHoistedVars(dst *strings.Builder, s *scope, indentLevel i
 	sort.Strings(names)
 	for _, n := range names {
 		if s.isTopLevel {
-			fmt.Fprintf(dst, "%slet %s: any = __inc?.[%s] ?? null;\n", pad, phpVarIdent(n), jsStr(n))
+			fmt.Fprintf(dst, "%slet %s = __inc?.[%s] ?? null;\n", pad, phpVarIdent(n), jsStr(n))
 		} else {
-			fmt.Fprintf(dst, "%slet %s: any = null;\n", pad, phpVarIdent(n))
+			fmt.Fprintf(dst, "%slet %s = null;\n", pad, phpVarIdent(n))
 		}
 	}
 }

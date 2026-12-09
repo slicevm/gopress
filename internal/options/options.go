@@ -199,26 +199,31 @@ func (s *Store) Add(ctx context.Context, name string, value any, autoload string
 
 // Update mimics WordPress's update_option($option, $value).
 func (s *Store) Update(ctx context.Context, name string, value any) error {
+	_, err := s.UpdateChanged(ctx, name, value)
+	return err
+}
+
+// UpdateChanged mimics WordPress's update_option($option, $value), returning (false, nil) when the value is unchanged.
+func (s *Store) UpdateChanged(ctx context.Context, name string, value any) (bool, error) {
 	raw, err := phpser.MaybeSerialize(value)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Canonical WordPress short-circuit: skip DB SELECT/UPDATE and version bump when value is unchanged!
 	s.mu.RLock()
 	if cachedRaw, ok := s.cache[name]; ok && cachedRaw == raw {
 		s.mu.RUnlock()
-		return nil
+		return false, nil
 	}
 	s.mu.RUnlock()
 
 	table := s.wpdb.MustTable("options")
 	row, err := s.wpdb.GetRow(ctx, "SELECT option_id, option_value FROM `"+table+"` WHERE option_name = ? LIMIT 1", name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if row == nil {
-		_, err = s.Add(ctx, name, value, "yes")
-		return err
+		return s.Add(ctx, name, value, "yes")
 	}
 	oldRaw := fmt.Sprint(row["option_value"])
 	if oldRaw == raw {
@@ -226,14 +231,14 @@ func (s *Store) Update(ctx context.Context, name string, value any) error {
 		s.cache[name] = raw
 		delete(s.miss, name)
 		s.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	oldVal := phpser.MaybeUnserialize(oldRaw)
 	if s.hooks != nil {
 		_ = s.hooks.DoAction(ctx, "update_option", name, oldVal, value)
 	}
 	if _, err := s.wpdb.Update(ctx, table, map[string]any{"option_value": raw}, map[string]any{"option_name": name}); err != nil {
-		return err
+		return false, err
 	}
 	s.mu.Lock()
 	s.cache[name] = raw
@@ -246,7 +251,7 @@ func (s *Store) Update(ctx context.Context, name string, value any) error {
 		_ = s.hooks.DoAction(ctx, "update_option_"+name, oldVal, value, name)
 		_ = s.hooks.DoAction(ctx, "updated_option", name, oldVal, value)
 	}
-	return nil
+	return true, nil
 }
 
 // Delete mimics delete_option($option).

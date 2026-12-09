@@ -118,10 +118,21 @@ export class PhpGenerator {
 }
 
 export class PhpArray {
+  static _dirtyList: PhpArray[] = [];
   readonly __isPhpArray = true;
   _dirty = false;
+  _tracked = false;
   private map: Map<PhpKey, any> = new Map();
   private nextInt = 0;
+
+  private markDirty(): void {
+    if (!this._dirty) {
+      this._dirty = true;
+      if (this._tracked) {
+        PhpArray._dirtyList.push(this);
+      }
+    }
+  }
 
   constructor(entries?: Array<[PhpKey | null, any]>) {
     if (entries) {
@@ -211,7 +222,7 @@ export class PhpArray {
     if (key === null || key === undefined) {
       return this.push(value);
     }
-    this._dirty = true;
+    this.markDirty();
     const k = normalizePhpKey(key);
     if (typeof k === "number" && k >= this.nextInt) {
       this.nextInt = k + 1;
@@ -221,7 +232,7 @@ export class PhpArray {
   }
 
   push(...values: any[]): number {
-    this._dirty = true;
+    this.markDirty();
     for (const v of values) {
       this.map.set(this.nextInt, v);
       this.nextInt++;
@@ -230,17 +241,18 @@ export class PhpArray {
   }
 
   unset(key: any): void {
-    this._dirty = true;
+    this.markDirty();
     this.map.delete(normalizePhpKey(key));
   }
 
   clear(): void {
-    this._dirty = true;
+    this.markDirty();
     this.map.clear();
     this.nextInt = 0;
   }
 
   snapshotRaw(): { entries: Array<[PhpKey, any]>; nextInt: number } {
+    this._tracked = true;
     this._dirty = false;
     return { entries: Array.from(this.map.entries()), nextInt: this.nextInt };
   }

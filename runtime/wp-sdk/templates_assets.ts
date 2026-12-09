@@ -51,7 +51,7 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
       const clean = rawName.replace(/^\/+/, "");
       for (const dir of themeDirs) {
         const candidate = `${dir}/${clean}`;
-        if (ctx.modules.has(candidate) || ctx.vfsFiles.has(candidate)) {
+        if (ctx.modules.has(candidate) || ctx.vfsPaths.has(candidate) || ctx.vfsFiles.has(candidate)) {
           located = `/var/www/html/wp-content/${candidate}`;
           break;
         }

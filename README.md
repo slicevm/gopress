@@ -12,7 +12,7 @@ GoPress replaces WordPress's single-process Zend PHP runtime with a **high-concu
 
 | Pillar | Legacy PHP WordPress | **GoPress (Go Core + SliceVM MicroVMs)** |
 | :--- | :--- | :--- |
-| **Throughput & Latency** | `4–12 RPS` (`220–600 ms` P50 under load) | **`6,000–9,900+ RPS`** (`~0.5 ms` P50) — Go Core + L1 RAM/Valkey Edge Cache + Single-Flight + Batched/Parallel Hooks |
+| **Throughput & Latency** | `4–12 RPS` (`220–600 ms` P50 under load) | **`6,000–10,000+ RPS`** (`~0.5 ms` P50) — Go Core + L1 RAM/Valkey Edge Cache + Single-Flight + Batched/Parallel Hooks |
 | **Plugin Security Model** | Shared root PHP process — 1 vulnerable plugin owns your entire server & DB | **Per-Plugin OCap MicroVMs** — independent CPU fuel limits, RAM cages, deny-all network allowlists, DB-write & mail capability gates |
 | **Deserialization & SQL** | PHP Object Injection (POP chains) & raw SQL concatenation risk | **Passive Safe `unserialize()`** (zero gadget execution), **100% Parameterized `$wpdb`**, **SSRF Private-IP Guard**, **Egress Secret DLP**, **XML-RPC Disabled** |
 | **AI & Agentic Operations** | Bolted-on third-party plugins with brittle hooks | **Native 3-Mode AI Copilot** (OpenAI / OpenRouter / Ollama / Groq) with **HITL Approval Gating**, Credential-Vaulted Migration, Gutenberg+ACF Drafting, and **SliceVM MCP** |
@@ -24,18 +24,25 @@ GoPress replaces WordPress's single-process Zend PHP runtime with a **high-concu
 ## Live Benchmarks & Safety Scorecard
 
 <!-- GOPRESS-BENCH:START -->
-> **Measured Live Benchmarks** (auto-updated `2026-12-09` via `gopress-bench --update-docs` with **7 active plugins including WooCommerce 11.3.1** on shared MariaDB 11.4 — see full [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)):
+> **Measured Live Benchmarks** (auto-updated `2026-12-09` via `gopress-bench --update-docs` with **7 active plugins including WooCommerce 11.3.1** on shared MariaDB 11.4 — see full [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)). Built-in L1 RAM + Valkey edge cache vs stock PHP 8.4 WordPress, plus pure uncached dynamic execution below:
 
-| Route (`c=8, n=100`) | GoPress (`:8080`) | PHP 8.4 WordPress (`:8081`) | Speedup |
+| Route (`c=8, n=100` Built-In Edge Cache) | GoPress (`:8080`) | PHP 8.4 WordPress (`:8081`) | Speedup |
 | :--- | :---: | :---: | :---: |
-| **`/`** (Homepage (Full Stack)) | **8059 RPS** (`p50 0.73 ms`) | 4.2 RPS (`p50 867 ms`) | **1905× faster** |
-| **`/about/`** (About Page (ACF + TSF SEO)) | **5678 RPS** (`p50 0.54 ms`) | 4.8 RPS (`p50 543 ms`) | **1185× faster** |
-| **`/contact/`** (Contact Page (CF7 Shortcode)) | **9981 RPS** (`p50 0.53 ms`) | 7.3 RPS (`p50 314 ms`) | **1373× faster** |
-| **`/shop/`** (WooCommerce Shop Catalog) | **9934 RPS** (`p50 0.53 ms`) | 4.9 RPS (`p50 406 ms`) | **2015× faster** |
-| **`/wp-json/wp/v2/posts`** (WP Core REST API (/posts)) | **8690 RPS** (`p50 1.04 ms`) | 5.1 RPS (`p50 617 ms`) | **1711× faster** |
-| **`/wp-json/wc/store/v1/products`** (WooCommerce Store API (/products)) | **9970 RPS** (`p50 0.53 ms`) | 10.9 RPS (`p50 225 ms`) | **916× faster** |
+| **`/`** (Homepage (Full Stack)) | **8217 RPS** (`p50 0.55 ms`) | 4.6 RPS (`p50 524 ms`) | **1779× faster** |
+| **`/about/`** (About Page (ACF + TSF SEO)) | **3823 RPS** (`p50 1.29 ms`) | 5.2 RPS (`p50 580 ms`) | **731× faster** |
+| **`/contact/`** (Contact Page (CF7 Shortcode)) | **9542 RPS** (`p50 0.53 ms`) | 6.2 RPS (`p50 348 ms`) | **1539× faster** |
+| **`/shop/`** (WooCommerce Shop Catalog) | **6049 RPS** (`p50 0.54 ms`) | 5.0 RPS (`p50 649 ms`) | **1198× faster** |
+| **`/wp-json/wp/v2/posts`** (WP Core REST API (/posts)) | **9645 RPS** (`p50 0.53 ms`) | 5.9 RPS (`p50 375 ms`) | **1643× faster** |
+| **`/wp-json/wc/store/v1/products`** (WooCommerce Store API (/products)) | **10069 RPS** (`p50 0.52 ms`) | 12.4 RPS (`p50 214 ms`) | **809× faster** |
 
-- **Security & Safety Audit:** **9 / 9 PASS** — Per-plugin OCap MicroVMs (`8` warm sandboxes, `216.7 MB` total `.cas`), Zero POP-Chain `unserialize`, Parameterized SQL, SSRF Guard, Egress DLP, and XML-RPC disabled.
+| Pure Uncached Dynamic Route (`nocache=1`) | GoPress P50 | PHP 8.4 WordPress P50 | Dynamic Latency |
+| :--- | :---: | :---: | :---: |
+| **`/`** (Homepage (Uncached SSR)) | **586.2 ms** | 2310.0 ms | **3.94× faster** |
+| **`/shop/`** (WooCommerce Shop (Uncached SSR)) | **1118.5 ms** | 729.8 ms | 0.65× (`1.5×` slower) |
+| **`/wp-json/wc/store/v1/cart`** (WC Store API Cart (Uncached)) | **556.1 ms** | 340.6 ms | 0.61× (`1.6×` slower) |
+
+- **Memory & Bundle Footprint:** Go Core **`36.4 MB RSS`**, SliceVM Warm Pool (`8` isolated sandboxes) **`547.0 MB RSS`** (**`583.4 MB`** total stack, **`46.4 MB`** `.cas` bundles with SHA-256 on-demand lazy cold modules).
+- **Security & Safety Audit:** **9 / 9 PASS** — Per-plugin OCap MicroVMs, Zero POP-Chain `unserialize`, Parameterized SQL, SSRF Guard, Egress DLP, and XML-RPC disabled.
 - **Real-World PHP Transpilation:** **4665 / 4667 clean PHP files (99.96%)** including unmodified **WooCommerce 11.3.1** (3,660 files), **ACF**, **Contact Form 7**, **Redirection**, **The SEO Framework**, and **Akismet**.
 <!-- GOPRESS-BENCH:END -->
 
@@ -71,7 +78,7 @@ GoPress is built from day one to be **AI-native and safe for autonomous agents**
 Every PHP language feature, SPL interface, Reflection API, and WordPress Core hook in GoPress is implemented **generically** — zero plugin-specific shortcuts:
 
 - **Full Unmodified WooCommerce 11.3.1 (3,660 PHP files):**
-  - Cleanly transpiles `3,660 / 3,660` PHP files (`0` parse errors, `0` unsupported AST nodes) into a `131 MB` chunked `.cas` sandbox.
+  - Cleanly transpiles `3,660 / 3,660` PHP files (`0` parse errors, `0` unsupported AST nodes) into a **`6.1 MB` `.cas` sandbox** with a SHA-256-verified on-demand lazy cold module archive (boots in `~4.5s`, ~`188 MB` isolated RSS).
   - Runs `WC_Install::create_tables()` (`36` custom MariaDB tables via Go `dbDelta()`), **HPOS** (`wp_wc_orders`, `wp_wc_order_addresses`, `wp_wc_order_operational_data`), `[products]` storefront catalog, Store API (`/wp-json/wc/store/v1/products`, `/cart`, `/checkout`), `wc-ajax` cart sessions + multi-`Set-Cookie`, COD `process_payment()` → `wc-processing`, rendered transactional emails (`extract()` + `include` templates) delivered live via SMTP/Mailpit, WP-Admin notices, and WP-Cron / Action Scheduler!
 - **Verified Complex Plugin Suite (Differential Parity vs PHP 8.4 WordPress 7.1.5):**
   - **WooCommerce 11.3.1** (E-Commerce / DI Container / Reflection / HPOS / Store API)

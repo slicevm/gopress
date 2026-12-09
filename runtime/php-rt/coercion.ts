@@ -137,6 +137,10 @@ export function phpSet(target: any, key: any, value: any): any {
       target.offsetSet(key, stored);
       return stored;
     }
+    if (target.__gp_tracked) {
+      if (!Object.prototype.hasOwnProperty.call(target, key)) newPropObjs.add(target);
+      dirtyPropObjs.add(target);
+    }
     target[key] = stored;
   }
   return stored;
@@ -172,6 +176,7 @@ export function phpArrayUnset(target: any, key: any): void {
     target.offsetUnset(key);
     return;
   }
+  if (target.__gp_tracked) dirtyPropObjs.add(target);
   delete target[key];
 }
 
@@ -253,6 +258,10 @@ export function phpSetPath(target: any, dims: any[], val: any): any {
       let next = cur[k];
       if (next === null || next === undefined || next === false || next === "") {
         next = new PhpArray();
+        if (cur.__gp_tracked) {
+          if (!Object.prototype.hasOwnProperty.call(cur, k)) newPropObjs.add(cur);
+          dirtyPropObjs.add(cur);
+        }
         cur[k] = next;
       }
       cur = next;
@@ -260,6 +269,10 @@ export function phpSetPath(target: any, dims: any[], val: any): any {
   }
   return phpSet(cur, dims[dims.length - 1], val);
 }
+
+// O(mutated) dirty-object tracking for boot-snapshotted PHP instances (eliminates O(N) heap scans per request)
+export const dirtyPropObjs = new Set<any>();
+export const newPropObjs = new Set<any>();
 
 export function phpPropSet(obj: any, name: string, val: any): any {
   obj = deref(obj);
@@ -278,6 +291,12 @@ export function phpPropSet(obj: any, name: string, val: any): any {
         }
       }
     }
+  }
+  if (obj.__gp_tracked) {
+    if (!Object.prototype.hasOwnProperty.call(obj, name)) {
+      newPropObjs.add(obj);
+    }
+    dirtyPropObjs.add(obj);
   }
   obj[name] = val;
   return val;
@@ -313,6 +332,9 @@ export function phpPropUnset(obj: any, name: string): void {
         exitMagicGuard(magicUnsetGuard, obj, name);
       }
     }
+  }
+  if (obj.__gp_tracked) {
+    dirtyPropObjs.add(obj);
   }
   delete obj[name];
 }

@@ -74,20 +74,7 @@ func TestWooCommercePhaseBEmpirical(t *testing.T) {
 	_ = eng.Options.Update(ctx, "woocommerce_currency", "USD")
 	_ = eng.Options.Update(ctx, "woocommerce_default_country", "US:CA")
 
-	rpcCalls := 0
-	rpcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req lifecycle.HostCallRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, `{"ok":false,"error":"bad json"}`, 400)
-			return
-		}
-		rpcCalls++
-		resp := eng.HandleHostCall(r.Context(), req)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
-	}))
-	defer rpcSrv.Close()
-
+	var lazyStore *gpruntime.LazyModuleStore
 	tsDir := os.Getenv("GOPRESS_WC_TS_DIR")
 	if tsDir == "" {
 		if repoBundles, err := filepath.Abs(filepath.Join("..", "..", "bundles", "plugins", "woocommerce", "ts")); err == nil {
@@ -99,6 +86,31 @@ func TestWooCommercePhaseBEmpirical(t *testing.T) {
 	if tsDir == "" {
 		tsDir = `C:\Users\shlom\.gemini\antigravity\brain\66c59948-2ec5-4e15-9046-b549b0122f68\scratch\wc_bundle\plugins\woocommerce\ts`
 	}
+	if ls, lsErr := gpruntime.OpenLazyModuleStore(filepath.Join(filepath.Dir(tsDir), "lazy_mods.bin"), ""); lsErr == nil {
+		lazyStore = ls
+		defer lazyStore.Close()
+	}
+
+	rpcCalls := 0
+	rpcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req lifecycle.HostCallRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, `{"ok":false,"error":"bad json"}`, 400)
+			return
+		}
+		rpcCalls++
+		if req.Op == "load_lazy_module" && lazyStore != nil {
+			if code, ok := lazyStore.Get(fmt.Sprint(req.Params["path"])); ok {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(lifecycle.HostCallResponse{OK: true, Data: map[string]any{"code": code}})
+				return
+			}
+		}
+		resp := eng.HandleHostCall(r.Context(), req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer rpcSrv.Close()
 	entryPath := filepath.Join(tsDir, "index.ts")
 	if _, err := os.Stat(entryPath); err != nil {
 		entryPath = filepath.Join(tsDir, "diag_boot.ts")
@@ -109,17 +121,20 @@ func TestWooCommercePhaseBEmpirical(t *testing.T) {
 	}
 	lines := strings.Split(string(diagSrc), "\n")
 	var imports, regs []string
+	var vfsPathsLine string
 	for _, l := range lines {
 		trim := strings.TrimSpace(l)
 		if strings.HasPrefix(trim, `import { register as reg_`) || strings.HasPrefix(trim, `import { register as chunk_`) {
 			imports = append(imports, trim)
 		} else if (strings.HasPrefix(trim, "reg_") || strings.HasPrefix(trim, "chunk_")) && strings.HasSuffix(trim, "(ctx);") {
 			regs = append(regs, "  "+trim)
+		} else if strings.HasPrefix(trim, "vfsPaths:") {
+			vfsPathsLine = strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(trim, "vfsPaths:")), ",")
 		}
 	}
 
 	var b strings.Builder
-	b.WriteString(`import { PhpContext } from "./runtime/php-rt/context.ts";` + "\n")
+	b.WriteString(`import { PhpContext, compileLazyModule } from "./runtime/php-rt/context.ts";` + "\n")
 	b.WriteString(`import { HostBridge } from "./runtime/wp-sdk/bridge.ts";` + "\n")
 	b.WriteString(`import { installWordPressAPI } from "./runtime/wp-sdk/wp_api.ts";` + "\n")
 	for _, imp := range imports {
@@ -140,7 +155,14 @@ bridge.seedOptions({
 });
 const state = { query: null, posts: [], postIdx: -1, currentPost: null, user: null, themeSlug: "twentytwentyone", parentThemeSlug: "", isAdmin: false };
 installWordPressAPI(ctx, bridge, state);
+ctx.lazyLoader = (vfsPath: string) => {
+  const res = bridge.callHost("load_lazy_module", { path: vfsPath });
+  return res && typeof res.code === "string" ? compileLazyModule(res.code) : null;
+};
 `, rpcSrv.URL)
+	if vfsPathsLine != "" {
+		fmt.Fprintf(&b, "ctx.registerVfsPaths(%s);\n", vfsPathsLine)
+	}
 	for _, r := range regs {
 		b.WriteString(r + "\n")
 	}

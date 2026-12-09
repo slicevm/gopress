@@ -4,7 +4,7 @@
  * themes & plugins into a single Zero-Stat BLAKE3 .cas archive via `slice pack`.
  */
 
-import { PhpArray, PhpContext, PhpExitSignal, phpStr } from "../php-rt/context.ts";
+import { PhpArray, PhpContext, PhpExitSignal, compileLazyModule, dirtyPropObjs, newPropObjs, phpStr } from "../php-rt/context.ts";
 import { HostBridge } from "../wp-sdk/bridge.ts";
 import { RequestState, WP_Post, installWordPressAPI } from "../wp-sdk/wp_api.ts";
 
@@ -23,6 +23,7 @@ export interface BundleDescriptor {
   themeFunctions?: string;
   parentThemeFunctions?: string;
   pluginEntries: Array<{ slug: string; entry: string }>;
+  vfsPaths?: string[];
   registerAll(ctx: PhpContext): void;
 }
 
@@ -56,6 +57,20 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   const localDefinedClasses = new Set<string>();
   const installedRemoteFns = new Set<string>();
   const installedRemoteClasses = new Set<string>();
+  if (Array.isArray(bundle.vfsPaths) && bundle.vfsPaths.length > 0) {
+    ctx.registerVfsPaths(bundle.vfsPaths);
+  }
+  ctx.lazyLoader = (vfsPath: string) => {
+    const res = bridge.callHost("load_lazy_module", { path: vfsPath });
+    if (res && typeof res.code === "string") {
+      try {
+        return compileLazyModule(res.code);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
   bundle.registerAll(ctx);
 
   let booted = false;
@@ -66,13 +81,14 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   // Shared-nothing PHP request heap snapshot: Slice.restore() resets KV/sandbox state but keeps
   // JS heap objects live across requests, so we snapshot all mutable PHP globals/statics, class
   // static properties, and reachable boot-time singleton instances once after boot and restore
-  // them in <0.1ms at the start of every request.
+  // ONLY the mutated entries in O(changed) (~1-2ms) at the start of every request.
   interface HeapSnapshot {
     globalValues: Array<[string, any]>;
     globalKeys: Set<string>;
-    objectProps: Array<[any, string, any]>;
-    objectKeys: Array<[any, number, Set<string>]>;
-    trackedArrays: Array<[PhpArray, Array<[any, any]>, number]>;
+    staticProps: Array<[any, string, any]>;
+    objPropMap: Map<any, Array<[string, any]>>;
+    objKeyMap: Map<any, Set<string>>;
+    trackedArraysMap: Map<PhpArray, [Array<[any, any]>, number]>;
     trackedJsArrays: Array<[any[], any[]]>;
     hookLists: Map<string, any[]>;
     callbackIds: Set<string>;
@@ -80,6 +96,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     didActionCounts: Map<string, number>;
   }
   let bootHeap: HeapSnapshot | null = null;
+  let bootRestHooks: Array<{ tag: string; rec: any }> = [];
+  let cachedBootHooks: Array<{ id: string; tag: string; priority: number; accepted_args: number; source: string }> | null = null;
   let heapDirty = false;
 
   function scanReachableIntoSnap(snap: HeapSnapshot, roots: any[], seenObj: Set<any>, seenArr: Set<any>): void {
@@ -91,7 +109,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         if (seenArr.has(v)) return;
         seenArr.add(v);
         const raw = v.snapshotRaw();
-        snap.trackedArrays.push([v, raw.entries, raw.nextInt]);
+        snap.trackedArraysMap.set(v, [raw.entries, raw.nextInt]);
         for (let i = 0; i < raw.entries.length; i++) enqueue(raw.entries[i][1]);
         return;
       }
@@ -112,26 +130,35 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
 
     for (const r of roots) enqueue(r);
 
-    const skipFuncProps = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref"]);
+    const skipFuncProps = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref", "__gp_tracked"]);
     while (queue.length > 0) {
       const obj = queue.shift();
       const isFn = typeof obj === "function";
-      const enumKeys = Object.keys(obj);
-      const keySet = new Set<string>(enumKeys);
-      let hasMutableProps = false;
+      const keySet = new Set<string>();
+      const propsList: Array<[string, any]> = [];
       for (const k of Object.getOwnPropertyNames(obj)) {
+        if (k === "__gp_tracked") continue;
         keySet.add(k);
         if (isFn && skipFuncProps.has(k)) continue;
         const desc = Object.getOwnPropertyDescriptor(obj, k);
         if (!desc || !desc.writable || desc.get || desc.set) continue;
         // Skip static/prototype method functions on classes (immutable at runtime!)
         if (isFn && typeof desc.value === "function") continue;
-        hasMutableProps = true;
-        snap.objectProps.push([obj, k, desc.value]);
+        if (isFn) {
+          snap.staticProps.push([obj, k, desc.value]);
+        } else {
+          propsList.push([k, desc.value]);
+        }
         enqueue(desc.value);
       }
-      if (!isFn || hasMutableProps || enumKeys.length > 0) {
-        snap.objectKeys.push([obj, enumKeys.length, keySet]);
+      if (!isFn) {
+        try {
+          if (!obj.__gp_tracked) {
+            Object.defineProperty(obj, "__gp_tracked", { value: true, enumerable: false, configurable: true });
+          }
+        } catch {}
+        snap.objPropMap.set(obj, propsList);
+        snap.objKeyMap.set(obj, keySet);
       }
     }
   }
@@ -140,9 +167,10 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     const snap: HeapSnapshot = {
       globalValues: [],
       globalKeys: new Set(ctx.globals.keys()),
-      objectProps: [],
-      objectKeys: [],
-      trackedArrays: [],
+      staticProps: [],
+      objPropMap: new Map(),
+      objKeyMap: new Map(),
+      trackedArraysMap: new Map(),
       trackedJsArrays: [],
       hookLists: new Map(),
       callbackIds: new Set(bridge.callbacksById.keys()),
@@ -170,16 +198,17 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       }
     }
     scanReachableIntoSnap(snap, roots, seenObj, seenArr);
+    PhpArray._dirtyList.length = 0;
+    dirtyPropObjs.clear();
+    newPropObjs.clear();
     return snap;
   }
 
   /** Snapshots newly created objects (e.g. REST controllers registered during boot-time rest_api_init)
    *  without overwriting any pre-init objects already captured in snap. */
   function snapshotExtraObjects(snap: HeapSnapshot, roots: any[]): void {
-    const seenObj = new Set<any>();
-    for (let i = 0; i < snap.objectKeys.length; i++) seenObj.add(snap.objectKeys[i][0]);
-    const seenArr = new Set<any>();
-    for (let i = 0; i < snap.trackedArrays.length; i++) seenArr.add(snap.trackedArrays[i][0]);
+    const seenObj = new Set<any>(snap.objKeyMap.keys());
+    const seenArr = new Set<any>(snap.trackedArraysMap.keys());
     for (let i = 0; i < snap.trackedJsArrays.length; i++) seenArr.add(snap.trackedJsArrays[i][0]);
     scanReachableIntoSnap(snap, roots, seenObj, seenArr);
   }
@@ -196,13 +225,18 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       const ref = ctx.globals.get(gName);
       if (ref && ref.value !== val) ref.value = val;
     }
-    // 2. O(changed) restore of mutated PhpArrays (dirty-tracked!)
-    for (let i = 0; i < snap.trackedArrays.length; i++) {
-      const [arr, entries, nextInt] = snap.trackedArrays[i];
-      if (arr._dirty) {
-        arr.restoreRaw(entries, nextInt);
+    // 2. True O(mutated) restore of dirty PhpArrays via global dirty list!
+    const dirtyArrs = PhpArray._dirtyList;
+    for (let i = 0; i < dirtyArrs.length; i++) {
+      const arr = dirtyArrs[i];
+      const saved = snap.trackedArraysMap.get(arr);
+      if (saved) {
+        arr.restoreRaw(saved[0], saved[1]);
+      } else {
+        arr._dirty = false;
       }
     }
+    dirtyArrs.length = 0;
     // 3. Restore mutated JS arrays only if length or element changed
     for (let i = 0; i < snap.trackedJsArrays.length; i++) {
       const [arr, copy] = snap.trackedJsArrays[i];
@@ -217,11 +251,12 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         for (let j = 0; j < copy.length; j++) arr[j] = copy[j];
       }
     }
-    // 4. Delete dynamically added properties on tracked objects (O(1) fast-path check!)
-    for (let i = 0; i < snap.objectKeys.length; i++) {
-      const [obj, origEnumCount, origKeys] = snap.objectKeys[i];
-      const curKeys = Object.keys(obj);
-      if (curKeys.length > origEnumCount) {
+    // 4. Delete dynamically added properties ONLY on objects that gained new props during the request!
+    if (newPropObjs.size > 0) {
+      for (const obj of newPropObjs) {
+        const origKeys = snap.objKeyMap.get(obj);
+        if (!origKeys) continue;
+        const curKeys = Object.keys(obj);
         for (let j = 0; j < curKeys.length; j++) {
           const k = curKeys[j];
           if (!origKeys.has(k)) {
@@ -229,11 +264,23 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           }
         }
       }
+      newPropObjs.clear();
     }
-    // 5. Restore mutated object properties only when value changed
-    for (let i = 0; i < snap.objectProps.length; i++) {
-      const [obj, k, val] = snap.objectProps[i];
-      if (obj[k] !== val) obj[k] = val;
+    // 5. Restore mutated instance properties ONLY on dirty tracked objects + class static props!
+    if (dirtyPropObjs.size > 0) {
+      for (const obj of dirtyPropObjs) {
+        const props = snap.objPropMap.get(obj);
+        if (!props) continue;
+        for (let j = 0; j < props.length; j++) {
+          const [k, val] = props[j];
+          if (obj[k] !== val) obj[k] = val;
+        }
+      }
+      dirtyPropObjs.clear();
+    }
+    for (let i = 0; i < snap.staticProps.length; i++) {
+      const [cls, k, val] = snap.staticProps[i];
+      if (cls[k] !== val) cls[k] = val;
     }
     // 6. Restore hooks, callbacks, REST routes & did_action counts
     bridge.hooks.clear();
@@ -321,6 +368,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     const base = bridge.exportManifest();
     return {
       ...base,
+      hooks: cachedBootHooks ?? base.hooks,
       module_slug: bridge.moduleSlug,
       module_kind: bundle.moduleKind || "site",
       exported_functions: Array.from(localDefinedFns),
@@ -392,7 +440,20 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     // (saving ~75% CPU fuel & latency; the live request immediately executes its own init/rest_api_init).
     if (payload.op === "boot" || payload.op === "warm") {
       try { ctx.callFn("do_action", ["init"]); } catch {}
+      const preRestCbIds = new Set<string>(bridge.callbacksById.keys());
       try { ctx.callFn("do_action", ["rest_api_init"]); } catch {}
+      // Record hooks added specifically by rest_api_init (e.g. rest_post_dispatch / Cart-Token / Nonce headers)
+      // so live invoke_rest requests can re-attach them in O(1) without re-instantiating all REST controllers!
+      bootRestHooks = [];
+      const restRoots: any[] = [];
+      for (const [tag, list] of bridge.hooks.entries()) {
+        for (const rec of list) {
+          if (!preRestCbIds.has(rec.id)) {
+            bootRestHooks.push({ tag, rec });
+            if (rec.cb instanceof PhpArray) restRoots.push(rec.cb.get(0));
+          }
+        }
+      }
       bridge.pendingRedirect = null;
       bridge.pendingHeaders = {};
       ctx.responseHeaders.length = 0;
@@ -403,11 +464,13 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       // and snapshot newly created REST controller instances (so per-request caches like has_cart_token reset).
       preInitSnap.callbackIds = new Set(bridge.callbacksById.keys());
       preInitSnap.restRouteIds = new Set(bridge.restRoutes.keys());
-      const restRoots: any[] = [];
       for (const rr of bridge.restRoutes.values()) {
         if (rr.cb instanceof PhpArray) restRoots.push(rr.cb.get(0));
         if (rr.permissionCb instanceof PhpArray) restRoots.push(rr.permissionCb.get(0));
       }
+      // Capture full boot-discovered hooks (including init-registered hooks like wp_head & wpcf7_form_elements)
+      // BEFORE restoreBootHeap resets bridge.hooks back to clean pre-init state for shared-nothing requests!
+      cachedBootHooks = bridge.exportManifest().hooks;
       snapshotExtraObjects(preInitSnap, restRoots);
       restoreBootHeap(preInitSnap);
     }
@@ -477,6 +540,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       ctx.responseHeaders.length = 0;
       ctx.responseStatusCode = 200;
       bridge.runtimeCache.clear();
+      bridge.cacheMissKeys.clear();
+      bridge.reqReadCache.clear();
       bridge.enqueuedStyles = [];
       bridge.enqueuedScripts = [];
       bridge.localizedScripts = [];
@@ -513,6 +578,11 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
 
     state.query = payload.query ?? null;
     state.posts = Array.isArray(payload.query?.Posts) ? payload.query.Posts.map((r: any) => new WP_Post(r)) : [];
+    if (Array.isArray(payload.query?.Posts)) {
+      for (const r of payload.query.Posts) {
+        if (r && r.ID) bridge.reqReadCache.set(`post:${Number(r.ID)}`, r);
+      }
+    }
     state.postIdx = -1;
     state.currentPost = state.posts[0] ?? null;
     state.user = payload.user ?? null;
@@ -660,6 +730,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           case "invoke_hook_batch": {
             resetPerRequest(payload);
             const hookTag = typeof payload.hook === "string" ? payload.hook : "";
+            if (hookTag === "shutdown" && reqFiredActions.has("__rest_shutdown_done")) {
+              return jsonResponse({ ok: true, value: payload.value, output: "", exited: false, ...drainResponseMeta() });
+            }
             const cbIds: string[] = Array.isArray(payload.callback_ids) ? payload.callback_ids : [];
             const isAction = Boolean(payload.is_action);
             const baseArgs = Array.isArray(payload.args) ? payload.args : [];
@@ -725,11 +798,10 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             resetPerRequest(payload);
             const rec = bridge.callbacksById.get(payload.callback_id);
             if (!rec) return jsonResponse({ ok: true, value: payload.value, output: "", ...drainResponseMeta() });
-            // Resolve against live request-scoped bridge.hooks so hooks conditionally registered
-            // only during boot-time init (e.g. frontend-only hooks on a REST request) do NOT fire
-            // stale boot instances, while hooks re-registered by this request's init() fire on
-            // the fresh request-scoped object instance!
             const hookTag = typeof payload.hook === "string" && payload.hook ? payload.hook : rec.tag;
+            if (hookTag === "shutdown" && reqFiredActions.has("__rest_shutdown_done")) {
+              return jsonResponse({ ok: true, value: payload.value, output: "", exited: false, ...drainResponseMeta() });
+            }
             const liveList = bridge.hooks.get(hookTag) ?? [];
             let liveRec = liveList.find((r) => r.id === rec.id);
             if (!liveRec) {
@@ -822,13 +894,27 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
 
           case "invoke_rest": {
             resetPerRequest(payload);
-            // Ensure init + rest_api_init have fired on this isolate for the current request so
-            // controllers & Store API routes registered during init/rest_api_init are always present.
+            // Ensure init has fired on this isolate for the current request so request-scoped
+            // services/sessions are initialized, then reuse boot-cached REST route controllers &
+            // rest_api_init hooks in O(1) (falling back to full rest_api_init only for dynamic routes).
             if ((bridge.didActionCounts.get("init") ?? 0) === 0) {
               try { ctx.callFn("do_action", ["init"]); } catch {}
             }
             if ((bridge.didActionCounts.get("rest_api_init") ?? 0) === 0) {
-              try { ctx.callFn("do_action", ["rest_api_init", ctx.callFn("rest_get_server")]); } catch {}
+              if (bridge.restRoutes.has(payload.callback_id)) {
+                bridge.didActionCounts.set("rest_api_init", 1);
+                for (let i = 0; i < bootRestHooks.length; i++) {
+                  const { tag, rec } = bootRestHooks[i];
+                  const list = bridge.hooks.get(tag) ?? [];
+                  if (!list.some((r) => r.id === rec.id)) {
+                    list.push(rec);
+                    list.sort((a, b) => a.priority - b.priority);
+                    bridge.hooks.set(tag, list);
+                  }
+                }
+              } else {
+                try { ctx.callFn("do_action", ["rest_api_init", ctx.callFn("rest_get_server")]); } catch {}
+              }
             }
             const route = bridge.restRoutes.get(payload.callback_id);
             if (!route) return jsonResponse({ ok: false, error: "rest callback not found" }, 404);
@@ -890,6 +976,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             const meta = drainResponseMeta();
             // Fire dynamically-registered in-sandbox shutdown hooks (e.g. session/cart persistence) before returning!
             try { ctx.callFn("do_action", ["shutdown"]); } catch {}
+            reqFiredActions.add("shutdown");
+            reqFiredActions.add("__dyn_shutdown");
+            reqFiredActions.add("__rest_shutdown_done");
             const lateMeta = drainResponseMeta();
             meta.response_headers.push(...lateMeta.response_headers);
             Object.assign(meta.headers, lateMeta.headers);

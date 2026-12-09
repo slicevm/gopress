@@ -466,7 +466,7 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   ctx.defineFn("get_theme_file_path", (f = "") => {
     const clean = phpStr(f).replace(/^\/+/, "");
     const child = `themes/${state.themeSlug}/${clean}`;
-    if (ctx.modules.has(child) || ctx.vfsFiles.has(child)) return child;
+    if (ctx.modules.has(child) || ctx.vfsPaths.has(child) || ctx.vfsFiles.has(child)) return child;
     return `themes/${state.parentThemeSlug || state.themeSlug}/${clean}`;
   });
   ctx.defineFn("get_theme_file_uri", (f = "") => `${bridge.cfg.siteUrl}/wp-content/themes/${state.themeSlug}/${phpStr(f).replace(/^\/+/, "")}`);

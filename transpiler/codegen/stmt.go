@@ -108,7 +108,7 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 	case "Stmt_Interface":
 		name := e.resolveDeclName(n)
 		if name != "" {
-			e.line("$ctx.defineClass(%s, class { static __php_meta: any = {n:%s,p:\"\",i:[],f:0,isIface:1,file:__FILE__,m:{},pr:{}}; });", jsStr(name), jsStr(name))
+			e.line("$ctx.defineClass(%s, class { static __php_meta = {n:%s,p:\"\",i:[],f:0,isIface:1,file:__FILE__,m:{},pr:{}}; });", jsStr(name), jsStr(name))
 		}
 
 	case "Stmt_Enum":
@@ -335,7 +335,7 @@ func (e *Emitter) emitTryCatch(n astbridge.Node) {
 	catches := asNodeSlice(n["catches"])
 	if len(catches) > 0 {
 		errTmp := e.nextTmp("err")
-		e.line("} catch (%s: any) {", errTmp)
+		e.line("} catch (%s) {", errTmp)
 		e.indent++
 		e.line("if (%s instanceof PhpExitSignal) { throw %s; }", errTmp, errTmp)
 		hasCatchAll := false
@@ -419,12 +419,12 @@ func (e *Emitter) emitFunction(n astbridge.Node) {
 	e.writeHoistedVars(&hoisted, fnScope, e.indent+1)
 
 	if len(byRefIdxs) > 0 {
-		e.line("$ctx.defineFn(%s, phpMarkByRef((%s): any => {", jsStr(fnName), paramsSig)
+		e.line("$ctx.defineFn(%s, phpMarkByRef((%s) => {", jsStr(fnName), paramsSig)
 	} else {
-		e.line("$ctx.defineFn(%s, (%s): any => {", jsStr(fnName), paramsSig)
+		e.line("$ctx.defineFn(%s, (%s) => {", jsStr(fnName), paramsSig)
 	}
 	if fnScope.isGenerator {
-		e.line("  return new PhpGenerator(function*(): Generator<[any, any], any, any> {")
+		e.line("  return new PhpGenerator(function*() {")
 	}
 	e.buf.WriteString(paramSetup)
 	e.buf.WriteString(hoisted.String())
@@ -446,7 +446,7 @@ func (e *Emitter) buildParams(params []astbridge.Node, sc *scope, captureAll boo
 	pad := strings.Repeat("  ", e.indent+1)
 
 	if captureAll {
-		sigParts = append(sigParts, "...__php_args: any[]")
+		sigParts = append(sigParts, "...__php_args")
 	}
 
 	for idx, p := range params {
@@ -466,17 +466,17 @@ func (e *Emitter) buildParams(params []astbridge.Node, sc *scope, captureAll boo
 
 		if captureAll {
 			if variadic {
-				fmt.Fprintf(&setup, "%slet %s: any = PhpArray.from(__php_args.slice(%d));\n", pad, ident, idx)
+				fmt.Fprintf(&setup, "%slet %s = PhpArray.from(__php_args.slice(%d));\n", pad, ident, idx)
 			} else {
 				defExpr := "null"
 				if defNode := asNode(p["default"]); defNode != nil {
 					defExpr = e.emitExpr(defNode)
 				}
 				if isByRef {
-					fmt.Fprintf(&setup, "%slet %s: any = __php_args[%d];\n", pad, ident, idx)
+					fmt.Fprintf(&setup, "%slet %s = __php_args[%d];\n", pad, ident, idx)
 					fmt.Fprintf(&setup, "%sif (!isRef(%s)) { %s = new Ref(%s === undefined ? %s : %s); }\n", pad, ident, ident, ident, defExpr, ident)
 				} else {
-					fmt.Fprintf(&setup, "%slet %s: any = __php_args[%d] !== undefined ? __php_args[%d] : %s;\n", pad, ident, idx, idx, defExpr)
+					fmt.Fprintf(&setup, "%slet %s = __php_args[%d] !== undefined ? __php_args[%d] : %s;\n", pad, ident, idx, idx, defExpr)
 					if sc.mutatedArr[name] {
 						fmt.Fprintf(&setup, "%sif (%s instanceof PhpArray) { %s = %s.clone(); }\n", pad, ident, ident, ident)
 					}
@@ -487,10 +487,10 @@ func (e *Emitter) buildParams(params []astbridge.Node, sc *scope, captureAll boo
 
 		if variadic {
 			rawIdent := "__rest_" + name
-			sigParts = append(sigParts, fmt.Sprintf("...%s: any[]", rawIdent))
-			fmt.Fprintf(&setup, "%slet %s: any = PhpArray.from(%s);\n", pad, ident, rawIdent)
+			sigParts = append(sigParts, fmt.Sprintf("...%s", rawIdent))
+			fmt.Fprintf(&setup, "%slet %s = PhpArray.from(%s);\n", pad, ident, rawIdent)
 		} else {
-			sigParts = append(sigParts, fmt.Sprintf("%s: any = undefined", ident))
+			sigParts = append(sigParts, fmt.Sprintf("%s = undefined", ident))
 			defNode := asNode(p["default"])
 			defExpr := "null"
 			if defNode != nil {

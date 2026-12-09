@@ -55,6 +55,8 @@ export class HostBridge {
   missingOptionCache: Set<string> = new Set();
   registeredHostItems: Set<string> = new Set();
   runtimeCache: Map<string, any> = new Map();
+  cacheMissKeys: Set<string> = new Set();
+  reqReadCache: Map<string, any> = new Map();
   nonPersistentGroups: Set<string> = new Set();
   pendingRedirect: { location: string; status: number; headers: Record<string, string> } | null = null;
   pendingHeaders: Record<string, string> = {};
@@ -86,12 +88,35 @@ export class HostBridge {
   }
 
   seedOptions(opts: Record<string, string> | undefined): void {
-    this.optionCache.clear();
-    this.decodedOptionCache.clear();
-    this.missingOptionCache.clear();
     if (!opts) return;
+    // Incremental option cache sync: keep decodedOptionCache warm for unchanged options
+    // (avoids re-unserializing large 19KB+ options like rewrite_rules when an unrelated option changes!).
+    const incoming = new Set<string>();
     for (const [k, v] of Object.entries(opts)) {
-      this.optionCache.set(k, v);
+      incoming.add(k);
+      const prev = this.optionCache.get(k);
+      if (prev !== v) {
+        this.optionCache.set(k, v);
+        this.decodedOptionCache.delete(k);
+        this.missingOptionCache.delete(k);
+      }
+    }
+    for (const k of Array.from(this.optionCache.keys())) {
+      if (!incoming.has(k)) {
+        this.optionCache.delete(k);
+        this.decodedOptionCache.delete(k);
+      }
+    }
+  }
+
+  /** Invalidate per-request L1 read cache entries matching prefix (or all if omitted). */
+  invalidateReadCache(prefix?: string): void {
+    if (!prefix) {
+      this.reqReadCache.clear();
+      return;
+    }
+    for (const k of Array.from(this.reqReadCache.keys())) {
+      if (k.startsWith(prefix)) this.reqReadCache.delete(k);
     }
   }
 
@@ -134,8 +159,11 @@ export class HostBridge {
       cb,
     };
     const list = this.hooks.get(tag) ?? [];
+    const prevLen = list.length;
     list.push(rec);
-    list.sort((a, b) => a.priority - b.priority);
+    if (prevLen > 0 && priority < list[prevLen - 1].priority) {
+      list.sort((a, b) => a.priority - b.priority);
+    }
     this.hooks.set(tag, list);
     this.callbacksById.set(id, rec);
     return id;

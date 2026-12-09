@@ -154,6 +154,9 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       wpdb.last_query = sql;
       wpdb.last_error = "";
       const res = bridge.callHost("wpdb_query", { sql, args, mode: "exec" });
+      if (!/^\s*(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b/i.test(sql)) {
+        bridge.reqReadCache.clear();
+      }
       if (res === null || res === undefined) return false;
       if (typeof res === "object") {
         wpdb.rows_affected = Number(res.rows_affected) || 0;
@@ -168,6 +171,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     insert(table: string, data: any) {
       const plain = data instanceof PhpArray ? data.toPlain() : (data || {});
       const id = bridge.callHost("wpdb_insert", { table: phpStr(table), data: plain });
+      bridge.reqReadCache.clear();
       if (id === null || id === undefined) return false;
       wpdb.insert_id = Number(id) || 0;
       wpdb.rows_affected = 1;
@@ -176,6 +180,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     replace(table: string, data: any) {
       const plain = data instanceof PhpArray ? data.toPlain() : (data || {});
       const res = bridge.callHost("wpdb_replace", { table: phpStr(table), data: plain });
+      bridge.reqReadCache.clear();
       if (res === null || res === undefined) return false;
       wpdb.rows_affected = Number(res.rows_affected ?? 1) || 1;
       if (res.insert_id) wpdb.insert_id = Number(res.insert_id) || 0;
@@ -185,6 +190,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       const plainData = data instanceof PhpArray ? data.toPlain() : (data || {});
       const plainWhere = where instanceof PhpArray ? where.toPlain() : (where || {});
       const aff = bridge.callHost("wpdb_update", { table: phpStr(table), data: plainData, where: plainWhere });
+      bridge.reqReadCache.clear();
       if (aff === null || aff === undefined) return false;
       wpdb.rows_affected = Number(aff) || 0;
       return wpdb.rows_affected;
@@ -192,6 +198,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     delete(table: string, where: any) {
       const plainWhere = where instanceof PhpArray ? where.toPlain() : (where || {});
       const aff = bridge.callHost("wpdb_delete", { table: phpStr(table), where: plainWhere });
+      bridge.reqReadCache.clear();
       if (aff === null || aff === undefined) return false;
       wpdb.rows_affected = Number(aff) || 0;
       return wpdb.rows_affected;
@@ -208,8 +215,12 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     get_charset_collate() {
       return "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci";
     },
+    _cachedDbVersion: "",
     db_version() {
-      return phpStr(bridge.callHost("wpdb_db_version", {}) || "11.4.0");
+      if (!wpdb._cachedDbVersion) {
+        wpdb._cachedDbVersion = phpStr(bridge.callHost("wpdb_db_version", {}) || "11.4.0");
+      }
+      return wpdb._cachedDbVersion;
     },
     db_server_info() {
       return wpdb.db_version();
@@ -349,8 +360,11 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     if (list && list.length > 0) {
       bridge.filterStack.push(t);
       try {
-        for (const rec of list.slice()) {
-          const callArgs = [cur, ...args].slice(0, Math.max(1, rec.acceptedArgs));
+        const snap = list.length === 1 ? list : list.slice();
+        for (let i = 0; i < snap.length; i++) {
+          const rec = snap[i];
+          const maxA = rec.acceptedArgs > 1 ? rec.acceptedArgs : 1;
+          const callArgs = maxA === 1 || args.length === 0 ? [cur] : [cur, ...args].slice(0, maxA);
           const res = ctx.callCallable(rec.cb, callArgs);
           if (res !== undefined) cur = res;
         }
@@ -381,8 +395,11 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     if (list && list.length > 0) {
       bridge.filterStack.push(t);
       try {
-        for (const rec of list.slice()) {
-          const callArgs = args.slice(0, Math.max(0, rec.acceptedArgs));
+        const snap = list.length === 1 ? list : list.slice();
+        for (let i = 0; i < snap.length; i++) {
+          const rec = snap[i];
+          const maxA = rec.acceptedArgs > 0 ? rec.acceptedArgs : 0;
+          const callArgs = maxA === 0 || args.length === 0 ? [] : (args.length <= maxA ? args : args.slice(0, maxA));
           ctx.callCallable(rec.cb, callArgs);
         }
       } finally {
@@ -477,9 +494,27 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("get_site_option", (name: string, def: any = false) => ctx.callFn("get_option", [name, def]));
   ctx.defineFn("get_network_option", (_netId: any, name: string, def: any = false) => ctx.callFn("get_option", [name, def]));
   ctx.defineFn("wp_using_ext_object_cache", () => true);
-  ctx.defineFn("get_transient", (k: string) => bridge.callHost("get_transient", { key: phpStr(k) }) ?? false);
-  ctx.defineFn("set_transient", (k: string, v: any, exp = 0) => Boolean(bridge.callHost("set_transient", { key: phpStr(k), value: v instanceof PhpArray ? v.toPlain() : v, expiration: phpInt(exp) })));
-  ctx.defineFn("delete_transient", (k: string) => Boolean(bridge.callHost("delete_transient", { key: phpStr(k) })));
+  ctx.defineFn("get_transient", (k: string) => {
+    const key = phpStr(k);
+    const ck = `trans:${key}`;
+    if (bridge.reqReadCache.has(ck)) return bridge.reqReadCache.get(ck);
+    const val = bridge.callHost("get_transient", { key }) ?? false;
+    bridge.reqReadCache.set(ck, val);
+    return val;
+  });
+  ctx.defineFn("set_transient", (k: string, v: any, exp = 0) => {
+    const key = phpStr(k);
+    bridge.reqReadCache.delete(`trans:${key}`);
+    return Boolean(bridge.callHost("set_transient", { key, value: v instanceof PhpArray ? v.toPlain() : v, expiration: phpInt(exp) }));
+  });
+  ctx.defineFn("delete_transient", (k: string) => {
+    const key = phpStr(k);
+    bridge.reqReadCache.delete(`trans:${key}`);
+    return Boolean(bridge.callHost("delete_transient", { key }));
+  });
+  ctx.defineFn("get_site_transient", (k: string) => ctx.callFn("get_transient", [`site_${phpStr(k)}`]));
+  ctx.defineFn("set_site_transient", (k: string, v: any, exp = 0) => ctx.callFn("set_transient", [`site_${phpStr(k)}`, v, exp]));
+  ctx.defineFn("delete_site_transient", (k: string) => ctx.callFn("delete_transient", [`site_${phpStr(k)}`]));
 
   const encodeCacheVal = (v: any): any => {
     const d = deref(v);
@@ -500,20 +535,27 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     const k = phpStr(key);
     const g = phpStr(group) || "default";
     const l1Key = cacheL1Key(g, k);
-    if (!phpBool(force) && bridge.runtimeCache.has(l1Key)) {
+    const isForce = phpBool(force);
+    if (!isForce && bridge.runtimeCache.has(l1Key)) {
       if (foundRef && typeof foundRef === "object" && "value" in foundRef) foundRef.value = true;
       const val = bridge.runtimeCache.get(l1Key);
       return val instanceof PhpArray ? val.clone() : val;
+    }
+    if (!isForce && bridge.cacheMissKeys.has(l1Key)) {
+      if (foundRef && typeof foundRef === "object" && "value" in foundRef) foundRef.value = false;
+      return false;
     }
     if (!bridge.nonPersistentGroups.has(g)) {
       const res = bridge.callHost("wp_cache_get", { key: k, group: g });
       if (res && typeof res === "object" && res.found) {
         const decoded = decodeCacheVal(res.value);
         bridge.runtimeCache.set(l1Key, decoded);
+        bridge.cacheMissKeys.delete(l1Key);
         if (foundRef && typeof foundRef === "object" && "value" in foundRef) foundRef.value = true;
         return decoded instanceof PhpArray ? decoded.clone() : decoded;
       }
     }
+    bridge.cacheMissKeys.add(l1Key);
     if (foundRef && typeof foundRef === "object" && "value" in foundRef) foundRef.value = false;
     return false;
   }, [3]));
@@ -521,7 +563,9 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     const k = phpStr(key);
     const g = phpStr(group) || "default";
     const d = deref(data);
-    bridge.runtimeCache.set(cacheL1Key(g, k), d instanceof PhpArray ? d.clone() : d);
+    const l1Key = cacheL1Key(g, k);
+    bridge.cacheMissKeys.delete(l1Key);
+    bridge.runtimeCache.set(l1Key, d instanceof PhpArray ? d.clone() : d);
     if (bridge.nonPersistentGroups.has(g)) return true;
     return Boolean(bridge.callHost("wp_cache_set", { key: k, value: encodeCacheVal(d), group: g, expire: phpInt(expire) }));
   });
@@ -532,11 +576,15 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     if (bridge.runtimeCache.has(l1Key)) return false;
     const d = deref(data);
     if (bridge.nonPersistentGroups.has(g)) {
+      bridge.cacheMissKeys.delete(l1Key);
       bridge.runtimeCache.set(l1Key, d instanceof PhpArray ? d.clone() : d);
       return true;
     }
     const ok = Boolean(bridge.callHost("wp_cache_add", { key: k, value: encodeCacheVal(d), group: g, expire: phpInt(expire) }));
-    if (ok) bridge.runtimeCache.set(l1Key, d instanceof PhpArray ? d.clone() : d);
+    if (ok) {
+      bridge.cacheMissKeys.delete(l1Key);
+      bridge.runtimeCache.set(l1Key, d instanceof PhpArray ? d.clone() : d);
+    }
     return ok;
   });
   ctx.defineFn("wp_cache_replace", (key: string, data: any, group = "default", expire = 0) => {
@@ -546,32 +594,43 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     const d = deref(data);
     if (bridge.nonPersistentGroups.has(g)) {
       if (!bridge.runtimeCache.has(l1Key)) return false;
+      bridge.cacheMissKeys.delete(l1Key);
       bridge.runtimeCache.set(l1Key, d instanceof PhpArray ? d.clone() : d);
       return true;
     }
     const ok = Boolean(bridge.callHost("wp_cache_replace", { key: k, value: encodeCacheVal(d), group: g, expire: phpInt(expire) }));
-    if (ok) bridge.runtimeCache.set(l1Key, d instanceof PhpArray ? d.clone() : d);
+    if (ok) {
+      bridge.cacheMissKeys.delete(l1Key);
+      bridge.runtimeCache.set(l1Key, d instanceof PhpArray ? d.clone() : d);
+    }
     return ok;
   });
   ctx.defineFn("wp_cache_delete", (key: string, group = "default") => {
     const k = phpStr(key);
     const g = phpStr(group) || "default";
-    const existedL1 = bridge.runtimeCache.delete(cacheL1Key(g, k));
+    const l1Key = cacheL1Key(g, k);
+    const existedL1 = bridge.runtimeCache.delete(l1Key);
+    bridge.cacheMissKeys.add(l1Key);
     if (bridge.nonPersistentGroups.has(g)) return existedL1;
     return Boolean(bridge.callHost("wp_cache_delete", { key: k, group: g })) || existedL1;
   });
   ctx.defineFn("wp_cache_flush", () => {
     bridge.runtimeCache.clear();
+    bridge.cacheMissKeys.clear();
     return Boolean(bridge.callHost("wp_cache_flush", {}));
   });
   ctx.defineFn("wp_cache_flush_runtime", () => {
     bridge.runtimeCache.clear();
+    bridge.cacheMissKeys.clear();
     return true;
   });
   ctx.defineFn("wp_cache_flush_group", (group = "default") => {
     const prefix = `${phpStr(group) || "default"}:`;
     for (const k of Array.from(bridge.runtimeCache.keys())) {
       if (k.startsWith(prefix)) bridge.runtimeCache.delete(k);
+    }
+    for (const k of Array.from(bridge.cacheMissKeys.values())) {
+      if (k.startsWith(prefix)) bridge.cacheMissKeys.delete(k);
     }
     return true;
   });
@@ -1271,9 +1330,16 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("wp_hash", (data: string, scheme = "auth") =>
     phpStr(bridge.callHost("wp_hash", { data: phpStr(data), scheme: phpStr(scheme) }))
   );
-  ctx.defineFn("wp_salt", (scheme = "auth") =>
-    phpStr(bridge.callHost("wp_salt", { scheme: phpStr(scheme) }))
-  );
+  const saltCache = new Map<string, string>();
+  ctx.defineFn("wp_salt", (scheme = "auth") => {
+    const sc = phpStr(scheme) || "auth";
+    let s = saltCache.get(sc);
+    if (s === undefined) {
+      s = phpStr(bridge.callHost("wp_salt", { scheme: sc }));
+      saltCache.set(sc, s);
+    }
+    return s;
+  });
   ctx.defineFn("wp_hash_password", (password: string) =>
     phpStr(bridge.callHost("wp_hash_password", { password: phpStr(password) }))
   );

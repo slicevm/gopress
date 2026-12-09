@@ -230,6 +230,14 @@ func (m *SandboxManager) spawnAndBoot(ctx context.Context, man *ModuleManifest) 
 	}
 	inst.slotCond = sync.NewCond(&inst.slotMu)
 
+	if man.LazyModsPath != "" {
+		ls, err := OpenLazyModuleStore(man.LazyModsPath, man.LazyModsSHA256)
+		if err != nil {
+			return nil, fmt.Errorf("open lazy module archive for %s: %w", man.Slug, err)
+		}
+		inst.lazyStore = ls
+	}
+
 	m.mu.Lock()
 	m.byToken[token] = inst
 	m.mu.Unlock()
@@ -240,9 +248,21 @@ func (m *SandboxManager) spawnAndBoot(ctx context.Context, man *ModuleManifest) 
 			allowNet = append(allowNet, strings.TrimSpace(host))
 		}
 	}
+	workers := 1
+	if man.Kind == "theme" {
+		// Themes can be re-entered during a single request (theme -> plugin shortcode -> theme filter),
+		// so 2 workers prevent deadlock while keeping plugins strictly single-isolate (8x less RAM & zero cold secondary spikes).
+		workers = 2
+	}
+	if rawW := strings.TrimSpace(os.Getenv("GOPRESS_SANDBOX_WORKERS")); rawW != "" {
+		if n, err := strconv.Atoi(rawW); err == nil && n >= 1 {
+			workers = n
+		}
+	}
 	args := []string{
 		"serve", man.CASPath,
 		"--port=" + strconv.Itoa(port),
+		"--workers=" + strconv.Itoa(workers),
 		"--allow-net=" + strings.Join(allowNet, ","),
 		"--allow-private-networks",
 		"--allow-env=GOPRESS_BRIDGE_ID",

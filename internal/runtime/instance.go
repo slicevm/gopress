@@ -26,6 +26,7 @@ type SliceInstance struct {
 	hostRPCURL string
 	cmd        *exec.Cmd
 	httpClient *http.Client
+	lazyStore  *LazyModuleStore
 	slotMu     sync.Mutex
 	slotCond   *sync.Cond
 	slotOwner  string // req_id currently executing inside this sandbox (allows same-request re-entrancy!)
@@ -79,6 +80,10 @@ func (inst *SliceInstance) close() {
 		return
 	}
 	killProcessTree(inst.cmd)
+	if inst.lazyStore != nil {
+		_ = inst.lazyStore.Close()
+		inst.lazyStore = nil
+	}
 	if inst.httpClient != nil {
 		if tr, ok := inst.httpClient.Transport.(*http.Transport); ok {
 			tr.CloseIdleConnections()

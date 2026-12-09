@@ -28,18 +28,22 @@ type ModuleManifest struct {
 	ParentTheme string     `json:"parent_theme,omitempty"`
 	CASFile     string     `json:"cas_file"`
 	TSDir       string     `json:"ts_dir"`
-	CASBytes    int64      `json:"cas_bytes"`
-	CASSHA256   string     `json:"cas_sha256"`
-	TSFiles     int        `json:"ts_files"`
+	CASBytes       int64      `json:"cas_bytes"`
+	CASSHA256      string     `json:"cas_sha256"`
+	LazyModsFile   string     `json:"lazy_mods_file,omitempty"`
+	LazyModsBytes  int64      `json:"lazy_mods_bytes,omitempty"`
+	LazyModsSHA256 string     `json:"lazy_mods_sha256,omitempty"`
+	TSFiles        int        `json:"ts_files"`
 	PHPFiles    int        `json:"php_files"`
 	ParseErrors int        `json:"parse_errors"`
 	BuiltAt     time.Time  `json:"built_at"`
 	OCap        ModuleOCap `json:"ocap"`
 
 	// Runtime-resolved absolute paths (not serialized)
-	Dir     string `json:"-"`
-	CASPath string `json:"-"`
-	TSPath  string `json:"-"`
+	Dir          string `json:"-"`
+	CASPath      string `json:"-"`
+	TSPath       string `json:"-"`
+	LazyModsPath string `json:"-"`
 }
 
 // SandboxTelemetry captures live warm-pool metrics for one standalone module sandbox.
@@ -81,6 +85,9 @@ func LoadModuleManifest(moduleDir string) (*ModuleManifest, error) {
 	m.Dir = absDir
 	m.CASPath = filepath.Join(absDir, m.CASFile)
 	m.TSPath = filepath.Join(absDir, m.TSDir)
+	if m.LazyModsFile != "" {
+		m.LazyModsPath = filepath.Join(absDir, m.LazyModsFile)
+	}
 	if m.OCap.FuelLimit == 0 {
 		m.OCap.FuelLimit = 200_000_000
 	}

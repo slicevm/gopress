@@ -4,8 +4,9 @@
  * and virtual-filesystem require_once/include_once over packed .cas modules.
  */
 
-import { PhpArray, PhpGenerator, Ref, deref } from "./array.ts";
-import { buildPhpStdlib, formatPhpDate, phpBool, phpStr, phpUnserialize } from "./stdlib.ts";
+import { PhpArray, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpClone, phpMarkByRef } from "./array.ts";
+import { phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpConcat, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsset, phpNum, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSetPath, phpStr, phpVal } from "./coercion.ts";
+import { buildPhpStdlib, formatPhpDate, phpUnserialize } from "./stdlib.ts";
 import { installReflectionClasses } from "./reflection.ts";
 
 export class PhpExitSignal {
@@ -111,6 +112,9 @@ export class PhpContext {
   readonly functions: Map<string, (...args: any[]) => any> = new Map();
   readonly classes: Map<string, any> = new Map();
   readonly modules: Map<string, PhpModuleFn> = new Map();
+  readonly vfsPaths: Set<string> = new Set();
+  readonly vfsDirs: Set<string> = new Set();
+  lazyLoader: ((vfsPath: string) => PhpModuleFn | null) | null = null;
   readonly included: Set<string> = new Set();
   readonly vfsFiles: Map<string, string> = new Map();
   readonly autoloaders: any[] = [];
@@ -703,13 +707,14 @@ export class PhpContext {
     this.defineFn("ob_get_level", () => this.obStack.length - 1);
     this.defineFn("file_exists", (p: string) => {
       const norm = this.normalizeVfsPath(p);
-      return this.modules.has(norm) || this.vfsFiles.has(norm);
+      return this.modules.has(norm) || this.vfsPaths.has(norm) || this.vfsFiles.has(norm);
     });
     this.defineFn("is_file", (p: string) => this.callFn("file_exists", [p]));
     this.defineFn("is_readable", (p: string) => this.callFn("file_exists", [p]) || this.callFn("is_dir", [p]));
     this.defineFn("is_dir", (p: string) => {
       const norm = this.normalizeVfsPath(p).replace(/\/+$/, "");
       if (!norm) return true;
+      if (this.vfsDirs.has(norm)) return true;
       const prefix = norm + "/";
       for (const k of this.modules.keys()) {
         if (k.startsWith(prefix)) return true;
@@ -733,7 +738,7 @@ export class PhpContext {
       const norm = this.normalizeVfsPath(p);
       const data = this.vfsFiles.get(norm);
       if (data !== undefined) return data.length;
-      if (this.modules.has(norm)) return 1024;
+      if (this.modules.has(norm) || this.vfsPaths.has(norm)) return 1024;
       return false;
     });
     this.defineFn("filemtime", (p: string) => {
@@ -743,7 +748,7 @@ export class PhpContext {
     this.defineFn("is_writeable", (p: string) => this.callFn("is_writable", [p]));
     this.defineFn("realpath", (p: string) => {
       const norm = this.normalizeVfsPath(p).replace(/\/+$/, "");
-      if (this.modules.has(norm) || this.vfsFiles.has(norm) || this.callFn("is_dir", [norm])) {
+      if (this.modules.has(norm) || this.vfsPaths.has(norm) || this.vfsFiles.has(norm) || this.callFn("is_dir", [norm])) {
         return "/var/www/html/wp-content/" + norm;
       }
       return false;
@@ -760,6 +765,7 @@ export class PhpContext {
         children.add(slash >= 0 ? rest.slice(0, slash) : rest);
       };
       for (const k of this.modules.keys()) collect(k);
+      for (const k of this.vfsPaths.values()) collect(k);
       for (const k of this.vfsFiles.keys()) collect(k);
       if (children.size === 0 && norm !== "") return false;
       const sorted = Array.from(children).sort();
@@ -794,6 +800,7 @@ export class PhpContext {
         }
       };
       for (const k of this.modules.keys()) addPath(k);
+      for (const k of this.vfsPaths.values()) addPath(k);
       for (const k of this.vfsFiles.keys()) addPath(k);
       for (const d of dirs) {
         if (re.test(d)) matches.add("/var/www/html/wp-content/" + d);
@@ -972,7 +979,12 @@ export class PhpContext {
   }
 
   getClass(name: string, autoload = true): any {
-    const clean = phpStr(name).replace(/^\\+/, "");
+    if (typeof name === "string") {
+      const fast = this.classes.get(name);
+      if (fast) return fast;
+    }
+    const raw = phpStr(name);
+    const clean = raw.charCodeAt(0) === 92 ? raw.replace(/^\\+/, "") : raw;
     const key = clean.toLowerCase();
     const existing = this.classes.get(key);
     if (existing) return existing;
@@ -997,21 +1009,27 @@ export class PhpContext {
   }
 
   getConst(name: string): any {
-    const clean = name.replace(/^\\+/, "");
-    if (this.constants.has(clean)) return this.constants.get(clean);
+    if (this.constants.has(name)) return this.constants.get(name);
+    const clean = name.charCodeAt(0) === 92 ? name.replace(/^\\+/, "") : name;
+    if (clean !== name && this.constants.has(clean)) return this.constants.get(clean);
     return clean; // PHP fallback for undefined bare constants in older WP code
   }
 
   callFn(name: string, args: any[] = []): any {
-    const fn = this.functions.get(name.replace(/^\\+/, "").toLowerCase());
+    let fn = this.functions.get(name);
     if (!fn) {
-      return null;
+      const key = name.charCodeAt(0) === 92 ? name.replace(/^\\+/, "").toLowerCase() : name.toLowerCase();
+      fn = this.functions.get(key);
+      if (!fn) return null;
     }
     return fn(...args);
   }
 
   hasByRef(name: string, idx: number): boolean {
-    const fn = this.functions.get(name.replace(/^\\+/, "").toLowerCase());
+    let fn = this.functions.get(name);
+    if (!fn) {
+      fn = this.functions.get(name.charCodeAt(0) === 92 ? name.replace(/^\\+/, "").toLowerCase() : name.toLowerCase());
+    }
     return Boolean(fn && (fn as any).__php_byref instanceof Set && (fn as any).__php_byref.has(idx));
   }
 
@@ -1105,8 +1123,27 @@ export class PhpContext {
     return null;
   }
 
+  private indexVfsDir(normPath: string): void {
+    let idx = normPath.indexOf("/");
+    while (idx >= 0) {
+      this.vfsDirs.add(normPath.slice(0, idx));
+      idx = normPath.indexOf("/", idx + 1);
+    }
+  }
+
   registerModule(relPath: string, fn: PhpModuleFn): void {
-    this.modules.set(this.normalizeVfsPath(relPath), fn);
+    const norm = this.normalizeVfsPath(relPath);
+    this.modules.set(norm, fn);
+    this.vfsPaths.add(norm);
+    this.indexVfsDir(norm);
+  }
+
+  registerVfsPaths(paths: string[]): void {
+    for (let i = 0; i < paths.length; i++) {
+      const norm = this.normalizeVfsPath(paths[i]);
+      this.vfsPaths.add(norm);
+      this.indexVfsDir(norm);
+    }
   }
 
   normalizeVfsPath(p: string): string {
@@ -1158,9 +1195,16 @@ export class PhpContext {
     const norm = this.normalizeVfsPath(rawPath);
     if (once && this.included.has(norm)) return true;
 
-    // Exact match or suffix match inside packed VFS module table
+    // Exact match or suffix match inside packed VFS module table (eager or on-demand lazy)
     let modKey = norm;
     let mod = this.modules.get(norm);
+    if (!mod && this.lazyLoader && this.vfsPaths.has(norm)) {
+      const loaded = this.lazyLoader(norm);
+      if (loaded) {
+        this.modules.set(norm, loaded);
+        mod = loaded;
+      }
+    }
     if (!mod) {
       for (const [k, fn] of this.modules.entries()) {
         if (k.endsWith("/" + norm) || norm.endsWith("/" + k)) {
@@ -1170,10 +1214,24 @@ export class PhpContext {
         }
       }
     }
+    if (!mod && this.lazyLoader && this.vfsPaths.size > 0) {
+      for (const k of this.vfsPaths.values()) {
+        if (k.endsWith("/" + norm) || norm.endsWith("/" + k)) {
+          const loaded = this.lazyLoader(k);
+          if (loaded) {
+            this.modules.set(k, loaded);
+            modKey = k;
+            mod = loaded;
+          }
+          break;
+        }
+      }
+    }
     if (!mod) {
       if (optional) return false;
       return false;
     }
+    if (once && this.included.has(modKey)) return true;
     this.included.add(modKey);
     const slash = modKey.lastIndexOf("/");
     const relDir = slash >= 0 ? modKey.slice(0, slash) : ".";
@@ -1187,5 +1245,30 @@ export class PhpContext {
   }
 }
 
+const LAZY_RT_NAMES = [
+  "PhpArray", "PhpContext", "PhpExitSignal", "PhpGenerator", "Ref", "SlotRef", "VarRef",
+  "deref", "isRef", "phpAdd", "phpArrayIsset", "phpArrayUnset", "phpBool", "phpClassOf",
+  "phpClone", "phpConcat", "phpEmpty", "phpEq", "phpFloat", "phpGet", "phpInt", "phpIsset",
+  "phpMarkByRef", "phpMethod", "phpMethodHasByRef", "phpNum", "phpParentCall",
+  "phpPropEnsureArr", "phpPropGet", "phpPropIsset", "phpPropSet", "phpPropUnset",
+  "phpSet", "phpSetPath", "phpStr", "phpVal",
+];
+
+const LAZY_RT_VALS = [
+  PhpArray, PhpContext, PhpExitSignal, PhpGenerator, Ref, SlotRef, VarRef,
+  deref, isRef, phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf,
+  phpClone, phpConcat, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsset,
+  phpMarkByRef, phpMethod, phpMethodHasByRef, phpNum, phpParentCall,
+  phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset,
+  phpSet, phpSetPath, phpStr, phpVal,
+];
+
+/** Compiles a pre-transpiled pure-JS PHP module body into a cached PhpModuleFn once on demand. */
+export function compileLazyModule(jsBody: string): PhpModuleFn {
+  const factory = new Function(...LAZY_RT_NAMES, `return ($ctx, __FILE__, __DIR__, __inc) => {\n${jsBody}\n};`);
+  return factory(...LAZY_RT_VALS) as PhpModuleFn;
+}
+
 export * from "./array.ts";
+export { dirtyPropObjs, newPropObjs } from "./coercion.ts";
 export * from "./stdlib.ts";

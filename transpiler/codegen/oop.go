@@ -61,7 +61,7 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 					defExpr = e.emitExpr(d)
 				}
 				if isStatic {
-					staticProps = append(staticProps, fmt.Sprintf("  static %s: any = %s;", safePropIdent(pname), defExpr))
+					staticProps = append(staticProps, fmt.Sprintf("  static %s = %s;", safePropIdent(pname), defExpr))
 				} else {
 					// All instance property defaults are applied in __php_init_props() parent-first,
 					// child-last so subclass defaults override parent defaults before __construct() runs!
@@ -72,7 +72,7 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 			for _, c := range asNodeSlice(st["consts"]) {
 				cname := extractName(c["name"])
 				val := e.emitExpr(asNode(c["value"]))
-				constDefs = append(constDefs, fmt.Sprintf("  static %s: any = %s;", safePropIdent(cname), val))
+				constDefs = append(constDefs, fmt.Sprintf("  static %s = %s;", safePropIdent(cname), val))
 			}
 		case "Stmt_TraitUse":
 			for _, tr := range asNodeSlice(st["traits"]) {
@@ -125,9 +125,9 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 	e.line("class %s%s {", jsCls, extendsClause)
 	e.indent++
 	if len(propNames) > 0 {
-		e.line("static __php_props: string[] = [%s];", strings.Join(propNames, ", "))
+		e.line("static __php_props = [%s];", strings.Join(propNames, ", "))
 	}
-	e.line("static __php_meta: any = {n:%s,p:%s,i:[%s],f:%d,file:__FILE__,m:{%s},pr:{%s}};",
+	e.line("static __php_meta = {n:%s,p:%s,i:[%s],f:%d,file:__FILE__,m:{%s},pr:{%s}};",
 		jsStr(fullName), jsStr(parentName), strings.Join(ifaceNames, ","), classFlags,
 		strings.Join(methodMetaParts, ","), strings.Join(propMetaParts, ","))
 	for _, c := range constDefs {
@@ -139,7 +139,7 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 
 	// PHP exact property default inheritance: parent defaults run first, subclass overrides them unconditionally,
 	// BEFORE the leaf class's __construct() runs!
-	e.line("__php_init_props(): void {")
+	e.line("__php_init_props() {")
 	if parentName != "" {
 		e.line("  super[\"__php_init_props\"]?.();")
 	}
@@ -168,7 +168,7 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 	// Exact PHP constructor dispatch: ONLY the instantiated leaf class (`new.target === jsCls`) runs
 	// __php_init_props() and __m___construct(...__args) once! Parent constructors never auto-run unless
 	// explicitly called via parent::__construct().
-	e.line("constructor(...__args: any[]) {")
+	e.line("constructor(...__args) {")
 	if parentName != "" {
 		if hasCtor {
 			e.line("  super();")
@@ -178,20 +178,18 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 	}
 	e.line("  if (new.target === %s) {", jsCls)
 	e.line("    this.__php_init_props();")
-	e.line("    if (typeof (this as any).__m___construct === \"function\") { (this as any).__m___construct(...__args); }")
+	e.line("    if (typeof this.__m___construct === \"function\") { this.__m___construct(...__args); }")
 	e.line("  }")
 	e.line("}")
-	// Index signature helper so dynamic PHP properties ($this->foo = 1) satisfy strict TS
-	e.line("[key: string]: any;")
 
 	e.indent--
 	e.line("}")
 
 	for _, mr := range methodRefs {
 		if mr.isStatic {
-			e.line("if ((%s as any)[%s]) { (%s as any)[%s].__php_byref = new Set([%s]); }", jsCls, jsStr("__m_"+mr.name), jsCls, jsStr("__m_"+mr.name), formatIntList(mr.idxs))
+			e.line("if (%s[%s]) { %s[%s].__php_byref = new Set([%s]); }", jsCls, jsStr("__m_"+mr.name), jsCls, jsStr("__m_"+mr.name), formatIntList(mr.idxs))
 		} else {
-			e.line("if ((%s.prototype as any)[%s]) { (%s.prototype as any)[%s].__php_byref = new Set([%s]); }", jsCls, jsStr("__m_"+mr.name), jsCls, jsStr("__m_"+mr.name), formatIntList(mr.idxs))
+			e.line("if (%s.prototype[%s]) { %s.prototype[%s].__php_byref = new Set([%s]); }", jsCls, jsStr("__m_"+mr.name), jsCls, jsStr("__m_"+mr.name), formatIntList(mr.idxs))
 		}
 	}
 
@@ -243,7 +241,7 @@ func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName string
 
 	isCtor := strings.EqualFold(mName, "__construct")
 	if isCtor {
-		e.line("\"__m___construct\"(%s): any {", paramsSig)
+		e.line("\"__m___construct\"(%s) {", paramsSig)
 		e.line("  const __this = this;")
 		e.buf.WriteString(paramSetup)
 		e.buf.WriteString(hoisted.String())
@@ -256,10 +254,10 @@ func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName string
 	if isStatic {
 		prefix = "static "
 	}
-	e.line("%s%s(%s): any {", prefix, safeMethodIdent(mName), paramsSig)
+	e.line("%s%s(%s) {", prefix, safeMethodIdent(mName), paramsSig)
 	e.line("  const __this = this;")
 	if mScope.isGenerator {
-		e.line("  return new PhpGenerator((function*(this: any): Generator<[any, any], any, any> {")
+		e.line("  return new PhpGenerator((function*() {")
 	}
 	e.buf.WriteString(paramSetup)
 	e.buf.WriteString(hoisted.String())
@@ -297,7 +295,7 @@ func (e *Emitter) emitTrait(n astbridge.Node) {
 		e.popScope()
 		var hoisted strings.Builder
 		e.writeHoistedVars(&hoisted, mScope, e.indent+1)
-		e.line("%s(%s): any {", safeMethodIdent(mName), paramsSig)
+		e.line("%s(%s) {", safeMethodIdent(mName), paramsSig)
 		e.line("  const __this = this;")
 		e.buf.WriteString(paramSetup)
 		e.buf.WriteString(hoisted.String())

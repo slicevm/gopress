@@ -119,7 +119,7 @@ export function installSettingsAndMetaAPI(ctx: PhpContext, bridge: HostBridge, s
     if (hasDefault) {
       ctx.callFn("add_filter", [`default_option_${opt}`, () => defaultVal, 10, 3]);
     }
-    bridge.callHost("register_setting", { group: grp, name: opt });
+    bridge.callHostOnce(`setting:${grp}:${opt}`, "register_setting", { group: grp, name: opt });
     return true;
   });
 

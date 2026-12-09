@@ -305,7 +305,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 				parts = append(parts, fmt.Sprintf("if (%s) return %s;", strings.Join(checks, " || "), body))
 			}
 		}
-		return fmt.Sprintf("((__m: any): any => { %s return null; })(%s)", strings.Join(parts, " "), cond)
+		return fmt.Sprintf("((__m) => { %s return null; })(%s)", strings.Join(parts, " "), cond)
 
 	// --- Calls, Objects, Properties ---
 	case "Expr_FuncCall":
@@ -344,7 +344,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 					if len(args) > 3 {
 						callArgs = append(callArgs, args[3:]...)
 					}
-					return fmt.Sprintf("(() => { const %s = new Ref<any>(new PhpArray()); const __r = $ctx.callFn(%s, [%s]); %s; return __r; })()",
+					return fmt.Sprintf("(() => { const %s = new Ref(new PhpArray()); const __r = $ctx.callFn(%s, [%s]); %s; return __r; })()",
 						mRef, jsStr(fnName), strings.Join(callArgs, ", "), e.emitAssignExpr(matchVar, mRef+".value"))
 				}
 			}
@@ -364,7 +364,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 			args := e.emitArgsMaybeRef(argNodes, func(i int) string {
 				return fmt.Sprintf("Boolean(%s && %s.__php_byref instanceof Set && %s.__php_byref.has(%d))", fnTmp, fnTmp, fnTmp, i)
 			})
-			return fmt.Sprintf("((%s: any) => $ctx.callCallable(%s, [%s]))(%s)", fnTmp, fnTmp, strings.Join(args, ", "), e.emitExpr(nameNode))
+			return fmt.Sprintf("((%s) => $ctx.callCallable(%s, [%s]))(%s)", fnTmp, fnTmp, strings.Join(args, ", "), e.emitExpr(nameNode))
 		}
 		args := e.emitArgs(argNodes)
 		return fmt.Sprintf("$ctx.callCallable(%s, [%s])", e.emitExpr(nameNode), strings.Join(args, ", "))
@@ -378,7 +378,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 			args := e.emitArgsMaybeRef(argNodes, func(i int) string {
 				return fmt.Sprintf("phpMethodHasByRef(%s, %s, %d)", objTmp, mName, i)
 			})
-			return fmt.Sprintf("((%s: any) => phpMethod(%s, %s, [%s]))(%s)", objTmp, objTmp, mName, strings.Join(args, ", "), obj)
+			return fmt.Sprintf("((%s) => phpMethod(%s, %s, [%s]))(%s)", objTmp, objTmp, mName, strings.Join(args, ", "), obj)
 		}
 		args := e.emitArgs(argNodes)
 		return fmt.Sprintf("phpMethod(%s, %s, [%s])", obj, mName, strings.Join(args, ", "))
@@ -400,7 +400,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 			args := e.emitArgsMaybeRef(argNodes, func(i int) string {
 				return fmt.Sprintf("phpMethodHasByRef(%s, %s, %d)", clsTmp, mName, i)
 			})
-			return fmt.Sprintf("((%s: any) => phpMethod(%s, %s, [%s]))(%s)", clsTmp, clsTmp, mName, strings.Join(args, ", "), clsExpr)
+			return fmt.Sprintf("((%s) => phpMethod(%s, %s, [%s]))(%s)", clsTmp, clsTmp, mName, strings.Join(args, ", "), clsExpr)
 		}
 		args := e.emitArgs(argNodes)
 		return fmt.Sprintf("phpMethod(%s, %s, [%s])", clsExpr, mName, strings.Join(args, ", "))
@@ -433,7 +433,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 			return "{}"
 		}
 		clsExpr := e.emitClassRef(clsNode)
-		return fmt.Sprintf("((__C: any) => __C ? new __C(%s) : {})(%s)", strings.Join(args, ", "), clsExpr)
+		return fmt.Sprintf("((__C) => __C ? new __C(%s) : {})(%s)", strings.Join(args, ", "), clsExpr)
 
 	case "Expr_Clone":
 		return fmt.Sprintf("phpClone(%s)", e.emitExpr(asNode(n["expr"])))
@@ -483,7 +483,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		if target != nil && target.Type() == "Expr_PropertyFetch" {
 			obj := e.emitExpr(asNode(target["var"]))
 			prop := e.emitPropName(target["name"])
-			return fmt.Sprintf("((__eo: any) => !phpPropIsset(__eo, %s) || phpEmpty(phpPropGet(__eo, %s)))(%s)", prop, prop, obj)
+			return fmt.Sprintf("((__eo) => !phpPropIsset(__eo, %s) || phpEmpty(phpPropGet(__eo, %s)))(%s)", prop, prop, obj)
 		}
 		return fmt.Sprintf("phpEmpty(%s)", e.emitExpr(target))
 
@@ -666,7 +666,7 @@ func (e *Emitter) emitRefExpr(n astbridge.Node) string {
 		}
 	}
 	raw := e.emitExpr(n)
-	return fmt.Sprintf("((__r: any) => isRef(__r) ? __r : new Ref(__r))(%s)", raw)
+	return fmt.Sprintf("((__r) => isRef(__r) ? __r : new Ref(__r))(%s)", raw)
 }
 
 func (e *Emitter) emitCompoundAssign(lhs, rhs astbridge.Node, fn string) string {
@@ -753,9 +753,9 @@ func (e *Emitter) emitClosure(n astbridge.Node) string {
 	e.writeHoistedVars(&hoisted, cScope, e.indent+1)
 	var fnExpr string
 	if cScope.isGenerator {
-		fnExpr = fmt.Sprintf("((%s): any => new PhpGenerator((function*(): Generator<[any, any], any, any> {\n%s%s%s})))", paramsSig, paramSetup, hoisted.String(), body)
+		fnExpr = fmt.Sprintf("((%s) => new PhpGenerator((function*() {\n%s%s%s})))", paramsSig, paramSetup, hoisted.String(), body)
 	} else {
-		fnExpr = fmt.Sprintf("((%s): any => {\n%s%s%s})", paramsSig, paramSetup, hoisted.String(), body)
+		fnExpr = fmt.Sprintf("((%s) => {\n%s%s%s})", paramsSig, paramSetup, hoisted.String(), body)
 	}
 	if len(byRefIdxs) > 0 {
 		return fmt.Sprintf("phpMarkByRef(%s, [%s])", fnExpr, formatIntList(byRefIdxs))
@@ -779,9 +779,9 @@ func (e *Emitter) emitArrowFunction(n astbridge.Node) string {
 	exprCode := e.emitExpr(asNode(n["expr"]))
 	e.popScope()
 	if aScope.isGenerator {
-		return fmt.Sprintf("((%s): any => new PhpGenerator((function*(): Generator<[any, any], any, any> { %s return %s; })))", paramsSig, strings.TrimSpace(paramSetup), exprCode)
+		return fmt.Sprintf("((%s) => new PhpGenerator((function*() { %s return %s; })))", paramsSig, strings.TrimSpace(paramSetup), exprCode)
 	}
-	return fmt.Sprintf("((%s): any => { %s return %s; })", paramsSig, strings.TrimSpace(paramSetup), exprCode)
+	return fmt.Sprintf("((%s) => { %s return %s; })", paramsSig, strings.TrimSpace(paramSetup), exprCode)
 }
 
 func hasLvalueArg(args []astbridge.Node) bool {

@@ -43,8 +43,8 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		return wrapResp(val, err)
 
 	case "update_option":
-		err := e.Options.Update(ctx, strArg(p, "name"), p["value"])
-		return wrapResp(err == nil, err)
+		changed, err := e.Options.UpdateChanged(ctx, strArg(p, "name"), p["value"])
+		return wrapResp(changed, err)
 
 	case "add_option":
 		added, err := e.Options.Add(ctx, strArg(p, "name"), p["value"], strArg(p, "autoload"))
@@ -74,7 +74,9 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		key := strArg(p, "key")
 		exp := int64Arg(p, "expiration")
 		if e.Cache != nil {
-			e.Cache.Set(key, "transient", p["value"], exp)
+			// Canonical WordPress behavior (wp-includes/option.php): when wp_using_ext_object_cache()
+			// is true, transients live in the external Object Cache without mutating wp_options.
+			return wrapResp(e.Cache.Set(key, "transient", p["value"], exp), nil)
 		}
 		err := e.Options.SetTransient(ctx, key, p["value"], exp)
 		return wrapResp(err == nil, err)
@@ -83,6 +85,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		key := strArg(p, "key")
 		if e.Cache != nil {
 			e.Cache.Delete(key, "transient")
+			return wrapResp(true, nil)
 		}
 		_ = e.Options.Delete(ctx, "_transient_"+key)
 		_ = e.Options.Delete(ctx, "_transient_timeout_"+key)
