@@ -760,3 +760,199 @@ console.log(ctx.flushRootOutput());
 		}
 	}
 }
+
+func TestReflectionSPLAndDIContainerInSliceVM(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+// 1. Real constructor/method DI container using ReflectionClass, ReflectionMethod,
+//    ReflectionParameter, ReflectionNamedType, and closure use (&$resolve_chain)
+interface LoggerInterface {
+    public function log(string $msg): string;
+}
+class MemoryLogger implements LoggerInterface {
+    public function log(string $msg): string { return "[LOG]" . $msg; }
+}
+class OrderService {
+    private $logger;
+    private $prefix;
+    public function init(LoggerInterface $logger, string $prefix = "ORD"): void {
+        $this->logger = $logger;
+        $this->prefix = $prefix;
+    }
+    public function place(int $id): string {
+        return $this->logger->log($this->prefix . "#" . $id);
+    }
+}
+
+class MiniContainer {
+    private $map = [];
+    public function bind(string $id, string $concrete): void { $this->map[$id] = $concrete; }
+    public function get(string $id) {
+        $chain = [];
+        $resolve = function(string $target) use (&$chain, &$resolve) {
+            $chain[] = $target;
+            $cls = isset($this->map[$target]) ? $this->map[$target] : $target;
+            $ref = new ReflectionClass($cls);
+            $inst = $ref->newInstance();
+            if ($ref->hasMethod("init")) {
+                $m = $ref->getMethod("init");
+                $args = [];
+                foreach ($m->getParameters() as $p) {
+                    $type = $p->getType();
+                    if ($type instanceof ReflectionNamedType && !$type->isBuiltin()) {
+                        $args[] = $resolve($type->getName());
+                    } elseif ($p->isDefaultValueAvailable()) {
+                        $args[] = $p->getDefaultValue();
+                    }
+                }
+                $m->invokeArgs($inst, $args);
+            }
+            return $inst;
+        };
+        $obj = $resolve($id);
+        return [$obj, $chain];
+    }
+}
+
+$c = new MiniContainer();
+$c->bind(LoggerInterface::class, MemoryLogger::class);
+list($svc, $chain) = $c->get(OrderService::class);
+$placed = $svc->place(42);
+
+// 2. Standard PHP Interfaces: ArrayAccess, Countable, IteratorAggregate, JsonSerializable
+class SmartBag implements ArrayAccess, Countable, IteratorAggregate, JsonSerializable {
+    private $items = [];
+    public function offsetExists($k): bool { return isset($this->items[$k]); }
+    public function offsetGet($k) { return isset($this->items[$k]) ? $this->items[$k] : null; }
+    public function offsetSet($k, $v): void {
+        if ($k === null) { $this->items[] = $v; } else { $this->items[$k] = $v; }
+    }
+    public function offsetUnset($k): void { unset($this->items[$k]); }
+    public function count(): int { return count($this->items); }
+    public function getIterator() { return new ArrayIterator($this->items); }
+    public function jsonSerialize() { return ["bag_count" => count($this->items), "keys" => array_keys($this->items)]; }
+}
+
+$bag = new SmartBag();
+$bag["a"] = 10;
+$bag["b"] = 20;
+$bag["c"] = 30;
+$hasB = isset($bag["b"]);
+unset($bag["b"]);
+$hasBAfter = isset($bag["b"]);
+$iterPairs = [];
+foreach ($bag as $k => $v) {
+    $iterPairs[] = $k . "=" . $v;
+}
+
+// 3. instanceof / is_a / is_subclass_of / class_implements + VFS filesystem + generator closure + dirname(levels)
+$logger = new MemoryLogger();
+$impls = array_values(class_implements($bag));
+sort($impls);
+$genClosure = function($n) {
+    for ($i = 1; $i <= $n; $i++) {
+        yield "k" . $i => $i * 10;
+    }
+};
+$genRes = [];
+foreach ($genClosure(3) as $gk => $gv) {
+    $genRes[] = $gk . ":" . $gv;
+}
+$reqRet = require "/var/www/html/wp-content/plugins/demo/sub/hello.php";
+
+echo json_encode([
+    "placed" => $placed,
+    "chain" => $chain,
+    "bag_count" => count($bag),
+    "is_countable" => is_countable($bag),
+    "has_b" => $hasB,
+    "has_b_after" => $hasBAfter,
+    "iter" => implode(",", $iterPairs),
+    "json_bag" => json_encode($bag),
+    "inst_iface" => ($logger instanceof LoggerInterface),
+    "inst_array_access" => ($bag instanceof ArrayAccess),
+    "is_a_iface" => is_a($logger, LoggerInterface::class),
+    "is_sub_iface" => is_subclass_of(MemoryLogger::class, LoggerInterface::class),
+    "impls" => implode(",", $impls),
+    "vfs_readable" => is_readable("/var/www/html/wp-content/plugins/demo/sub/hello.php"),
+    "vfs_scandir" => scandir("/var/www/html/wp-content/plugins/demo/sub"),
+    "vfs_glob" => glob("/var/www/html/wp-content/plugins/demo/sub/*.php"),
+    "gen_closure" => implode(",", $genRes),
+    "dirname_2" => dirname("/var/www/html/wp-content/plugins/demo/sub", 2),
+    "req_ret" => $reqRet,
+]);
+`
+
+	astFile, err := parser.ParseSource(ctx, "refl.php", phpCode)
+	if err != nil {
+		t.Fatalf("parse php: %v", err)
+	}
+	tmpDir := t.TempDir()
+	for _, sub := range []string{"php-rt"} {
+		srcDir := filepath.Join(repoRoot, "runtime", sub)
+		entries, _ := os.ReadDir(srcDir)
+		_ = os.MkdirAll(filepath.Join(tmpDir, sub), 0o755)
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+				data, _ := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+				_ = os.WriteFile(filepath.Join(tmpDir, sub, ent.Name()), data, 0o644)
+			}
+		}
+	}
+	tsCode, _ := EmitFile(*astFile, "refl.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "refl.ts"), []byte(tsCode), 0o644)
+
+	runner := `
+import { PhpContext } from "./php-rt/context.ts";
+import { register } from "./refl.ts";
+const ctx = new PhpContext();
+ctx.registerModule("plugins/demo/sub/hello.php", () => undefined);
+ctx.registerModule("plugins/demo/sub/world.php", () => undefined);
+register(ctx);
+ctx.requireFile("refl.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "run.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s", err, string(outBytes))
+	}
+	gotStr := strings.TrimSpace(string(outBytes))
+	for _, want := range []string{
+		`"placed":"[LOG]ORD#42"`,
+		`"chain":["OrderService","LoggerInterface"]`,
+		`"bag_count":2`,
+		`"is_countable":true`,
+		`"has_b":true`,
+		`"has_b_after":false`,
+		`"iter":"a=10,c=30"`,
+		`"inst_iface":true`,
+		`"inst_array_access":true`,
+		`"is_a_iface":true`,
+		`"is_sub_iface":true`,
+		`"impls":"ArrayAccess,Countable,IteratorAggregate,JsonSerializable,Traversable"`,
+		`"vfs_readable":true`,
+		`"hello.php","world.php"`,
+		`"gen_closure":"k1:10,k2:20,k3:30"`,
+		`"dirname_2":"/var/www/html/wp-content/plugins"`,
+		`"req_ret":1`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing %s in output:\n%s", want, gotStr)
+		}
+	}
+}

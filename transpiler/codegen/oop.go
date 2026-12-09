@@ -22,12 +22,20 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 	if parentName != "" {
 		extendsClause = fmt.Sprintf(" extends ($ctx.getClass(%s) || class {})", jsStr(parentName))
 	}
+	var ifaceNames []string
+	for _, im := range asNodeSlice(n["implements"]) {
+		if nm := strings.TrimLeft(extractName(im), `\`); nm != "" {
+			ifaceNames = append(ifaceNames, jsStr(nm))
+		}
+	}
+	classFlags := asInt(n["flags"])
 
 	type propDefault struct {
 		name string
 		expr string
 	}
 	var propNames []string
+	var propMetaParts []string
 	var propInits []string
 	var subPropDefaults []propDefault
 	var staticProps []string
@@ -48,6 +56,7 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 			for _, p := range asNodeSlice(st["props"]) {
 				pname := extractName(p["name"])
 				propNames = append(propNames, jsStr(pname))
+				propMetaParts = append(propMetaParts, fmt.Sprintf("%s:%d", jsStr(pname), flags))
 				defExpr := "null"
 				if d := asNode(p["default"]); d != nil {
 					defExpr = e.emitExpr(d)
@@ -81,11 +90,49 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 	}
 	e.popScope()
 
+	// Build compact compile-time __php_meta for ReflectionClass/ReflectionMethod/ReflectionParameter
+	var methodMetaParts []string
+	for _, m := range methods {
+		mName := extractName(m["name"])
+		if mName == "" {
+			continue
+		}
+		mFlags := asInt(m["flags"])
+		var pTuples []string
+		for _, p := range asNodeSlice(m["params"]) {
+			vNode := asNode(p["var"])
+			pName := asString(vNode["name"])
+			pType := extractParamTypeStr(asNode(p["type"]))
+			hasDef := asNode(p["default"]) != nil
+			isOpt := 0
+			if hasDef {
+				isOpt = 1
+			}
+			isRef := 0
+			if asBool(p["byRef"]) {
+				isRef = 1
+			}
+			isVar := 0
+			if asBool(p["variadic"]) {
+				isVar = 1
+			}
+			if lit, ok := literalDefaultJS(asNode(p["default"])); ok {
+				pTuples = append(pTuples, fmt.Sprintf("[%s,%s,%d,%d,%d,%s]", jsStr(pName), jsStr(pType), isOpt, isRef, isVar, lit))
+			} else {
+				pTuples = append(pTuples, fmt.Sprintf("[%s,%s,%d,%d,%d]", jsStr(pName), jsStr(pType), isOpt, isRef, isVar))
+			}
+		}
+		methodMetaParts = append(methodMetaParts, fmt.Sprintf("%s:[%d,[%s]]", jsStr(mName), mFlags, strings.Join(pTuples, ",")))
+	}
+
 	e.line("class %s%s {", jsCls, extendsClause)
 	e.indent++
 	if len(propNames) > 0 {
 		e.line("static __php_props: string[] = [%s];", strings.Join(propNames, ", "))
 	}
+	e.line("static __php_meta: any = {n:%s,p:%s,i:[%s],f:%d,file:__FILE__,m:{%s},pr:{%s}};",
+		jsStr(fullName), jsStr(parentName), strings.Join(ifaceNames, ","), classFlags,
+		strings.Join(methodMetaParts, ","), strings.Join(propMetaParts, ","))
 	for _, c := range constDefs {
 		e.buf.WriteString(strings.Repeat("  ", e.indent-1) + c + "\n")
 	}
@@ -293,4 +340,59 @@ func safePropIdent(name string) string {
 func safeMethodIdent(name string) string {
 	// Prefix all PHP class methods with __m_ so PHP's dual property/method namespaces never collide in JS!
 	return jsStr("__m_" + name)
+}
+
+func extractParamTypeStr(t astbridge.Node) string {
+	if t == nil {
+		return ""
+	}
+	switch t.Type() {
+	case "Identifier":
+		return extractName(t)
+	case "Name", "Name_FullyQualified", "Name_Relative":
+		return strings.TrimLeft(extractName(t), `\`)
+	case "NullableType":
+		inner := extractParamTypeStr(asNode(t["type"]))
+		if inner == "" {
+			return ""
+		}
+		return "?" + inner
+	case "UnionType", "IntersectionType":
+		var parts []string
+		for _, sub := range asNodeSlice(t["types"]) {
+			if s := extractParamTypeStr(sub); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, "|")
+	}
+	return ""
+}
+
+func literalDefaultJS(n astbridge.Node) (string, bool) {
+	if n == nil {
+		return "", false
+	}
+	switch n.Type() {
+	case "Scalar_String":
+		return jsStr(asString(n["value"])), true
+	case "Scalar_Int", "Scalar_LNumber":
+		return fmt.Sprintf("%d", asInt(n["value"])), true
+	case "Scalar_Float", "Scalar_DNumber":
+		return fmt.Sprintf("%v", n["value"]), true
+	case "Expr_ConstFetch":
+		switch strings.ToLower(extractName(n["name"])) {
+		case "null":
+			return "null", true
+		case "true":
+			return "true", true
+		case "false":
+			return "false", true
+		}
+	case "Expr_Array":
+		if len(asNodeSlice(n["items"])) == 0 {
+			return "[]", true
+		}
+	}
+	return "", false
 }

@@ -23,6 +23,8 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.constants.set("WPINC", "wp-includes");
   ctx.constants.set("WP_CONTENT_DIR", "/var/www/html/wp-content");
   ctx.constants.set("WP_PLUGIN_DIR", "/var/www/html/wp-content/plugins");
+  ctx.constants.set("WPMU_PLUGIN_DIR", "/var/www/html/wp-content/mu-plugins");
+  ctx.constants.set("WPINC", "wp-includes");
   ctx.constants.set("WP_CONTENT_URL", `${bridge.cfg.siteUrl}/wp-content`);
   ctx.constants.set("WP_PLUGIN_URL", `${bridge.cfg.siteUrl}/wp-content/plugins`);
   ctx.constants.set("WP_DEBUG", true);

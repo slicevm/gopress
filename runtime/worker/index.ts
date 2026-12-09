@@ -121,7 +121,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     }
     for (const [tag, list] of bridge.hooks.entries()) snap.hookCounts.set(tag, list.length);
 
-    const skipFuncProps = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props"]);
+    const skipFuncProps = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref"]);
     while (queue.length > 0) {
       const obj = queue.shift();
       const keySet = new Set<string>();
@@ -308,25 +308,34 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     booted = true;
   }
 
+  let lastReqId = "";
+
   function resetPerRequest(payload: any) {
     ensureBooted(payload);
-    if (bootCheckpoint !== null && typeof Slice !== "undefined" && typeof Slice.restore === "function") {
-      Slice.restore(bootCheckpoint);
-    }
-    if (bootHeap !== null) {
-      restoreBootHeap(bootHeap);
+    const incomingReqId = typeof payload.req_id === "string" ? payload.req_id : "";
+    const isSameRequest = incomingReqId !== "" && incomingReqId === lastReqId;
+    if (!isSameRequest) {
+      if (bootCheckpoint !== null && typeof Slice !== "undefined" && typeof Slice.restore === "function") {
+        Slice.restore(bootCheckpoint);
+      }
+      if (bootHeap !== null) {
+        restoreBootHeap(bootHeap);
+      }
+      lastReqId = incomingReqId;
     }
     syncRemoteBridges(payload);
     ctx.resetOutput();
-    bridge.reqId = typeof payload.req_id === "string" ? payload.req_id : "";
+    bridge.reqId = incomingReqId;
     bridge.pendingRedirect = null;
     bridge.pendingHeaders = {};
-    ctx.responseHeaders.length = 0;
-    ctx.responseStatusCode = 200;
-    bridge.enqueuedStyles = [];
-    bridge.enqueuedScripts = [];
-    bridge.localizedScripts = [];
-    bridge.inlineStyles.clear();
+    if (!isSameRequest) {
+      ctx.responseHeaders.length = 0;
+      ctx.responseStatusCode = 200;
+      bridge.enqueuedStyles = [];
+      bridge.enqueuedScripts = [];
+      bridge.localizedScripts = [];
+      bridge.inlineStyles.clear();
+    }
     if (payload.rpc_url) bridge.cfg.rpcUrl = payload.rpc_url;
     if (payload.site_url) bridge.cfg.siteUrl = payload.site_url;
     if (payload.home_url) bridge.cfg.homeUrl = payload.home_url;

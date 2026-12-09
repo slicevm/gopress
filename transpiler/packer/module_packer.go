@@ -45,6 +45,16 @@ func DefaultOCapForModule(kind string, fileCount int) ModuleOCap {
 			AllowMail:    false,
 		}
 	}
+	// Large enterprise plugins (e.g. e-commerce / LMS / page builders with 1,000+ PHP files)
+	if fileCount > 1000 {
+		return ModuleOCap{
+			AllowNet:     []string{},
+			FuelLimit:    1_000_000_000,
+			MemoryMB:     1024,
+			AllowDBWrite: true,
+			AllowMail:    true,
+		}
+	}
 	return ModuleOCap{
 		AllowNet:     []string{},
 		FuelLimit:    200_000_000,

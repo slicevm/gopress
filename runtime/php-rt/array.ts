@@ -149,7 +149,41 @@ export class PhpArray {
       return arr;
     }
     if (typeof val === "object") {
+      // PHP IteratorAggregate support (foreach ($obj as $k => $v))
+      if (typeof val.__m_getIterator === "function" || typeof val.getIterator === "function") {
+        const it = typeof val.__m_getIterator === "function" ? val.__m_getIterator() : val.getIterator();
+        if (it && it !== val) return PhpArray.from(it);
+      }
+      // PHP Iterator support (rewind/valid/current/key/next)
+      const hasM =
+        typeof val.__m_rewind === "function" &&
+        typeof val.__m_valid === "function" &&
+        typeof val.__m_current === "function" &&
+        typeof val.__m_next === "function";
+      const hasPlain =
+        !hasM &&
+        typeof val.rewind === "function" &&
+        typeof val.valid === "function" &&
+        typeof val.current === "function" &&
+        typeof val.next === "function";
+      if (hasM || hasPlain) {
+        if (hasM) val.__m_rewind();
+        else val.rewind();
+        let guard = 0;
+        while (guard++ < 100000 && Boolean(hasM ? val.__m_valid() : val.valid())) {
+          const k = hasM
+            ? typeof val.__m_key === "function" ? val.__m_key() : null
+            : typeof val.key === "function" ? val.key() : null;
+          const v = hasM ? val.__m_current() : val.current();
+          if (k === null || k === undefined) arr.push(v);
+          else arr.set(k, v);
+          if (hasM) val.__m_next();
+          else val.next();
+        }
+        return arr;
+      }
       for (const [k, v] of Object.entries(val)) {
+        if (k.startsWith("__php_")) continue;
         arr.set(k, v);
       }
       return arr;
@@ -194,6 +228,11 @@ export class PhpArray {
 
   unset(key: any): void {
     this.map.delete(normalizePhpKey(key));
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.nextInt = 0;
   }
 
   keys(): PhpKey[] {
@@ -253,6 +292,13 @@ export function phpList(...items: any[]): PhpArray {
 }
 
 export function phpClone(v: any): any {
+  v = deref(v);
   if (v instanceof PhpArray) return v.clone();
+  if (v && typeof v === "object") {
+    const copy = Object.assign(Object.create(Object.getPrototypeOf(v)), v);
+    if (typeof copy.__m___clone === "function") copy.__m___clone();
+    else if (typeof copy.__clone === "function") copy.__clone();
+    return copy;
+  }
   return v;
 }

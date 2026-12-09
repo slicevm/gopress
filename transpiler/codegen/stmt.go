@@ -108,7 +108,7 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 	case "Stmt_Interface":
 		name := e.resolveDeclName(n)
 		if name != "" {
-			e.line("$ctx.defineClass(%s, class {});", jsStr(name))
+			e.line("$ctx.defineClass(%s, class { static __php_meta: any = {n:%s,p:\"\",i:[],f:0,isIface:1,file:__FILE__,m:{},pr:{}}; });", jsStr(name), jsStr(name))
 		}
 
 	case "Stmt_Enum":
@@ -510,7 +510,7 @@ func (e *Emitter) emitUnsetVar(v astbridge.Node) {
 	case "Expr_ArrayDimFetch":
 		target := e.emitExpr(asNode(v["var"]))
 		if dim := asNode(v["dim"]); dim != nil {
-			e.line("if (deref(%s) instanceof PhpArray) { deref(%s).unset(%s); }", target, target, e.emitExpr(dim))
+			e.line("phpArrayUnset(%s, %s);", target, e.emitExpr(dim))
 		}
 	case "Expr_PropertyFetch":
 		obj := e.emitExpr(asNode(v["var"]))

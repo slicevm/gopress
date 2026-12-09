@@ -4,8 +4,9 @@
  * and virtual-filesystem require_once/include_once over packed .cas modules.
  */
 
-import { PhpArray, Ref, deref } from "./array.ts";
+import { PhpArray, PhpGenerator, Ref, deref } from "./array.ts";
 import { buildPhpStdlib, phpBool, phpStr, phpUnserialize } from "./stdlib.ts";
+import { installReflectionClasses } from "./reflection.ts";
 
 export class PhpExitSignal {
   readonly code: number;
@@ -74,6 +75,8 @@ export class PhpContext {
   readonly vfsFiles: Map<string, string> = new Map();
   readonly autoloaders: any[] = [];
   private readonly autoloading: Set<string> = new Set();
+  private readonly objectIds: WeakMap<object, number> = new WeakMap();
+  private nextObjectId = 1;
   readonly responseHeaders: Array<{ name: string; value: string }> = [];
   responseStatusCode = 200;
 
@@ -124,6 +127,61 @@ export class PhpContext {
       }
       return false;
     });
+    this.defineFn("spl_autoload_functions", () => PhpArray.from(this.autoloaders));
+    this.defineFn("spl_object_id", (obj: any) => {
+      obj = deref(obj);
+      if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return 0;
+      let id = this.objectIds.get(obj);
+      if (!id) {
+        id = this.nextObjectId++;
+        this.objectIds.set(obj, id);
+      }
+      return id;
+    });
+    this.defineFn("spl_object_hash", (obj: any) => {
+      const id = this.callFn("spl_object_id", [obj]);
+      return String(id).padStart(32, "0");
+    });
+    this.defineFn("class_implements", (objOrCls: any, autoload = true) => {
+      objOrCls = deref(objOrCls);
+      const ctor = typeof objOrCls === "string" ? this.getClass(objOrCls, Boolean(autoload)) : objOrCls?.constructor;
+      if (!ctor) return false;
+      const out = new PhpArray();
+      const seen = new Set<string>();
+      const collect = (c: any) => {
+        let cur = c;
+        while (cur && cur !== Function.prototype && cur !== Object.prototype) {
+          const ifaces: string[] = Array.isArray(cur.__php_meta?.i) ? cur.__php_meta.i : [];
+          for (const iface of ifaces) {
+            const clean = iface.replace(/^\\+/, "");
+            const low = clean.toLowerCase();
+            if (!seen.has(low)) {
+              seen.add(low);
+              out.set(clean, clean);
+              const ic = this.classes.get(low);
+              if (ic) collect(ic);
+            }
+          }
+          cur = Object.getPrototypeOf(cur);
+        }
+      };
+      collect(ctor);
+      return out;
+    });
+    this.defineFn("class_parents", (objOrCls: any, autoload = true) => {
+      objOrCls = deref(objOrCls);
+      const ctor = typeof objOrCls === "string" ? this.getClass(objOrCls, Boolean(autoload)) : objOrCls?.constructor;
+      if (!ctor) return false;
+      const out = new PhpArray();
+      let cur = Object.getPrototypeOf(ctor);
+      while (cur && cur !== Function.prototype && cur !== Object.prototype) {
+        const name = cur.__php_meta?.n || cur.name;
+        if (name) out.set(name, name);
+        cur = Object.getPrototypeOf(cur);
+      }
+      return out;
+    });
+    this.defineFn("class_uses", () => new PhpArray());
     this.defineFn("class_alias", (orig: string, alias: string) => {
       const cls = this.getClass(phpStr(orig), true);
       if (!cls) return false;
@@ -151,25 +209,32 @@ export class PhpContext {
     });
     this.defineFn("is_a", (objOrCls: any, className: string, allowString = false) => {
       objOrCls = deref(objOrCls);
-      const target = this.getClass(phpStr(className), true);
-      if (!target) return false;
+      const targetName = phpStr(className).replace(/^\\+/, "");
       if (typeof objOrCls === "string") {
         if (!allowString) return false;
         const src = this.getClass(objOrCls, true);
-        return Boolean(src && (src === target || src.prototype instanceof target));
+        if (!src) return false;
+        return this.classMatchesOrImplements(src, targetName, true);
       }
-      return Boolean(objOrCls && typeof objOrCls === "object" && objOrCls instanceof target);
+      return this.isInstanceOf(objOrCls, targetName);
     });
     this.defineFn("is_subclass_of", (objOrCls: any, className: string, allowString = true) => {
       objOrCls = deref(objOrCls);
-      const target = this.getClass(phpStr(className), true);
-      if (!target) return false;
+      const targetName = phpStr(className).replace(/^\\+/, "");
+      const targetLow = targetName.toLowerCase();
       if (typeof objOrCls === "string") {
         if (!allowString) return false;
         const src = this.getClass(objOrCls, true);
-        return Boolean(src && src !== target && src.prototype instanceof target);
+        if (!src) return false;
+        const srcName = (src.__php_meta?.n || src.name || "").replace(/^\\+/, "").toLowerCase();
+        if (srcName === targetLow) return false;
+        return this.classMatchesOrImplements(src, targetName, true);
       }
-      return Boolean(objOrCls && typeof objOrCls === "object" && objOrCls instanceof target && objOrCls.constructor !== target);
+      if (!objOrCls || typeof objOrCls !== "object") return false;
+      const ctor = objOrCls.constructor;
+      const srcName = (ctor?.__php_meta?.n || ctor?.name || "").replace(/^\\+/, "").toLowerCase();
+      if (srcName === targetLow) return false;
+      return this.isInstanceOf(objOrCls, targetName);
     });
     this.defineFn("get_object_vars", (obj: any) => {
       obj = deref(obj);
@@ -231,11 +296,121 @@ export class PhpContext {
     this.defineClass("Exception", PhpException);
     this.defineClass("RuntimeException", PhpException);
     this.defineClass("InvalidArgumentException", PhpException);
+    this.defineClass("LogicException", PhpException);
+    this.defineClass("BadFunctionCallException", PhpException);
+    this.defineClass("BadMethodCallException", PhpException);
+    this.defineClass("DomainException", PhpException);
+    this.defineClass("LengthException", PhpException);
+    this.defineClass("OutOfRangeException", PhpException);
+    this.defineClass("OutOfBoundsException", PhpException);
+    this.defineClass("OverflowException", PhpException);
+    this.defineClass("RangeException", PhpException);
+    this.defineClass("UnderflowException", PhpException);
+    this.defineClass("UnexpectedValueException", PhpException);
     this.defineClass("Error", PhpException);
+    this.defineClass("TypeError", PhpException);
+    this.defineClass("ValueError", PhpException);
+    this.defineClass("ArgumentCountError", PhpException);
+    this.defineClass("ArithmeticError", PhpException);
+    this.defineClass("DivisionByZeroError", PhpException);
+    this.defineClass("AssertionError", PhpException);
+    this.defineClass("ParseError", PhpException);
+    this.defineClass("CompileError", PhpException);
     this.defineClass("Throwable", PhpException);
     this.defineClass("DateTimeZone", PhpDateTimeZone);
     this.defineClass("DateTime", PhpDateTime);
     this.defineClass("DateTimeImmutable", PhpDateTime);
+
+    // Core PHP Standard Interfaces (registered so interface_exists / instanceof / ReflectionClass work)
+    const defineStdInterface = (name: string, parents: string[] = []) => {
+      class StdIface {}
+      (StdIface as any).__php_meta = { n: name, p: "", i: parents, f: 0, isIface: 1, file: "", m: {}, pr: {} };
+      this.defineClass(name, StdIface);
+    };
+    defineStdInterface("Traversable");
+    defineStdInterface("Iterator", ["Traversable"]);
+    defineStdInterface("IteratorAggregate", ["Traversable"]);
+    defineStdInterface("OuterIterator", ["Iterator"]);
+    defineStdInterface("SeekableIterator", ["Iterator"]);
+    defineStdInterface("ArrayAccess");
+    defineStdInterface("Countable");
+    defineStdInterface("JsonSerializable");
+    defineStdInterface("Stringable");
+    defineStdInterface("Serializable");
+    defineStdInterface("Reflector");
+    defineStdInterface("UnitEnum");
+    defineStdInterface("BackedEnum", ["UnitEnum"]);
+
+    // Core SPL Data Structures: ArrayIterator, ArrayObject, SplObjectStorage
+    class PhpArrayIterator {
+      static __php_meta = { n: "ArrayIterator", p: "", i: ["SeekableIterator", "ArrayAccess", "Countable"], f: 0, file: "", m: {}, pr: {} };
+      private data: PhpArray;
+      private keys: Array<string | number> = [];
+      private pos = 0;
+      constructor(arr: any = new PhpArray()) {
+        this.data = arr instanceof PhpArray ? arr : PhpArray.from(deref(arr));
+        this.rewind();
+      }
+      rewind() { this.keys = this.data.keys(); this.pos = 0; }
+      valid() { return this.pos < this.keys.length; }
+      current() { return this.data.get(this.keys[this.pos]); }
+      key() { return this.keys[this.pos] ?? null; }
+      next() { this.pos++; }
+      seek(p: number) { this.pos = Number(p) || 0; }
+      count() { return this.data.length; }
+      offsetExists(k: any) { return this.data.has(k); }
+      offsetGet(k: any) { return this.data.get(k); }
+      offsetSet(k: any, v: any) { this.data.set(k, v); }
+      offsetUnset(k: any) { this.data.unset(k); }
+      getArrayCopy() { return this.data.clone(); }
+    }
+    class PhpArrayObject {
+      static __php_meta = { n: "ArrayObject", p: "", i: ["IteratorAggregate", "ArrayAccess", "Countable"], f: 0, file: "", m: {}, pr: {} };
+      private data: PhpArray;
+      constructor(arr: any = new PhpArray()) {
+        this.data = arr instanceof PhpArray ? arr : PhpArray.from(deref(arr));
+      }
+      getIterator() { return new PhpArrayIterator(this.data); }
+      count() { return this.data.length; }
+      offsetExists(k: any) { return this.data.has(k); }
+      offsetGet(k: any) { return this.data.get(k); }
+      offsetSet(k: any, v: any) { this.data.set(k, v); }
+      offsetUnset(k: any) { this.data.unset(k); }
+      append(v: any) { this.data.push(v); }
+      getArrayCopy() { return this.data.clone(); }
+      exchangeArray(arr: any) {
+        const old = this.data;
+        this.data = arr instanceof PhpArray ? arr : PhpArray.from(deref(arr));
+        return old;
+      }
+    }
+    class PhpSplObjectStorage {
+      static __php_meta = { n: "SplObjectStorage", p: "", i: ["Countable", "Iterator", "ArrayAccess"], f: 0, file: "", m: {}, pr: {} };
+      private store = new Map<any, any>();
+      private items: any[] = [];
+      private pos = 0;
+      attach(obj: any, info: any = null) { this.store.set(deref(obj), info); }
+      detach(obj: any) { this.store.delete(deref(obj)); }
+      contains(obj: any) { return this.store.has(deref(obj)); }
+      count() { return this.store.size; }
+      rewind() { this.items = Array.from(this.store.keys()); this.pos = 0; }
+      valid() { return this.pos < this.items.length; }
+      current() { return this.items[this.pos]; }
+      key() { return this.pos; }
+      next() { this.pos++; }
+      getInfo() { return this.store.get(this.items[this.pos]) ?? null; }
+      setInfo(info: any) { if (this.pos < this.items.length) this.store.set(this.items[this.pos], info); }
+      offsetExists(obj: any) { return this.contains(obj); }
+      offsetGet(obj: any) { return this.store.get(deref(obj)); }
+      offsetSet(obj: any, info: any = null) { this.attach(obj, info); }
+      offsetUnset(obj: any) { this.detach(obj); }
+    }
+    this.defineClass("ArrayIterator", PhpArrayIterator);
+    this.defineClass("ArrayObject", PhpArrayObject);
+    this.defineClass("SplObjectStorage", PhpSplObjectStorage);
+
+    // Install PHP Reflection API (ReflectionClass, ReflectionMethod, ReflectionParameter, etc.)
+    installReflectionClasses(this);
     this.defineFn("method_exists", (obj: any, method: string) => {
       obj = deref(obj);
       const mKey = "__m_" + method;
@@ -309,6 +484,82 @@ export class PhpContext {
       return false;
     });
     this.defineFn("file_get_contents", (p: string) => this.vfsFiles.get(this.normalizeVfsPath(p)) ?? false);
+    this.defineFn("file_put_contents", (p: string, data: any) => {
+      const s = phpStr(data);
+      this.vfsFiles.set(this.normalizeVfsPath(p), s);
+      return s.length;
+    });
+    this.defineFn("filesize", (p: string) => {
+      const norm = this.normalizeVfsPath(p);
+      const data = this.vfsFiles.get(norm);
+      if (data !== undefined) return data.length;
+      if (this.modules.has(norm)) return 1024;
+      return false;
+    });
+    this.defineFn("filemtime", (p: string) => {
+      return this.callFn("file_exists", [p]) || this.callFn("is_dir", [p]) ? Math.floor(Date.now() / 1000) : false;
+    });
+    this.defineFn("is_writable", (p: string) => this.callFn("file_exists", [p]) || this.callFn("is_dir", [p]));
+    this.defineFn("is_writeable", (p: string) => this.callFn("is_writable", [p]));
+    this.defineFn("realpath", (p: string) => {
+      const norm = this.normalizeVfsPath(p).replace(/\/+$/, "");
+      if (this.modules.has(norm) || this.vfsFiles.has(norm) || this.callFn("is_dir", [norm])) {
+        return "/var/www/html/wp-content/" + norm;
+      }
+      return false;
+    });
+    this.defineFn("scandir", (dir: string, sortOrder = 0) => {
+      const norm = this.normalizeVfsPath(dir).replace(/\/+$/, "");
+      const prefix = norm ? norm + "/" : "";
+      const children = new Set<string>();
+      const collect = (k: string) => {
+        if (!k.startsWith(prefix)) return;
+        const rest = k.slice(prefix.length);
+        if (!rest) return;
+        const slash = rest.indexOf("/");
+        children.add(slash >= 0 ? rest.slice(0, slash) : rest);
+      };
+      for (const k of this.modules.keys()) collect(k);
+      for (const k of this.vfsFiles.keys()) collect(k);
+      if (children.size === 0 && norm !== "") return false;
+      const sorted = Array.from(children).sort();
+      if (Number(sortOrder) === 1) sorted.reverse();
+      return PhpArray.from([".", "..", ...sorted]);
+    });
+    this.defineFn("glob", (pattern: string, flags = 0) => {
+      const normPat = this.normalizeVfsPath(pattern);
+      const reStr =
+        "^" +
+        normPat
+          .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+          .replace(/\*/g, "[^/]*")
+          .replace(/\?/g, "[^/]") +
+        "$";
+      let re: RegExp;
+      try {
+        re = new RegExp(reStr);
+      } catch {
+        return new PhpArray();
+      }
+      const onlyDir = (Number(flags) & 4096) !== 0; // GLOB_ONLYDIR
+      const matches = new Set<string>();
+      const dirs = new Set<string>();
+      const addPath = (k: string) => {
+        if (!onlyDir && re.test(k)) matches.add("/var/www/html/wp-content/" + k);
+        const parts = k.split("/");
+        let cur = "";
+        for (let i = 0; i < parts.length - 1; i++) {
+          cur = cur ? cur + "/" + parts[i] : parts[i];
+          dirs.add(cur);
+        }
+      };
+      for (const k of this.modules.keys()) addPath(k);
+      for (const k of this.vfsFiles.keys()) addPath(k);
+      for (const d of dirs) {
+        if (re.test(d)) matches.add("/var/www/html/wp-content/" + d);
+      }
+      return PhpArray.from(Array.from(matches).sort());
+    });
     this.defineFn("printf", (fmt: string, ...args: any[]) => {
       const s = this.callFn("sprintf", [fmt, ...args]);
       this.echo(s);
@@ -377,6 +628,13 @@ export class PhpContext {
     this.constants.set("PATHINFO_BASENAME", 2);
     this.constants.set("PATHINFO_EXTENSION", 4);
     this.constants.set("PATHINFO_FILENAME", 8);
+    this.constants.set("GLOB_MARK", 2);
+    this.constants.set("GLOB_NOSORT", 4);
+    this.constants.set("GLOB_NOCHECK", 16);
+    this.constants.set("GLOB_NOESCAPE", 64);
+    this.constants.set("GLOB_BRACE", 1024);
+    this.constants.set("GLOB_ONLYDIR", 4096);
+    this.constants.set("GLOB_ERR", 1);
   }
 
   echo(...parts: any[]): void {
@@ -471,26 +729,65 @@ export class PhpContext {
     return Boolean(fn && (fn as any).__php_byref instanceof Set && (fn as any).__php_byref.has(idx));
   }
 
-  isInstanceOf(val: any, clsName: string): boolean {
-    val = deref(val);
-    if (val === null || val === undefined) return false;
-    const clean = clsName.replace(/^\\+/, "");
+  private classMatchesOrImplements(ctor: any, targetName: string, checkSelf: boolean): boolean {
+    const clean = targetName.replace(/^\\+/, "");
     const low = clean.toLowerCase();
+    const targetCls = this.classes.get(low);
+    const seenIfaces = new Set<string>();
+    const checkIfaces = (c: any): boolean => {
+      const ifaces: string[] = Array.isArray(c?.__php_meta?.i) ? c.__php_meta.i : [];
+      for (const iface of ifaces) {
+        const iLow = iface.replace(/^\\+/, "").toLowerCase();
+        if (iLow === low) return true;
+        if (!seenIfaces.has(iLow)) {
+          seenIfaces.add(iLow);
+          const ic = this.classes.get(iLow);
+          if (ic && checkIfaces(ic)) return true;
+        }
+      }
+      return false;
+    };
+    let cur = ctor;
+    while (cur && cur !== Function.prototype && cur !== Object.prototype) {
+      if (checkSelf) {
+        if (targetCls && cur === targetCls) return true;
+        const metaN = typeof cur.__php_meta?.n === "string" ? cur.__php_meta.n.replace(/^\\+/, "").toLowerCase() : "";
+        if (metaN === low) return true;
+        if (typeof cur.name === "string") {
+          const cn = cur.name.toLowerCase();
+          if (cn === low || cn === ("phpcls_" + low.replace(/[^a-z0-9]/g, "_"))) return true;
+        }
+      }
+      if (checkIfaces(cur)) return true;
+      checkSelf = true;
+      cur = Object.getPrototypeOf(cur);
+    }
+    return false;
+  }
+
+  isInstanceOf(val: any, clsOrName: any): boolean {
+    val = deref(val);
+    if (val === null || val === undefined || typeof val !== "object") return false;
+    if (typeof clsOrName === "function") {
+      if (val instanceof clsOrName) return true;
+      const metaN = typeof clsOrName.__php_meta?.n === "string" ? clsOrName.__php_meta.n : clsOrName.name;
+      if (!metaN) return false;
+      clsOrName = metaN;
+    }
+    const clean = phpStr(clsOrName).replace(/^\\+/, "");
+    const low = clean.toLowerCase();
+    if (!low) return false;
     if (low === "throwable" || low === "exception" || low === "error") {
       if (val instanceof Error) return true;
     }
+    if (low === "stringable") {
+      if (typeof val.__m___toString === "function" || typeof val.__toString === "function") return true;
+    }
+    if (low === "traversable" && val instanceof PhpGenerator) return true;
     const cls = this.getClass(clean, false);
     if (cls && typeof cls === "function" && val instanceof cls) return true;
-    // Also check class name match on prototype chain for cross-sandbox / plain objects
-    let proto = Object.getPrototypeOf(val);
-    while (proto && proto !== Object.prototype) {
-      const ctor = proto.constructor;
-      if (ctor && typeof ctor.name === "string") {
-        const cn = ctor.name.toLowerCase();
-        if (cn === low || cn === ("phpcls_" + low.replace(/[^a-z0-9]/g, "_"))) return true;
-      }
-      proto = Object.getPrototypeOf(proto);
-    }
+    const ctor = val.constructor;
+    if (ctor && this.classMatchesOrImplements(ctor, clean, true)) return true;
     return false;
   }
 
@@ -528,8 +825,8 @@ export class PhpContext {
 
   normalizeVfsPath(p: string): string {
     let norm = phpStr(p).replace(/\\/g, "/");
-    // Strip virtual ABSPATH prefix if present
-    norm = norm.replace(/^\/var\/www\/html\//, "").replace(/^\/wp-content\//, "").replace(/^\/+/, "");
+    // Strip virtual ABSPATH / wp-content prefix if present
+    norm = norm.replace(/^\/var\/www\/html\//, "").replace(/^\/?wp-content\//, "").replace(/^\/+/, "");
     // Resolve ./ and ../ safely inside VFS
     const parts = norm.split("/");
     const stack: string[] = [];
@@ -566,8 +863,14 @@ export class PhpContext {
     }
     this.included.add(modKey);
     const slash = modKey.lastIndexOf("/");
-    const dir = slash >= 0 ? modKey.slice(0, slash) : ".";
-    return mod(this, modKey, dir);
+    const relDir = slash >= 0 ? modKey.slice(0, slash) : ".";
+    const isWpContent = modKey.startsWith("plugins/") || modKey.startsWith("themes/") || modKey.startsWith("mu-plugins/");
+    const fileVal = isWpContent ? "/var/www/html/wp-content/" + modKey : modKey;
+    const dirVal = isWpContent
+      ? (slash >= 0 ? "/var/www/html/wp-content/" + modKey.slice(0, slash) : "/var/www/html/wp-content")
+      : relDir;
+    const ret = mod(this, fileVal, dirVal);
+    return ret === undefined ? 1 : ret;
   }
 }
 

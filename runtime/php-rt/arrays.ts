@@ -10,11 +10,23 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
     v = deref(v);
     if (v instanceof PhpArray) return v.length;
     if (Array.isArray(v)) return v.length;
-    return v ? 1 : 0;
+    if (v && typeof v === "object") {
+      if (typeof v.__m_count === "function") return Number(v.__m_count()) || 0;
+      if (typeof v.count === "function") return Number(v.count()) || 0;
+    }
+    return v === null || v === undefined ? 0 : 1;
   };
 
   return {
     is_array: (v) => deref(v) instanceof PhpArray || Array.isArray(deref(v)),
+    is_countable: (v) => {
+      const d = deref(v);
+      return (
+        d instanceof PhpArray ||
+        Array.isArray(d) ||
+        Boolean(d && typeof d === "object" && (typeof d.__m_count === "function" || typeof d.count === "function"))
+      );
+    },
     count,
     sizeof: count,
     in_array: (needle, hay, strict = false) => {
@@ -407,6 +419,51 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
       if (s <= e) for (let i = s; i <= e; i += st) out.push(i);
       else for (let i = s; i >= e; i -= st) out.push(i);
       return out;
+    },
+    array_splice: (arrRef, offset, length?, replacement?) => {
+      const target = deref(arrRef);
+      const arr = target instanceof PhpArray ? target : PhpArray.from(target);
+      const entries = arr.entries();
+      const total = entries.length;
+      let start = phpInt(offset);
+      if (start < 0) start = Math.max(0, total + start);
+      if (start > total) start = total;
+      let len: number;
+      if (length === undefined || length === null) {
+        len = total - start;
+      } else {
+        len = phpInt(length);
+        if (len < 0) len = Math.max(0, total - start + len);
+      }
+      const repArr = replacement === undefined ? [] : PhpArray.from(deref(replacement)).entries();
+      const removed = entries.slice(start, start + len);
+      const kept = [...entries.slice(0, start), ...repArr, ...entries.slice(start + len)];
+      arr.clear();
+      for (const [k, v] of kept) {
+        if (typeof k === "number") arr.push(v);
+        else arr.set(k, v);
+      }
+      const out = new PhpArray();
+      for (const [k, v] of removed) {
+        if (typeof k === "number") out.push(v);
+        else out.set(k, v);
+      }
+      return out;
+    },
+    array_walk_recursive: (arrRef, cb, userdata?) => {
+      const walk = (a: PhpArray) => {
+        for (const [k, v] of a.entries()) {
+          if (v instanceof PhpArray) {
+            walk(v);
+          } else {
+            const args = userdata !== undefined ? [v, k, userdata] : [v, k];
+            callCallable(cb, args);
+          }
+        }
+      };
+      const target = deref(arrRef);
+      if (target instanceof PhpArray) walk(target);
+      return true;
     },
   };
 }

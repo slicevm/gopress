@@ -13,6 +13,8 @@ import { buildStringStdlib } from "./strings.ts";
 
 export {
   phpAdd,
+  phpArrayIsset,
+  phpArrayUnset,
   phpBool,
   phpConcat,
   phpEmpty,
@@ -98,7 +100,29 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
       if (typeof d === "number") return Number.isInteger(d) ? "integer" : "double";
       return typeof d;
     },
-    json_encode: (v) => JSON.stringify(v instanceof PhpArray ? v.toPlain() : deref(v)),
+    json_encode: (v) => {
+      const prep = (val: any, depth = 0): any => {
+        if (depth > 32) return null;
+        const d = deref(val);
+        if (d === null || d === undefined || typeof d !== "object") return d;
+        if (typeof d.__m_jsonSerialize === "function") return prep(d.__m_jsonSerialize(), depth + 1);
+        if (typeof d.jsonSerialize === "function") return prep(d.jsonSerialize(), depth + 1);
+        if (d instanceof PhpArray) {
+          const plain = d.toPlain();
+          if (Array.isArray(plain)) return plain.map((x) => prep(x, depth + 1));
+          const obj: Record<string, any> = {};
+          for (const [k, item] of Object.entries(plain)) obj[k] = prep(item, depth + 1);
+          return obj;
+        }
+        if (Array.isArray(d)) return d.map((x) => prep(x, depth + 1));
+        const obj: Record<string, any> = {};
+        for (const [k, item] of Object.entries(d)) {
+          if (!k.startsWith("__php_")) obj[k] = prep(item, depth + 1);
+        }
+        return obj;
+      };
+      return JSON.stringify(prep(v));
+    },
     json_decode: (s, assoc = false) => {
       try {
         const parsed = JSON.parse(phpStr(s));
@@ -157,10 +181,18 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
     max: (...args) => Math.max(...args.flatMap((a) => (a instanceof PhpArray ? a.values() : [a])).map(phpNum)),
     mt_rand: mtRand,
     rand: mtRand,
-    dirname: (p) => {
-      const norm = phpStr(p).replace(/\\/g, "/").replace(/\/+$/, "");
-      const idx = norm.lastIndexOf("/");
-      return idx <= 0 ? "." : norm.slice(0, idx);
+    dirname: (p, levels = 1) => {
+      let norm = phpStr(p).replace(/\\/g, "/");
+      const n = Math.max(1, phpInt(levels));
+      for (let i = 0; i < n; i++) {
+        norm = norm.replace(/\/+$/, "");
+        if (norm === "") return "/";
+        const idx = norm.lastIndexOf("/");
+        if (idx < 0) return ".";
+        if (idx === 0) return "/";
+        norm = norm.slice(0, idx);
+      }
+      return norm;
     },
     basename: (p, suffix = "") => {
       const norm = phpStr(p).replace(/\\/g, "/").replace(/\/+$/, "");

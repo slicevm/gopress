@@ -342,9 +342,14 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 						mRef, jsStr(fnName), strings.Join(callArgs, ", "), e.emitAssignExpr(matchVar, mRef+".value"))
 				}
 			}
-			args := e.emitArgsMaybeRef(argNodes, func(i int) string {
-				return fmt.Sprintf("$ctx.hasByRef(%s, %d)", jsStr(fnName), i)
-			})
+			var args []string
+			if pureValueBuiltins[lowFn] {
+				args = e.emitArgs(argNodes)
+			} else {
+				args = e.emitArgsMaybeRef(argNodes, func(i int) string {
+					return fmt.Sprintf("$ctx.hasByRef(%s, %d)", jsStr(fnName), i)
+				})
+			}
 			return fmt.Sprintf("$ctx.callFn(%s, [%s])", jsStr(fnName), strings.Join(args, ", "))
 		}
 		// Dynamic callable $fn($a, $b)
@@ -426,8 +431,19 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 
 	case "Expr_Instanceof":
 		lhs := e.emitExpr(asNode(n["expr"]))
-		clsExpr := e.emitClassRef(asNode(n["class"]))
-		return fmt.Sprintf("((__C: any) => Boolean(__C && (%s) instanceof __C))(%s)", lhs, clsExpr)
+		clsNode := asNode(n["class"])
+		if clsNode != nil && strings.HasPrefix(clsNode.Type(), "Name") {
+			rawCls := strings.TrimLeft(extractName(clsNode), `\`)
+			if rawCls == "self" || rawCls == "static" {
+				return fmt.Sprintf("$ctx.isInstanceOf(%s, %s)", lhs, jsStr(e.curScope().inClass))
+			}
+			if rawCls == "parent" {
+				return fmt.Sprintf("$ctx.isInstanceOf(%s, %s)", lhs, jsStr(e.curScope().parentCls))
+			}
+			return fmt.Sprintf("$ctx.isInstanceOf(%s, %s)", lhs, jsStr(rawCls))
+		}
+		clsExpr := e.emitExpr(clsNode)
+		return fmt.Sprintf("$ctx.isInstanceOf(%s, %s)", lhs, clsExpr)
 
 	// --- Closures & Arrow Functions ---
 	case "Expr_Closure":
@@ -442,6 +458,8 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		for _, v := range vars {
 			if v != nil && v.Type() == "Expr_PropertyFetch" {
 				parts = append(parts, fmt.Sprintf("phpPropIsset(%s, %s)", e.emitExpr(asNode(v["var"])), e.emitPropName(v["name"])))
+			} else if v != nil && v.Type() == "Expr_ArrayDimFetch" && asNode(v["dim"]) != nil {
+				parts = append(parts, fmt.Sprintf("phpArrayIsset(%s, %s)", e.emitExpr(asNode(v["var"])), e.emitExpr(asNode(v["dim"]))))
 			} else {
 				parts = append(parts, fmt.Sprintf("phpIsset(%s)", e.emitExpr(v)))
 			}
@@ -650,10 +668,14 @@ func (e *Emitter) emitClosure(n astbridge.Node) string {
 	cScope.inClass = parent.inClass
 	cScope.parentCls = parent.parentCls
 	// Captured `use ($x)` vars are already visible in outer JS lexical scope; register them as params so we don't shadow them!
+	// If the outer variable is a Ref (global/static/byRef param), propagate into cScope.refs so reads/writes use `.value`.
 	for _, u := range asNodeSlice(n["uses"]) {
 		if v := asNode(u["var"]); v != nil {
 			if name, ok := v["name"].(string); ok {
 				cScope.params[name] = true
+				if parent.refs[name] || parent.globals[name] || parent.statics[name] {
+					cScope.refs[name] = true
+				}
 			}
 		}
 	}
@@ -667,7 +689,12 @@ func (e *Emitter) emitClosure(n astbridge.Node) string {
 
 	var hoisted strings.Builder
 	e.writeHoistedVars(&hoisted, cScope, e.indent+1)
-	fnExpr := fmt.Sprintf("((%s): any => {\n%s%s%s})", paramsSig, paramSetup, hoisted.String(), body)
+	var fnExpr string
+	if cScope.isGenerator {
+		fnExpr = fmt.Sprintf("((%s): any => new PhpGenerator((function*(): Generator<[any, any], any, any> {\n%s%s%s})))", paramsSig, paramSetup, hoisted.String(), body)
+	} else {
+		fnExpr = fmt.Sprintf("((%s): any => {\n%s%s%s})", paramsSig, paramSetup, hoisted.String(), body)
+	}
 	if len(byRefIdxs) > 0 {
 		return fmt.Sprintf("phpMarkByRef(%s, [%s])", fnExpr, formatIntList(byRefIdxs))
 	}
@@ -689,6 +716,9 @@ func (e *Emitter) emitArrowFunction(n astbridge.Node) string {
 	e.pushScope(aScope)
 	exprCode := e.emitExpr(asNode(n["expr"]))
 	e.popScope()
+	if aScope.isGenerator {
+		return fmt.Sprintf("((%s): any => new PhpGenerator((function*(): Generator<[any, any], any, any> { %s return %s; })))", paramsSig, strings.TrimSpace(paramSetup), exprCode)
+	}
 	return fmt.Sprintf("((%s): any => { %s return %s; })", paramsSig, strings.TrimSpace(paramSetup), exprCode)
 }
 
@@ -761,4 +791,64 @@ func (e *Emitter) emitArgsMaybeRef(args []astbridge.Node, checkByRef func(idx in
 		out = append(out, e.emitExpr(valNode))
 	}
 	return out
+}
+
+// pureValueBuiltins lists PHP & WordPress built-in functions that NEVER accept pass-by-reference
+// parameters, avoiding redundant `$ctx.hasByRef(...) ? new VarRef(...) : v` codegen overhead.
+var pureValueBuiltins = map[string]bool{
+	// PHP type & reflection checks
+	"is_array": true, "is_string": true, "is_int": true, "is_integer": true, "is_float": true,
+	"is_bool": true, "is_null": true, "is_object": true, "is_numeric": true, "is_scalar": true,
+	"is_callable": true, "is_countable": true, "is_a": true, "is_subclass_of": true,
+	"intval": true, "floatval": true, "strval": true, "boolval": true, "gettype": true,
+	"get_class": true, "get_parent_class": true, "get_object_vars": true,
+	"class_exists": true, "interface_exists": true, "trait_exists": true, "function_exists": true,
+	"method_exists": true, "property_exists": true, "defined": true, "define": true, "constant": true,
+	"spl_object_id": true, "spl_object_hash": true, "class_implements": true, "class_parents": true, "class_uses": true,
+	// PHP pure array functions
+	"count": true, "sizeof": true, "in_array": true, "array_search": true, "array_key_exists": true,
+	"array_keys": true, "array_values": true, "array_merge": true, "array_merge_recursive": true,
+	"array_filter": true, "array_map": true, "array_unique": true, "array_reverse": true,
+	"array_diff": true, "array_diff_key": true, "array_intersect": true, "array_intersect_key": true,
+	"array_slice": true, "array_combine": true, "array_fill": true, "array_fill_keys": true,
+	"array_chunk": true, "array_column": true, "array_sum": true, "array_flip": true, "array_pad": true,
+	"range": true,
+	// PHP pure string, crypto, encoding & regex functions
+	"strlen": true, "substr": true, "strpos": true, "stripos": true, "strrpos": true, "strstr": true, "stristr": true,
+	"str_contains": true, "str_starts_with": true, "str_ends_with": true, "strtolower": true, "strtoupper": true,
+	"ucfirst": true, "lcfirst": true, "ucwords": true, "trim": true, "ltrim": true, "rtrim": true,
+	"explode": true, "implode": true, "join": true, "sprintf": true, "vsprintf": true, "printf": true,
+	"number_format": true, "md5": true, "sha1": true, "hash": true, "hash_hmac": true, "hash_equals": true,
+	"base64_encode": true, "base64_decode": true, "urlencode": true, "urldecode": true,
+	"rawurlencode": true, "rawurldecode": true, "http_build_query": true, "parse_url": true,
+	"json_encode": true, "json_decode": true, "serialize": true, "unserialize": true,
+	"htmlspecialchars": true, "htmlentities": true, "html_entity_decode": true, "strip_tags": true,
+	"nl2br": true, "addslashes": true, "stripslashes": true, "preg_quote": true, "preg_split": true, "preg_grep": true,
+	"mb_strlen": true, "mb_substr": true, "mb_strtolower": true, "mb_strtoupper": true, "mb_strpos": true,
+	// PHP filesystem, math & date pure functions
+	"file_exists": true, "is_file": true, "is_dir": true, "is_readable": true, "is_writable": true, "is_writeable": true,
+	"dirname": true, "basename": true, "pathinfo": true, "realpath": true, "file_get_contents": true,
+	"filesize": true, "filemtime": true, "scandir": true, "glob": true,
+	"min": true, "max": true, "abs": true, "round": true, "floor": true, "ceil": true, "pow": true, "sqrt": true,
+	"time": true, "microtime": true, "date": true, "gmdate": true, "strtotime": true, "mktime": true,
+	"version_compare": true, "extension_loaded": true, "phpversion": true, "php_sapi_name": true,
+	// WordPress core pure-value functions
+	"__": true, "_e": true, "_x": true, "_ex": true, "_n": true, "_nx": true,
+	"esc_html": true, "esc_html__": true, "esc_html_e": true, "esc_attr": true, "esc_attr__": true, "esc_attr_e": true,
+	"esc_url": true, "esc_url_raw": true, "esc_js": true, "esc_textarea": true,
+	"wp_kses": true, "wp_kses_post": true, "sanitize_text_field": true, "sanitize_title": true,
+	"sanitize_key": true, "sanitize_email": true, "absint": true,
+	"add_action": true, "add_filter": true, "remove_action": true, "remove_filter": true,
+	"has_action": true, "has_filter": true, "do_action": true, "apply_filters": true, "did_action": true,
+	"get_option": true, "update_option": true, "delete_option": true, "add_option": true,
+	"get_transient": true, "set_transient": true, "delete_transient": true,
+	"get_post_meta": true, "update_post_meta": true, "delete_post_meta": true,
+	"get_user_meta": true, "update_user_meta": true, "get_term_meta": true,
+	"wp_parse_args": true, "wp_json_encode": true, "wp_unslash": true, "wp_slash": true,
+	"trailingslashit": true, "untrailingslashit": true, "is_wp_error": true,
+	"is_admin": true, "is_singular": true, "is_page": true, "is_single": true, "is_archive": true,
+	"is_home": true, "is_front_page": true, "current_user_can": true, "get_current_user_id": true,
+	"wp_nonce_field": true, "wp_create_nonce": true, "wp_verify_nonce": true,
+	"wp_enqueue_script": true, "wp_enqueue_style": true, "wp_register_script": true, "wp_register_style": true,
+	"wp_localize_script": true, "register_rest_route": true, "add_shortcode": true,
 }

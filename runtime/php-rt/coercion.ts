@@ -107,6 +107,10 @@ export function phpGet(target: any, key: any): any {
     const idx = phpInt(key);
     return target[idx] ?? "";
   }
+  if (typeof target === "object") {
+    if (typeof target.__m_offsetGet === "function") return target.__m_offsetGet(key);
+    if (typeof target.offsetGet === "function") return target.offsetGet(key);
+  }
   return target[key] ?? null;
 }
 
@@ -121,9 +125,50 @@ export function phpSet(target: any, key: any, value: any): any {
     return target.set(key, value);
   }
   if (target && typeof target === "object") {
+    if (typeof target.__m_offsetSet === "function") {
+      target.__m_offsetSet(key, value);
+      return value;
+    }
+    if (typeof target.offsetSet === "function") {
+      target.offsetSet(key, value);
+      return value;
+    }
     target[key] = value;
   }
   return value;
+}
+
+export function phpArrayIsset(target: any, key: any): boolean {
+  target = deref(target);
+  if (target === null || target === undefined) return false;
+  if (target instanceof PhpArray) {
+    const v = target.get(key);
+    return v !== null && v !== undefined;
+  }
+  if (typeof target === "object") {
+    if (typeof target.__m_offsetExists === "function") return phpBool(target.__m_offsetExists(key));
+    if (typeof target.offsetExists === "function") return phpBool(target.offsetExists(key));
+  }
+  const v = target[key];
+  return v !== null && v !== undefined;
+}
+
+export function phpArrayUnset(target: any, key: any): void {
+  target = deref(target);
+  if (!target || typeof target !== "object") return;
+  if (target instanceof PhpArray) {
+    target.unset(key);
+    return;
+  }
+  if (typeof target.__m_offsetUnset === "function") {
+    target.__m_offsetUnset(key);
+    return;
+  }
+  if (typeof target.offsetUnset === "function") {
+    target.offsetUnset(key);
+    return;
+  }
+  delete target[key];
 }
 
 export function phpPropGet(obj: any, name: string): any {
