@@ -19,11 +19,14 @@ import (
 
 // Standard WordPress cron recurrence intervals (seconds).
 var Schedules = map[string]int64{
-	"every_minute": 60,
-	"hourly":       3600,
-	"twicedaily":   43200,
-	"daily":        86400,
-	"weekly":       604800,
+	"every_minute":    60,
+	"five_minutes":    300,
+	"fifteen_minutes": 900,
+	"hourly":          3600,
+	"twicedaily":      43200,
+	"daily":           86400,
+	"weekly":          604800,
+	"monthly":         2592000,
 }
 
 // Event represents a scheduled WP-Cron job.
@@ -52,10 +55,19 @@ type Runner struct {
 
 	mu          sync.RWMutex
 	events      map[string]Event // key = id
+	hookRunner  func(ctx context.Context, hook string, args ...any) error
 	running     bool
 	lastTickAt  time.Time
 	lastRunHook string
 	totalRuns   atomic.Int64
+}
+
+// SetHookRunner registers an optional secondary dispatcher (e.g. SliceVM SandboxManager)
+// invoked for every due WP-Cron event alongside Go BaseHooks.
+func (r *Runner) SetHookRunner(fn func(ctx context.Context, hook string, args ...any) error) {
+	r.mu.Lock()
+	r.hookRunner = fn
+	r.mu.Unlock()
 }
 
 // NewRunner constructs a native Go WP-Cron runner backed by wp_options.
@@ -106,9 +118,18 @@ func (r *Runner) persistLocked(ctx context.Context) {
 
 // ScheduleEvent mimics wp_schedule_event($timestamp, $recurrence, $hook, $args).
 func (r *Runner) ScheduleEvent(ctx context.Context, timestamp int64, recurrence, hook string, args ...any) error {
+	return r.ScheduleEventWithInterval(ctx, timestamp, recurrence, 0, hook, args...)
+}
+
+// ScheduleEventWithInterval supports plugin-defined custom cron_schedules intervals.
+func (r *Runner) ScheduleEventWithInterval(ctx context.Context, timestamp int64, recurrence string, customInterval int64, hook string, args ...any) error {
 	interval, ok := Schedules[recurrence]
 	if !ok {
-		return fmt.Errorf("cron: unknown recurrence %q", recurrence)
+		if customInterval > 0 {
+			interval = customInterval
+		} else {
+			return fmt.Errorf("cron: unknown recurrence %q", recurrence)
+		}
 	}
 	if hook == "" {
 		return fmt.Errorf("cron: hook name is required")
@@ -186,6 +207,23 @@ func (r *Runner) UnscheduleEvent(ctx context.Context, hook string, args ...any) 
 	return false
 }
 
+// UnscheduleHook mimics wp_unschedule_hook($hook) — removes all scheduled events for a hook.
+func (r *Runner) UnscheduleHook(ctx context.Context, hook string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	removed := 0
+	for id, ev := range r.events {
+		if ev.Hook == hook {
+			delete(r.events, id)
+			removed++
+		}
+	}
+	if removed > 0 {
+		r.persistLocked(ctx)
+	}
+	return removed
+}
+
 // ListEvents returns all scheduled WP-Cron events sorted by next execution time.
 func (r *Runner) ListEvents() []Event {
 	r.mu.RLock()
@@ -221,9 +259,18 @@ func (r *Runner) RunDue(ctx context.Context, now time.Time) int {
 	}
 	r.mu.Unlock()
 
+	r.mu.RLock()
+	extraRunner := r.hookRunner
+	r.mu.RUnlock()
+
 	for _, ev := range due {
 		if err := r.hooks.DoAction(ctx, ev.Hook, ev.Args...); err != nil {
 			log.Printf("[gopress:cron] hook %s error: %v", ev.Hook, err)
+		}
+		if extraRunner != nil {
+			if err := extraRunner(ctx, ev.Hook, ev.Args...); err != nil {
+				log.Printf("[gopress:cron] sandbox hook %s error: %v", ev.Hook, err)
+			}
 		}
 		r.totalRuns.Add(1)
 		r.mu.Lock()

@@ -200,6 +200,9 @@ func StartSandboxManager(ctx context.Context, eng *lifecycle.Engine, bundleDir, 
 
 	mgr.rebuildRoutingAndPrewarm(ctx)
 	eng.SetRuntime(mgr)
+	if eng.Cron != nil {
+		eng.Cron.SetHookRunner(mgr.InvokeCronHook)
+	}
 	return mgr, nil
 }
 

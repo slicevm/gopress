@@ -44,7 +44,18 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
       return false;
     },
     array_key_exists: (k, arr) => PhpArray.from(deref(arr)).has(k),
-    array_keys: (arr) => PhpArray.from(PhpArray.from(deref(arr)).keys()),
+    array_keys: (arr, ...rest) => {
+      const a = PhpArray.from(deref(arr));
+      if (rest.length === 0) return PhpArray.from(a.keys());
+      const needle = deref(rest[0]);
+      const isStrict = rest.length >= 2 ? phpBool(rest[1]) : false;
+      const out = new PhpArray();
+      for (const [k, v] of a.entries()) {
+        const dv = deref(v);
+        if (isStrict ? dv === needle : phpEq(dv, needle)) out.push(k);
+      }
+      return out;
+    },
     array_values: (arr) => PhpArray.from(PhpArray.from(deref(arr)).values()),
     array_merge: (...arrs) => {
       const out = new PhpArray();

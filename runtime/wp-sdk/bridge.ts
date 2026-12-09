@@ -52,6 +52,8 @@ export class HostBridge {
   cfg: HostConfig;
   optionCache: Map<string, string> = new Map();
   decodedOptionCache: Map<string, any> = new Map();
+  runtimeCache: Map<string, any> = new Map();
+  nonPersistentGroups: Set<string> = new Set();
   pendingRedirect: { location: string; status: number; headers: Record<string, string> } | null = null;
   pendingHeaders: Record<string, string> = {};
   hooks: Map<string, HookCallbackRecord[]> = new Map();

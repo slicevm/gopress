@@ -345,15 +345,19 @@ func TestWooCommercePhaseDHTTPStorefrontAndCheckout(t *testing.T) {
 	cfg := config.FromEnv()
 	cfg.DBDriver = "mysql"
 	cfg.DBDSN = dsn
-	cfg.MailHost = ""
+	cfg.MailHost = "127.0.0.1"
+	cfg.MailPort = 1025
 
 	eng, err := lifecycle.NewEngine(ctx, cfg, wpdb)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
 	}
-	// Enable WooCommerce plugin + COD gateway for end-to-end checkout verification
+	// Enable WooCommerce plugin, HPOS custom orders tables, and COD gateway for end-to-end checkout verification
 	_ = eng.Options.Update(ctx, "active_plugins", []any{"woocommerce/woocommerce.php"})
 	_ = eng.Options.Update(ctx, "permalink_structure", "/%postname%/")
+	_ = eng.Options.Update(ctx, "admin_email", "store-admin@gopress.dev")
+	_ = eng.Options.Update(ctx, "woocommerce_custom_orders_table_enabled", "yes")
+	_ = eng.Options.Update(ctx, "woocommerce_custom_orders_table_data_sync_enabled", "yes")
 	_ = eng.Options.Update(ctx, "woocommerce_cod_settings", map[string]any{
 		"enabled":      "yes",
 		"title":        "Cash on delivery",
@@ -512,20 +516,92 @@ func TestWooCommercePhaseDHTTPStorefrontAndCheckout(t *testing.T) {
 	resp7.Body.Close()
 	var chkResp struct {
 		OrderID       int64  `json:"order_id"`
+		OrderKey      string `json:"order_key"`
+		Status        string `json:"status"`
 		PaymentMethod string `json:"payment_method"`
+		PaymentResult struct {
+			PaymentStatus string `json:"payment_status"`
+			RedirectURL   string `json:"redirect_url"`
+		} `json:"payment_result"`
 	}
 	_ = json.Unmarshal(body7, &chkResp)
-	t.Logf("[D7] POST /wp-json/wc/store/v1/checkout -> status=%d order_id=%d payment_method=%q", resp7.StatusCode, chkResp.OrderID, chkResp.PaymentMethod)
+	t.Logf("[D7] POST /wp-json/wc/store/v1/checkout -> status=%d order_id=%d order_key=%q order_status=%q payment_method=%q payment_status=%q redirect=%q",
+		resp7.StatusCode, chkResp.OrderID, chkResp.OrderKey, chkResp.Status, chkResp.PaymentMethod, chkResp.PaymentResult.PaymentStatus, chkResp.PaymentResult.RedirectURL)
 	if resp7.StatusCode != 200 || chkResp.OrderID <= 0 || chkResp.PaymentMethod != "cod" {
+		if trs := eng.RecentTraces(); len(trs) > 0 {
+			for _, q := range trs[len(trs)-1].Queries {
+				if q.Error != "" || strings.Contains(q.SQL, "wc_order") {
+					t.Logf("[D7-SQL] %s (err=%s)", q.SQL, q.Error)
+				}
+			}
+		}
 		t.Fatalf("checkout failed: status=%d body=%s", resp7.StatusCode, string(body7[:minInt(len(body7), 500)]))
 	}
-	// Verify order persisted directly in MariaDB
-	rawEmail, _ := wpdb.GetVar(ctx, "SELECT meta_value FROM wp_postmeta WHERE post_id = ? AND meta_key = '_billing_email' LIMIT 1", chkResp.OrderID)
-	rawTotal, _ := wpdb.GetVar(ctx, "SELECT meta_value FROM wp_postmeta WHERE post_id = ? AND meta_key = '_order_total' LIMIT 1", chkResp.OrderID)
-	orderEmail, orderTotal := fmt.Sprint(rawEmail), fmt.Sprint(rawTotal)
-	t.Logf("[D7-DB] MariaDB order #%d verified: email=%q total=%q", chkResp.OrderID, orderEmail, orderTotal)
-	if orderEmail != "grace@gopress.dev" || orderTotal != "299.98" {
-		t.Fatalf("MariaDB order #%d mismatch: email=%q total=%q", chkResp.OrderID, orderEmail, orderTotal)
+	if !strings.HasPrefix(chkResp.OrderKey, "wc_order_") || len(chkResp.OrderKey) < 20 {
+		t.Errorf("expected randomized wc_order_<13chars> key via wp_generate_password(), got %q", chkResp.OrderKey)
+	}
+	if chkResp.PaymentResult.PaymentStatus != "success" || chkResp.PaymentResult.RedirectURL == "" {
+		t.Errorf("expected COD payment_status=success with redirect_url, got status=%q redirect=%q body=%s",
+			chkResp.PaymentResult.PaymentStatus, chkResp.PaymentResult.RedirectURL, string(body7[:minInt(len(body7), 500)]))
+	}
+	// Verify order persisted directly in MariaDB HPOS wp_wc_orders & wp_wc_order_addresses
+	hposRow, errHpos := wpdb.GetRow(ctx, "SELECT id, status, total_amount, billing_email, payment_method FROM wp_wc_orders WHERE id = ? LIMIT 1", chkResp.OrderID)
+	if errHpos != nil || hposRow == nil {
+		t.Fatalf("expected HPOS row in wp_wc_orders for order #%d, err=%v", chkResp.OrderID, errHpos)
+	}
+	hposAddr, _ := wpdb.GetRow(ctx, "SELECT first_name, last_name, city, state, email FROM wp_wc_order_addresses WHERE order_id = ? AND address_type = 'billing' LIMIT 1", chkResp.OrderID)
+	t.Logf("[D7-HPOS] wp_wc_orders #%d: status=%v total=%v email=%v method=%v | billing_addr=%v",
+		chkResp.OrderID, hposRow["status"], hposRow["total_amount"], hposRow["billing_email"], hposRow["payment_method"], hposAddr)
+	if fmt.Sprint(hposRow["billing_email"]) != "grace@gopress.dev" || !strings.HasPrefix(fmt.Sprint(hposRow["total_amount"]), "299.98") {
+		t.Fatalf("HPOS wp_wc_orders #%d mismatch: %+v", chkResp.OrderID, hposRow)
+	}
+	if fmt.Sprint(hposRow["status"]) != "wc-processing" {
+		t.Errorf("expected HPOS order status=wc-processing after COD process_payment(), got %v", hposRow["status"])
+	}
+	// Verify WooCommerce dispatched non-empty order notification email(s) via wp_mail -> Mailpit
+	sentMails := eng.Mailer.Recorded()
+	t.Logf("[D7-MAIL] wp_mail() dispatched %d email(s)", len(sentMails))
+	for i, m := range sentMails {
+		t.Logf("[D7-MAIL]   [%d] to=%v subject=%q ct=%q len=%d", i, m.To, m.Subject, m.Headers["Content-Type"], len(m.Message))
+	}
+	if len(sentMails) < 2 {
+		t.Errorf("expected WooCommerce to send admin + customer order emails via wp_mail(), got %d", len(sentMails))
+	}
+	for _, m := range sentMails {
+		if len(m.Message) < 100 || !strings.Contains(m.Message, "GoPress Mechanical Keyboard") {
+			t.Errorf("expected rendered email body containing product name for %q, got len=%d preview=%q",
+				m.Subject, len(m.Message), m.Message[:minInt(len(m.Message), 200)])
+		}
+	}
+	// Verify live SMTP delivery into Mailpit container (if reachable on :8025)
+	if mpResp, mpErr := http.Get("http://127.0.0.1:8025/api/v1/messages?limit=5"); mpErr == nil {
+		mpBody, _ := io.ReadAll(mpResp.Body)
+		mpResp.Body.Close()
+		var mp struct {
+			Total int `json:"total"`
+		}
+		_ = json.Unmarshal(mpBody, &mp)
+		t.Logf("[D7-MAILPIT] Live Mailpit inbox total=%d", mp.Total)
+		if mp.Total < 2 {
+			t.Errorf("expected Mailpit to receive >= 2 live SMTP emails, got %d", mp.Total)
+		}
+	}
+
+	// 8. WP-Admin Sandbox Probe: invoke admin_notices & admin_menu page rendering under is_admin=true
+	noticesHTML, errAdmin := mgr.InvokeAdminNotices(ctx)
+	if errAdmin != nil {
+		t.Errorf("InvokeAdminNotices failed: %v", errAdmin)
+	}
+	t.Logf("[D8-ADMIN] InvokeAdminNotices OK (len=%d)", len(noticesHTML))
+
+	// 9. WP-Cron + Action Scheduler Queue Execution under DOING_CRON=true
+	if err := eng.Cron.ScheduleSingleEvent(ctx, time.Now().Unix()-1, "action_scheduler_run_queue", "WP Cron"); err != nil {
+		t.Fatalf("ScheduleSingleEvent(action_scheduler_run_queue): %v", err)
+	}
+	ran := eng.Cron.RunDue(ctx, time.Now())
+	t.Logf("[D9-CRON] eng.Cron.RunDue(action_scheduler_run_queue) -> executed=%d", ran)
+	if ran < 1 {
+		t.Errorf("expected >= 1 WP-Cron event executed, got %d", ran)
 	}
 }
 

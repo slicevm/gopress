@@ -35,3 +35,19 @@ func TestMailerInMemoryRecording(t *testing.T) {
 		t.Fatalf("expected 1 recorded email")
 	}
 }
+
+func TestExtractEmailAddrAndSanitizeHeader(t *testing.T) {
+	cases := map[string]string{
+		"Store Admin <admin@gopress.dev>": "admin@gopress.dev",
+		"  grace@gopress.dev  ":           "grace@gopress.dev",
+		"false":                           "false",
+	}
+	for in, want := range cases {
+		if got := extractEmailAddr(in); got != want {
+			t.Errorf("extractEmailAddr(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := sanitizeHeader("Hi\r\nBcc: evil@x.test"); got != "HiBcc: evil@x.test" {
+		t.Errorf("sanitizeHeader failed: %q", got)
+	}
+}

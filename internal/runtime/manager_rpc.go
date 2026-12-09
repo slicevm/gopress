@@ -540,3 +540,37 @@ func (m *SandboxManager) InvokeAdminPage(ctx context.Context, pageSlug string) (
 	}
 	return "", nil
 }
+
+// InvokeCronHook runs a due WP-Cron hook inside all warm plugin sandboxes with DOING_CRON=true.
+func (m *SandboxManager) InvokeCronHook(ctx context.Context, hookName string, args ...any) error {
+	m.mu.RLock()
+	var plugins []*SliceInstance
+	for _, inst := range m.instances {
+		if inst.Manifest.Kind == "plugin" {
+			plugins = append(plugins, inst)
+		}
+	}
+	m.mu.RUnlock()
+
+	var firstErr error
+	for _, inst := range plugins {
+		payload := m.basePayload("invoke_cron")
+		payload["is_cron"] = true
+		payload["hook"] = hookName
+		payload["args"] = args
+		var out struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := inst.call(ctx, payload, &out); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if !out.OK && firstErr == nil {
+			firstErr = fmt.Errorf("cron[%s] %s: %s", inst.Manifest.Slug, hookName, out.Error)
+		}
+	}
+	return firstErr
+}

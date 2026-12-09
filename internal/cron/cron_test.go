@@ -70,3 +70,54 @@ func TestCronScheduleRunRescheduleAndUnschedule(t *testing.T) {
 		t.Fatal("expected unscheduled event to be gone")
 	}
 }
+
+func TestCronCustomIntervalUnscheduleHookAndHookRunner(t *testing.T) {
+	ctx := context.Background()
+	wpdb, err := db.Open("sqlite", ":memory:", "wp_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wpdb.Close()
+	if err := wpdb.InitSQLiteSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	h := hooks.New()
+	opts := options.NewStore(wpdb, h)
+	runner := NewRunner(opts, h)
+
+	var hookRunnerCalls atomic.Int32
+	var lastHook string
+	runner.SetHookRunner(func(_ context.Context, hook string, _ ...any) error {
+		hookRunnerCalls.Add(1)
+		lastHook = hook
+		return nil
+	})
+
+	now := time.Now()
+	// Schedule with custom 60-second recurrence (like Action Scheduler's every_minute)
+	if err := runner.ScheduleEventWithInterval(ctx, now.Unix()-5, "every_minute", 60, "action_scheduler_run_queue", "WP Cron"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.ScheduleSingleEvent(ctx, now.Unix()+600, "action_scheduler_run_queue", "Async"); err != nil {
+		t.Fatal(err)
+	}
+
+	ran := runner.RunDue(ctx, now)
+	if ran != 1 || hookRunnerCalls.Load() != 1 || lastHook != "action_scheduler_run_queue" {
+		t.Fatalf("expected 1 due job via hookRunner, got ran=%d calls=%d lastHook=%q", ran, hookRunnerCalls.Load(), lastHook)
+	}
+	// Recurring job should be rescheduled ~60s ahead (not 3600s default!)
+	next := runner.NextScheduled("action_scheduler_run_queue")
+	if next < now.Unix()+40 || next > now.Unix()+90 {
+		t.Fatalf("expected custom 60s reschedule, got delta=%ds", next-now.Unix())
+	}
+
+	removed := runner.UnscheduleHook(ctx, "action_scheduler_run_queue")
+	if removed != 2 {
+		t.Fatalf("expected UnscheduleHook to remove 2 events, got %d", removed)
+	}
+	if runner.NextScheduled("action_scheduler_run_queue") != 0 {
+		t.Fatal("expected all events for hook to be cleared")
+	}
+}

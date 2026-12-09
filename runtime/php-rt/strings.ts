@@ -3,7 +3,7 @@
  */
 
 import { PhpArray, deref, phpMarkByRef } from "./array.ts";
-import { phpFloat, phpInt, phpStr } from "./coercion.ts";
+import { phpBool, phpFloat, phpInt, phpStr } from "./coercion.ts";
 
 export function formatSprintf(fmt: string, args: any[]): string {
   let idx = 0;
@@ -301,6 +301,29 @@ export function buildStringStdlib(): Record<string, (...args: any[]) => any> {
       return str;
     },
     nl2br: (s) => phpStr(s).replace(/\r?\n/g, "<br />\n"),
+    wordwrap: (s, width = 75, brk = "\n", cut = false) => {
+      const str = phpStr(s);
+      const w = Math.max(1, phpInt(width));
+      const b = phpStr(brk);
+      const doCut = phpBool(cut);
+      return str.split("\n").map((line) => {
+        if (line.length <= w) return line;
+        const words = line.split(" ");
+        const out: string[] = [];
+        let cur = "";
+        for (let word of words) {
+          if (doCut && word.length > w) {
+            if (cur) { out.push(cur); cur = ""; }
+            while (word.length > w) { out.push(word.slice(0, w)); word = word.slice(w); }
+          }
+          if (!cur) cur = word;
+          else if (cur.length + 1 + word.length <= w) cur += " " + word;
+          else { out.push(cur); cur = word; }
+        }
+        if (cur) out.push(cur);
+        return out.join(b);
+      }).join("\n");
+    },
     htmlspecialchars,
     htmlentities: htmlspecialchars,
     html_entity_decode: (s) =>

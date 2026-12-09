@@ -5,7 +5,7 @@
  */
 
 import { PhpArray, PhpGenerator, Ref, deref } from "./array.ts";
-import { buildPhpStdlib, phpBool, phpStr, phpUnserialize } from "./stdlib.ts";
+import { buildPhpStdlib, formatPhpDate, phpBool, phpStr, phpUnserialize } from "./stdlib.ts";
 import { installReflectionClasses } from "./reflection.ts";
 
 export class PhpExitSignal {
@@ -103,7 +103,7 @@ export function phpMethodHasByRef(obj: any, name: string, idx: number): boolean 
   return false;
 }
 
-export type PhpModuleFn = (ctx: PhpContext, currentFile: string, currentDir: string) => any;
+export type PhpModuleFn = (ctx: PhpContext, currentFile: string, currentDir: string, __inc?: Record<string, any>) => any;
 
 export class PhpContext {
   readonly globals: Map<string, Ref<any>> = new Map();
@@ -407,6 +407,16 @@ export class PhpContext {
       getTrace() { return new PhpArray(); }
       getTraceAsString() { return this.stack ?? ""; }
     }
+    const parsePhpDateArg = (time: any): Date => {
+      const s = phpStr(time).trim();
+      if (!s || s === "now") return new Date();
+      if (s.startsWith("@")) {
+        const ts = Number(s.slice(1));
+        if (!Number.isNaN(ts)) return new Date(ts * 1000);
+      }
+      const d = new Date(s.replace(" ", "T") + (s.includes("T") || s.endsWith("Z") || /[+-]\d{2}:?\d{2}$/.test(s) ? "" : "Z"));
+      return Number.isNaN(d.getTime()) ? new Date() : d;
+    };
     class PhpDateTimeZone {
       name: string;
       constructor(tz = "UTC") { this.name = phpStr(tz) || "UTC"; }
@@ -415,26 +425,48 @@ export class PhpContext {
       getOffset() { return 0; }
     }
     class PhpDateTime {
+      static ATOM = "Y-m-d\\TH:i:sP";
+      static ISO8601 = "Y-m-d\\TH:i:sO";
+      static RFC3339 = "Y-m-d\\TH:i:sP";
+      static RFC2822 = "D, d M Y H:i:s O";
       date: Date;
       tz: PhpDateTimeZone;
       constructor(time = "now", tz?: any) {
-        const s = phpStr(time);
-        this.date = !s || s === "now" ? new Date() : new Date(s.replace(" ", "T") + (s.includes("T") || s.endsWith("Z") ? "" : "Z"));
-        if (Number.isNaN(this.date.getTime())) this.date = new Date();
+        this.date = parsePhpDateArg(time);
         this.tz = tz instanceof PhpDateTimeZone ? tz : new PhpDateTimeZone("UTC");
       }
       __m___construct(time = "now", tz?: any) {
-        const s = phpStr(time);
-        this.date = !s || s === "now" ? new Date() : new Date(s.replace(" ", "T") + (s.includes("T") || s.endsWith("Z") ? "" : "Z"));
-        if (Number.isNaN(this.date.getTime())) this.date = new Date();
+        this.date = parsePhpDateArg(time);
         this.tz = tz instanceof PhpDateTimeZone ? tz : new PhpDateTimeZone("UTC");
       }
       getTimestamp() { return Math.floor(this.date.getTime() / 1000); }
       setTimestamp(ts: any) { this.date = new Date((Number(ts) || 0) * 1000); return this; }
-      format(fmt: string) { return phpStr(this.date.toISOString()); }
+      format(fmt: string) { return formatPhpDate(phpStr(fmt), this.date, true); }
       getOffset() { return 0; }
       getTimezone() { return this.tz; }
       setTimezone(tz: any) { if (tz instanceof PhpDateTimeZone) this.tz = tz; return this; }
+      modify(spec: string) {
+        const m = /^([+-]?\d+)\s*(second|minute|hour|day|week|month|year)s?/i.exec(phpStr(spec).trim());
+        if (m) {
+          const n = Number(m[1]) || 0;
+          const unit = m[2].toLowerCase();
+          const d = new Date(this.date.getTime());
+          if (unit === "second") d.setUTCSeconds(d.getUTCSeconds() + n);
+          else if (unit === "minute") d.setUTCMinutes(d.getUTCMinutes() + n);
+          else if (unit === "hour") d.setUTCHours(d.getUTCHours() + n);
+          else if (unit === "day") d.setUTCDate(d.getUTCDate() + n);
+          else if (unit === "week") d.setUTCDate(d.getUTCDate() + n * 7);
+          else if (unit === "month") d.setUTCMonth(d.getUTCMonth() + n);
+          else if (unit === "year") d.setUTCFullYear(d.getUTCFullYear() + n);
+          this.date = d;
+        }
+        return this;
+      }
+      setDate(y: any, m: any, d: any) { this.date.setUTCFullYear(Number(y), Number(m) - 1, Number(d)); return this; }
+      setTime(h: any, i: any, s: any = 0) { this.date.setUTCHours(Number(h), Number(i), Number(s), 0); return this; }
+      static createFromFormat(_fmt: string, time: string, tz?: any) {
+        return new PhpDateTime(time, tz);
+      }
     }
     this.defineClass("stdClass", PhpStdClass);
     this.defineClass("Exception", PhpException);
@@ -854,6 +886,14 @@ export class PhpContext {
     this.constants.set("JSON_UNESCAPED_UNICODE", 256);
     this.constants.set("JSON_PRETTY_PRINT", 128);
     this.constants.set("JSON_HEX_TAG", 1);
+    this.constants.set("EXTR_OVERWRITE", 0);
+    this.constants.set("EXTR_SKIP", 1);
+    this.constants.set("EXTR_PREFIX_SAME", 2);
+    this.constants.set("EXTR_PREFIX_ALL", 3);
+    this.constants.set("EXTR_PREFIX_INVALID", 4);
+    this.constants.set("EXTR_PREFIX_IF_EXISTS", 5);
+    this.constants.set("EXTR_IF_EXISTS", 6);
+    this.constants.set("EXTR_REFS", 256);
     this.constants.set("JSON_HEX_AMP", 2);
     this.constants.set("JSON_HEX_APOS", 4);
     this.constants.set("JSON_HEX_QUOT", 8);
@@ -1087,7 +1127,34 @@ export class PhpContext {
     return stack.join("/");
   }
 
-  requireFile(rawPath: string, once: boolean, optional = false): any {
+  extractInto(target: Record<string, any>, arr: any, flags = 0, prefix = ""): number {
+    const src = deref(arr);
+    if (!src) return 0;
+    const pa = src instanceof PhpArray ? src : PhpArray.from(src);
+    const f = Number(flags) & ~256;
+    const pfx = phpStr(prefix);
+    let count = 0;
+    for (const [rawKey, val] of pa.entries()) {
+      let k = String(rawKey);
+      const valid = /^[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*$/.test(k);
+      const exists = Object.prototype.hasOwnProperty.call(target, k);
+      if (f === 1 && exists) continue;
+      if (f === 2 && exists) k = pfx ? `${pfx}_${k}` : k;
+      else if (f === 3) k = pfx ? `${pfx}_${k}` : k;
+      else if (f === 4 && !valid) k = pfx ? `${pfx}_${k}` : k;
+      else if (f === 6 && !exists) continue;
+      else if (f === 5) {
+        if (!exists) continue;
+        k = pfx ? `${pfx}_${k}` : k;
+      }
+      if (!/^[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*$/.test(k)) continue;
+      target[k] = val;
+      count++;
+    }
+    return count;
+  }
+
+  requireFile(rawPath: string, once: boolean, optional = false, scopeVars?: Record<string, any>): any {
     const norm = this.normalizeVfsPath(rawPath);
     if (once && this.included.has(norm)) return true;
 
@@ -1115,7 +1182,7 @@ export class PhpContext {
     const dirVal = isWpContent
       ? (slash >= 0 ? "/var/www/html/wp-content/" + modKey.slice(0, slash) : "/var/www/html/wp-content")
       : relDir;
-    const ret = mod(this, fileVal, dirVal);
+    const ret = mod(this, fileVal, dirVal, scopeVars);
     return ret === undefined ? 1 : ret;
   }
 }

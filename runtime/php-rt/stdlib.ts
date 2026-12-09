@@ -290,15 +290,25 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
   };
 }
 
-function formatPhpDate(fmt: string, d: Date, utc = false): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
+export function formatPhpDate(fmt: string, d: Date, utc = false): string {
+  const pad = (n: number, len = 2) => String(Math.abs(n)).padStart(len, "0");
   const Y = utc ? d.getUTCFullYear() : d.getFullYear();
   const M = (utc ? d.getUTCMonth() : d.getMonth()) + 1;
   const D = utc ? d.getUTCDate() : d.getDate();
+  const W = utc ? d.getUTCDay() : d.getDay();
   const H = utc ? d.getUTCHours() : d.getHours();
   const I = utc ? d.getUTCMinutes() : d.getMinutes();
   const S = utc ? d.getUTCSeconds() : d.getSeconds();
+  const MS = utc ? d.getUTCMilliseconds() : d.getMilliseconds();
+  const tzOffsetMin = utc ? 0 : -d.getTimezoneOffset();
+  const tzSign = tzOffsetMin >= 0 ? "+" : "-";
+  const tzH = pad(Math.floor(Math.abs(tzOffsetMin) / 60));
+  const tzM = pad(Math.abs(tzOffsetMin) % 60);
   const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  const h12 = H % 12 || 12;
+  const isLeap = (Y % 4 === 0 && Y % 100 !== 0) || Y % 400 === 0;
+  const daysInMonth = new Date(Date.UTC(Y, M, 0)).getUTCDate();
   let out = "";
   for (let i = 0; i < fmt.length; i++) {
     const ch = fmt[i];
@@ -307,16 +317,38 @@ function formatPhpDate(fmt: string, d: Date, utc = false): string {
       continue;
     }
     switch (ch) {
-      case "Y": out += String(Y); break;
+      case "Y": out += String(Y).padStart(4, "0"); break;
+      case "y": out += pad(Y % 100); break;
       case "m": out += pad(M); break;
       case "n": out += String(M); break;
       case "F": out += months[M - 1]; break;
       case "M": out += months[M - 1].slice(0, 3); break;
+      case "t": out += String(daysInMonth); break;
+      case "L": out += isLeap ? "1" : "0"; break;
       case "d": out += pad(D); break;
       case "j": out += String(D); break;
+      case "D": out += days[W].slice(0, 3); break;
+      case "l": out += days[W]; break;
+      case "w": out += String(W); break;
+      case "N": out += String(W === 0 ? 7 : W); break;
       case "H": out += pad(H); break;
+      case "G": out += String(H); break;
+      case "h": out += pad(h12); break;
+      case "g": out += String(h12); break;
       case "i": out += pad(I); break;
       case "s": out += pad(S); break;
+      case "v": out += pad(MS, 3); break;
+      case "u": out += pad(MS * 1000, 6); break;
+      case "a": out += H < 12 ? "am" : "pm"; break;
+      case "A": out += H < 12 ? "AM" : "PM"; break;
+      case "U": out += String(Math.floor(d.getTime() / 1000)); break;
+      case "O": out += `${tzSign}${tzH}${tzM}`; break;
+      case "P": out += `${tzSign}${tzH}:${tzM}`; break;
+      case "p": out += tzOffsetMin === 0 ? "Z" : `${tzSign}${tzH}:${tzM}`; break;
+      case "Z": out += String(tzOffsetMin * 60); break;
+      case "T": case "e": out += utc ? "UTC" : "UTC"; break;
+      case "c": out += `${String(Y).padStart(4, "0")}-${pad(M)}-${pad(D)}T${pad(H)}:${pad(I)}:${pad(S)}${tzSign}${tzH}:${tzM}`; break;
+      case "r": out += `${days[W].slice(0, 3)}, ${pad(D)} ${months[M - 1].slice(0, 3)} ${String(Y).padStart(4, "0")} ${pad(H)}:${pad(I)}:${pad(S)} ${tzSign}${tzH}${tzM}`; break;
       default: out += ch;
     }
   }

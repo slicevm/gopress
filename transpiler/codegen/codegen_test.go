@@ -1337,3 +1337,145 @@ console.log(ctx.flushRootOutput());
 		}
 	}
 }
+
+func TestPhaseEDateTimeArrayKeysWordwrapPasswordAndObjectCache(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+class SampleEntity {
+	public $id;
+	public $label;
+	public function __construct($id, $label) {
+		$this->id = $id;
+		$this->label = $label;
+	}
+	public function describe() {
+		return $this->id . ":" . $this->label;
+	}
+}
+
+$dt = new DateTime("@1700000000");
+$dt_mysql = $dt->format("Y-m-d H:i:s");
+$dt->modify("+2 hours");
+$dt_mod = $dt->format("Y-m-d H:i:s");
+$dt_from = DateTime::createFromFormat("Y-m-d H:i:s", "2026-05-01 09:30:45");
+$dt_from_fmt = $dt_from ? $dt_from->format("Y/m/d H:i") : "fail";
+
+$meta = ["a" => "one", "b" => "two", "c" => "one", "d" => 1];
+$keys_loose = array_keys($meta, "one", false);
+$keys_strict = array_keys($meta, 1, true);
+$keys_miss = array_keys($meta, "_nonexistent", true);
+
+$wrapped = wordwrap("The quick brown fox jumps over the lazy dog", 15, "\n");
+$pw = wp_generate_password(13, false);
+$uuid = wp_generate_uuid4();
+$rnd = wp_rand(10, 20);
+
+wp_cache_add_non_persistent_groups(["entities"]);
+$ent = new SampleEntity(42, "Keyboard");
+wp_cache_set("e42", $ent, "entities");
+$cached = wp_cache_get("e42", "entities");
+
+function render_tpl($args) {
+	ob_start();
+	extract($args);
+	include "email_tpl.php";
+	return ob_get_clean();
+}
+$tpl_out = render_tpl(["customer" => "Grace Hopper", "order_obj" => $ent, "plain" => true]);
+
+echo json_encode([
+	"dt_mysql" => $dt_mysql,
+	"dt_mod" => $dt_mod,
+	"dt_from" => $dt_from_fmt,
+	"keys_loose" => $keys_loose,
+	"keys_strict" => $keys_strict,
+	"keys_miss_cnt" => count($keys_miss),
+	"wrapped" => $wrapped,
+	"pw_len" => strlen($pw),
+	"uuid_ok" => preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/', $uuid) === 1,
+	"rnd_ok" => $rnd >= 10 && $rnd <= 20,
+	"cached_is_obj" => $cached instanceof SampleEntity,
+	"cached_desc" => $cached instanceof SampleEntity ? $cached->describe() : "bad",
+	"tpl_out" => $tpl_out,
+]);
+`
+	tplCode := `<?php echo $customer . "|" . $order_obj->describe() . "|" . ($plain ? "yes" : "no");`
+	astFile, err := parser.ParseSource(ctx, "phasee_test.php", phpCode)
+	if err != nil {
+		t.Fatalf("parse php: %v", err)
+	}
+	tplAst, err := parser.ParseSource(ctx, "email_tpl.php", tplCode)
+	if err != nil {
+		t.Fatalf("parse tpl: %v", err)
+	}
+	tmpDir := t.TempDir()
+	for _, sub := range []string{"php-rt", "wp-sdk"} {
+		srcDir := filepath.Join(repoRoot, "runtime", sub)
+		entries, _ := os.ReadDir(srcDir)
+		_ = os.MkdirAll(filepath.Join(tmpDir, sub), 0o755)
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+				data, _ := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+				_ = os.WriteFile(filepath.Join(tmpDir, sub, ent.Name()), data, 0o644)
+			}
+		}
+	}
+	tsCode, _ := EmitFile(*astFile, "phasee_test.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "phasee_test.ts"), []byte(tsCode), 0o644)
+	tplTs, _ := EmitFile(*tplAst, "email_tpl.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "email_tpl.ts"), []byte(tplTs), 0o644)
+
+	runner := `import { PhpContext } from "./php-rt/context.ts";
+import { HostBridge } from "./wp-sdk/bridge.ts";
+import { installWordPressAPI } from "./wp-sdk/wp_api.ts";
+import { register } from "./phasee_test.ts";
+import { register as registerTpl } from "./email_tpl.ts";
+
+const ctx = new PhpContext();
+const bridge = new HostBridge({ rpcUrl: "", token: "", homeUrl: "http://localhost:8080", siteUrl: "http://localhost:8080", themeSlug: "twentytwentyone" });
+const state = { query: null, posts: [], postIdx: -1, currentPost: null, user: null, themeSlug: "twentytwentyone", parentThemeSlug: "", isAdmin: false };
+installWordPressAPI(ctx, bridge, state);
+register(ctx);
+registerTpl(ctx);
+ctx.requireFile("phasee_test.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "runner.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s", err, string(outBytes))
+	}
+	gotStr := strings.TrimSpace(string(outBytes))
+	for _, want := range []string{
+		`"dt_mysql":"2023-11-14 22:13:20"`,
+		`"dt_mod":"2023-11-15 00:13:20"`,
+		`"dt_from":"2026/05/01 09:30"`,
+		`"keys_loose":["a","c"]`,
+		`"keys_strict":["d"]`,
+		`"keys_miss_cnt":0`,
+		`"wrapped":"The quick brown\nfox jumps over\nthe lazy dog"`,
+		`"pw_len":13`,
+		`"uuid_ok":true`,
+		`"rnd_ok":true`,
+		`"cached_is_obj":true`,
+		`"cached_desc":"42:Keyboard"`,
+		`"tpl_out":"Grace Hopper|42:Keyboard|yes"`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing %s in output:\n%s", want, gotStr)
+		}
+	}
+}

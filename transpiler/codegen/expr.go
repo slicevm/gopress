@@ -328,6 +328,12 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 				}
 			}
 			e.recordCall(fnName)
+			// Special case: extract($array, $flags, $prefix) populates scope-local __ext for included templates
+			if lowFn == "extract" && len(argNodes) >= 1 {
+				e.curScope().hasExtract = true
+				args := e.emitArgs(argNodes)
+				return fmt.Sprintf("$ctx.extractInto(__ext, %s)", strings.Join(args, ", "))
+			}
 			// Special case: preg_match / preg_match_all pass matches as 3rd ref arg (preserving optional 4th flags & 5th offset args!)
 			if (lowFn == "preg_match" || lowFn == "preg_match_all") && len(argNodes) >= 3 {
 				args := e.emitArgs(argNodes)
@@ -486,7 +492,11 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		// nikic Include types: 1=INCLUDE, 2=INCLUDE_ONCE, 3=REQUIRE, 4=REQUIRE_ONCE
 		once := incType == 2 || incType == 4
 		optional := incType == 1 || incType == 2
-		return fmt.Sprintf("$ctx.requireFile(phpStr(%s), %v, %v)", e.emitExpr(asNode(n["expr"])), once, optional)
+		incScope := e.emitIncludeScope(e.curScope())
+		if incScope == "undefined" {
+			return fmt.Sprintf("$ctx.requireFile(phpStr(%s), %v, %v)", e.emitExpr(asNode(n["expr"])), once, optional)
+		}
+		return fmt.Sprintf("$ctx.requireFile(phpStr(%s), %v, %v, %s)", e.emitExpr(asNode(n["expr"])), once, optional, incScope)
 
 	case "Expr_Print":
 		return fmt.Sprintf("($ctx.echo(%s), 1)", e.emitExpr(asNode(n["expr"])))

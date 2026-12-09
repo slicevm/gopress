@@ -130,7 +130,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 			return wrapResp(false, nil)
 		}
 		args, _ := p["args"].([]any)
-		err := e.Cron.ScheduleEvent(ctx, int64Arg(p, "timestamp"), strArg(p, "recurrence"), strArg(p, "hook"), args...)
+		err := e.Cron.ScheduleEventWithInterval(ctx, int64Arg(p, "timestamp"), strArg(p, "recurrence"), int64Arg(p, "interval"), strArg(p, "hook"), args...)
 		return wrapResp(err == nil, err)
 
 	case "wp_schedule_single_event":
@@ -158,6 +158,12 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		}
 		args, _ := p["args"].([]any)
 		return wrapResp(e.Cron.UnscheduleEvent(ctx, strArg(p, "hook"), args...), nil)
+
+	case "wp_unschedule_hook":
+		if e.Cron == nil {
+			return wrapResp(0, nil)
+		}
+		return wrapResp(e.Cron.UnscheduleHook(ctx, strArg(p, "hook")), nil)
 
 	case "get_post":
 		post, err := e.Repo.GetPost(ctx, int64Arg(p, "id"))

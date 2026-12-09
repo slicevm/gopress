@@ -126,12 +126,27 @@ func (m *Mailer) Send(msg MailMessage) error {
 		return nil
 	}
 	from := m.from
+	fromHeader := m.from
 	if f, ok := msg.Headers["From"]; ok && f != "" {
-		from = extractEmailAddr(f)
+		if addr := extractEmailAddr(f); strings.Contains(addr, "@") {
+			from = addr
+			fromHeader = sanitizeHeader(f)
+		}
+	}
+	var rcpts []string
+	for _, raw := range msg.To {
+		for _, part := range strings.Split(raw, ",") {
+			if addr := extractEmailAddr(part); addr != "" {
+				rcpts = append(rcpts, addr)
+			}
+		}
+	}
+	if len(rcpts) == 0 {
+		return nil
 	}
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "From: %s\r\n", m.from)
-	fmt.Fprintf(&buf, "To: %s\r\n", strings.Join(msg.To, ", "))
+	fmt.Fprintf(&buf, "From: %s\r\n", fromHeader)
+	fmt.Fprintf(&buf, "To: %s\r\n", sanitizeHeader(strings.Join(msg.To, ", ")))
 	fmt.Fprintf(&buf, "Subject: %s\r\n", sanitizeHeader(msg.Subject))
 	for k, v := range msg.Headers {
 		if strings.EqualFold(k, "From") || strings.EqualFold(k, "To") || strings.EqualFold(k, "Subject") {
@@ -143,7 +158,7 @@ func (m *Mailer) Send(msg MailMessage) error {
 	buf.WriteString(msg.Message)
 
 	addr := fmt.Sprintf("%s:%d", m.host, m.port)
-	return smtp.SendMail(addr, nil, from, msg.To, buf.Bytes())
+	return smtp.SendMail(addr, nil, from, rcpts, buf.Bytes())
 }
 
 func sanitizeHeader(v string) string {

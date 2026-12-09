@@ -4,7 +4,7 @@
  * cache, cron, shortcode, REST, and capability-guarded HTTP/Mail APIs.
  */
 
-import { PhpArray, PhpContext, PhpExitSignal, deref, isSerialized, phpBool, phpInt, phpMarkByRef, phpStr } from "../php-rt/context.ts";
+import { PhpArray, PhpContext, PhpExitSignal, deref, isSerialized, phpBool, phpInt, phpMarkByRef, phpSerialize, phpStr } from "../php-rt/context.ts";
 import { HostBridge } from "./bridge.ts";
 import { installBlocksAPI } from "./blocks.ts";
 import { installFormattingAPI } from "./formatting.ts";
@@ -465,32 +465,107 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("set_transient", (k: string, v: any, exp = 0) => Boolean(bridge.callHost("set_transient", { key: phpStr(k), value: v instanceof PhpArray ? v.toPlain() : v, expiration: phpInt(exp) })));
   ctx.defineFn("delete_transient", (k: string) => Boolean(bridge.callHost("delete_transient", { key: phpStr(k) })));
 
-  ctx.defineFn("wp_cache_get", phpMarkByRef((key: string, group = "default", _force = false, foundRef?: any) => {
-    const res = bridge.callHost("wp_cache_get", { key: phpStr(key), group: phpStr(group) });
-    if (res && typeof res === "object" && res.found) {
+  const encodeCacheVal = (v: any): any => {
+    const d = deref(v);
+    if (d === null || d === undefined || typeof d !== "object") return d;
+    if (d instanceof PhpArray) return { __gp_phpser: phpSerialize(d) };
+    // Live PHP class instance (e.g. WC_Order, WP_Post, stdClass): serialize with PHP class metadata
+    return { __gp_phpser: phpSerialize(d) };
+  };
+  const decodeCacheVal = (v: any): any => {
+    if (v && typeof v === "object" && typeof v.__gp_phpser === "string") {
+      return ctx.callFn("unserialize", [v.__gp_phpser]);
+    }
+    return v;
+  };
+  const cacheL1Key = (group: string, key: string) => `${group || "default"}:${key}`;
+
+  ctx.defineFn("wp_cache_get", phpMarkByRef((key: string, group = "default", force = false, foundRef?: any) => {
+    const k = phpStr(key);
+    const g = phpStr(group) || "default";
+    const l1Key = cacheL1Key(g, k);
+    if (!phpBool(force) && bridge.runtimeCache.has(l1Key)) {
       if (foundRef && typeof foundRef === "object" && "value" in foundRef) foundRef.value = true;
-      return res.value;
+      const val = bridge.runtimeCache.get(l1Key);
+      return val instanceof PhpArray ? val.clone() : val;
+    }
+    if (!bridge.nonPersistentGroups.has(g)) {
+      const res = bridge.callHost("wp_cache_get", { key: k, group: g });
+      if (res && typeof res === "object" && res.found) {
+        const decoded = decodeCacheVal(res.value);
+        bridge.runtimeCache.set(l1Key, decoded);
+        if (foundRef && typeof foundRef === "object" && "value" in foundRef) foundRef.value = true;
+        return decoded instanceof PhpArray ? decoded.clone() : decoded;
+      }
     }
     if (foundRef && typeof foundRef === "object" && "value" in foundRef) foundRef.value = false;
     return false;
   }, [3]));
-  ctx.defineFn("wp_cache_set", (key: string, data: any, group = "default", expire = 0) =>
-    Boolean(bridge.callHost("wp_cache_set", { key: phpStr(key), value: data instanceof PhpArray ? data.toPlain() : data, group: phpStr(group), expire: phpInt(expire) }))
-  );
-  ctx.defineFn("wp_cache_add", (key: string, data: any, group = "default", expire = 0) =>
-    Boolean(bridge.callHost("wp_cache_add", { key: phpStr(key), value: data instanceof PhpArray ? data.toPlain() : data, group: phpStr(group), expire: phpInt(expire) }))
-  );
-  ctx.defineFn("wp_cache_replace", (key: string, data: any, group = "default", expire = 0) =>
-    Boolean(bridge.callHost("wp_cache_replace", { key: phpStr(key), value: data instanceof PhpArray ? data.toPlain() : data, group: phpStr(group), expire: phpInt(expire) }))
-  );
-  ctx.defineFn("wp_cache_delete", (key: string, group = "default") =>
-    Boolean(bridge.callHost("wp_cache_delete", { key: phpStr(key), group: phpStr(group) }))
-  );
-  ctx.defineFn("wp_cache_flush", () => Boolean(bridge.callHost("wp_cache_flush", {})));
-  ctx.defineFn("wp_cache_flush_runtime", () => true);
-  ctx.defineFn("wp_cache_flush_group", (_group = "default") => true);
+  ctx.defineFn("wp_cache_set", (key: string, data: any, group = "default", expire = 0) => {
+    const k = phpStr(key);
+    const g = phpStr(group) || "default";
+    const d = deref(data);
+    bridge.runtimeCache.set(cacheL1Key(g, k), d instanceof PhpArray ? d.clone() : d);
+    if (bridge.nonPersistentGroups.has(g)) return true;
+    return Boolean(bridge.callHost("wp_cache_set", { key: k, value: encodeCacheVal(d), group: g, expire: phpInt(expire) }));
+  });
+  ctx.defineFn("wp_cache_add", (key: string, data: any, group = "default", expire = 0) => {
+    const k = phpStr(key);
+    const g = phpStr(group) || "default";
+    const l1Key = cacheL1Key(g, k);
+    if (bridge.runtimeCache.has(l1Key)) return false;
+    const d = deref(data);
+    if (bridge.nonPersistentGroups.has(g)) {
+      bridge.runtimeCache.set(l1Key, d instanceof PhpArray ? d.clone() : d);
+      return true;
+    }
+    const ok = Boolean(bridge.callHost("wp_cache_add", { key: k, value: encodeCacheVal(d), group: g, expire: phpInt(expire) }));
+    if (ok) bridge.runtimeCache.set(l1Key, d instanceof PhpArray ? d.clone() : d);
+    return ok;
+  });
+  ctx.defineFn("wp_cache_replace", (key: string, data: any, group = "default", expire = 0) => {
+    const k = phpStr(key);
+    const g = phpStr(group) || "default";
+    const l1Key = cacheL1Key(g, k);
+    const d = deref(data);
+    if (bridge.nonPersistentGroups.has(g)) {
+      if (!bridge.runtimeCache.has(l1Key)) return false;
+      bridge.runtimeCache.set(l1Key, d instanceof PhpArray ? d.clone() : d);
+      return true;
+    }
+    const ok = Boolean(bridge.callHost("wp_cache_replace", { key: k, value: encodeCacheVal(d), group: g, expire: phpInt(expire) }));
+    if (ok) bridge.runtimeCache.set(l1Key, d instanceof PhpArray ? d.clone() : d);
+    return ok;
+  });
+  ctx.defineFn("wp_cache_delete", (key: string, group = "default") => {
+    const k = phpStr(key);
+    const g = phpStr(group) || "default";
+    const existedL1 = bridge.runtimeCache.delete(cacheL1Key(g, k));
+    if (bridge.nonPersistentGroups.has(g)) return existedL1;
+    return Boolean(bridge.callHost("wp_cache_delete", { key: k, group: g })) || existedL1;
+  });
+  ctx.defineFn("wp_cache_flush", () => {
+    bridge.runtimeCache.clear();
+    return Boolean(bridge.callHost("wp_cache_flush", {}));
+  });
+  ctx.defineFn("wp_cache_flush_runtime", () => {
+    bridge.runtimeCache.clear();
+    return true;
+  });
+  ctx.defineFn("wp_cache_flush_group", (group = "default") => {
+    const prefix = `${phpStr(group) || "default"}:`;
+    for (const k of Array.from(bridge.runtimeCache.keys())) {
+      if (k.startsWith(prefix)) bridge.runtimeCache.delete(k);
+    }
+    return true;
+  });
   ctx.defineFn("wp_cache_add_global_groups", () => undefined);
-  ctx.defineFn("wp_cache_add_non_persistent_groups", () => undefined);
+  ctx.defineFn("wp_cache_add_non_persistent_groups", (groups: any) => {
+    const list = groups instanceof PhpArray ? groups.values().map(phpStr) : [phpStr(groups)];
+    for (const g of list) {
+      if (g) bridge.nonPersistentGroups.add(g);
+    }
+  });
   ctx.defineFn("wp_cache_supports", (feature: string) =>
     ["add_multiple", "set_multiple", "get_multiple", "delete_multiple", "flush_runtime"].includes(phpStr(feature))
   );
@@ -589,9 +664,26 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   });
 
   const toArgs = (a: any) => (a instanceof PhpArray ? a.values() : Array.isArray(a) ? a : []);
-  ctx.defineFn("wp_schedule_event", (ts: any, rec: string, hook: string, args: any = []) =>
-    Boolean(bridge.callHost("wp_schedule_event", { timestamp: phpInt(ts), recurrence: phpStr(rec), hook: phpStr(hook), args: toArgs(args) }))
-  );
+  ctx.defineFn("wp_get_schedules", () => {
+    const base = new PhpArray([
+      ["hourly", new PhpArray([["interval", 3600], ["display", "Once Hourly"]])],
+      ["twicedaily", new PhpArray([["interval", 43200], ["display", "Twice Daily"]])],
+      ["daily", new PhpArray([["interval", 86400], ["display", "Once Daily"]])],
+      ["weekly", new PhpArray([["interval", 604800], ["display", "Once Weekly"]])],
+    ]);
+    return ctx.callFn("apply_filters", ["cron_schedules", base]);
+  });
+  ctx.defineFn("wp_doing_cron", () => Boolean(ctx.constants.get("DOING_CRON")));
+  ctx.defineFn("wp_schedule_event", (ts: any, rec: string, hook: string, args: any = []) => {
+    const recName = phpStr(rec);
+    let interval = 0;
+    const scheds = ctx.callFn("wp_get_schedules");
+    if (scheds instanceof PhpArray && scheds.has(recName)) {
+      const entry = scheds.get(recName);
+      interval = phpInt(entry instanceof PhpArray ? entry.get("interval") : entry?.interval);
+    }
+    return Boolean(bridge.callHost("wp_schedule_event", { timestamp: phpInt(ts), recurrence: recName, interval, hook: phpStr(hook), args: toArgs(args) }));
+  });
   ctx.defineFn("wp_schedule_single_event", (ts: any, hook: string, args: any = []) =>
     Boolean(bridge.callHost("wp_schedule_single_event", { timestamp: phpInt(ts), hook: phpStr(hook), args: toArgs(args) }))
   );
@@ -601,6 +693,12 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("wp_unschedule_event", (_ts: any, hook: string, args: any = []) =>
     Boolean(bridge.callHost("wp_unschedule_event", { hook: phpStr(hook), args: toArgs(args) }))
   );
+  ctx.defineFn("wp_clear_scheduled_hook", (hook: string, args: any = []) => {
+    const a = toArgs(args);
+    if (a.length === 0) return phpInt(bridge.callHost("wp_unschedule_hook", { hook: phpStr(hook) }));
+    return Boolean(bridge.callHost("wp_unschedule_event", { hook: phpStr(hook), args: a })) ? 1 : 0;
+  });
+  ctx.defineFn("wp_unschedule_hook", (hook: string) => phpInt(bridge.callHost("wp_unschedule_hook", { hook: phpStr(hook) })));
 
   // Shortcodes, Post Types, Taxonomies & REST Routes
   ctx.defineFn("add_shortcode", (tag: string, cb: any) => {
@@ -1063,14 +1161,59 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("wp_remote_retrieve_response_code", (res: any) => (res instanceof PhpArray ? phpInt(res.get("response")?.get?.("code")) : 0));
 
   ctx.defineFn("wp_mail", (to: any, subject: string, message: string, headers: any = "") => {
-    const toList = to instanceof PhpArray ? to.values().map(phpStr) : [phpStr(to)];
+    const toList = to instanceof PhpArray ? to.values().map(phpStr) : phpStr(to).split(",").map((s) => s.trim()).filter(Boolean);
     const hdrMap: Record<string, string> = {};
     const rawH = headers instanceof PhpArray ? headers.values().map(phpStr) : phpStr(headers).split(/\r?\n/);
+    let hasContentType = false;
+    let hasFrom = false;
     for (const line of rawH) {
       const idx = line.indexOf(":");
-      if (idx > 0) hdrMap[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+      if (idx > 0) {
+        const k = line.slice(0, idx).trim();
+        const v = line.slice(idx + 1).trim();
+        hdrMap[k] = v;
+        if (k.toLowerCase() === "content-type") hasContentType = true;
+        if (k.toLowerCase() === "from") hasFrom = true;
+      }
+    }
+    if (!hasContentType) {
+      const ct = phpStr(ctx.callFn("apply_filters", ["wp_mail_content_type", "text/plain"]));
+      if (ct) hdrMap["Content-Type"] = ct.includes("charset=") ? ct : `${ct}; charset=UTF-8`;
+    }
+    if (!hasFrom) {
+      const fromEmail = phpStr(ctx.callFn("apply_filters", ["wp_mail_from", ""]));
+      const fromName = phpStr(ctx.callFn("apply_filters", ["wp_mail_from_name", ""]));
+      if (fromEmail) hdrMap["From"] = fromName ? `${fromName} <${fromEmail}>` : fromEmail;
     }
     return Boolean(bridge.callHost("wp_mail", { to: toList, subject: phpStr(subject), message: phpStr(message), headers: hdrMap }));
+  });
+  ctx.defineFn("wp_rand", (min = 0, max = 0) => {
+    let lo = phpInt(min);
+    let hi = phpInt(max);
+    if (lo === 0 && hi === 0) hi = 0x7fffffff;
+    if (lo > hi) [lo, hi] = [hi, lo];
+    return phpInt(ctx.callFn("random_int", [lo, hi]));
+  });
+  ctx.defineFn("wp_generate_password", (length = 12, specialChars = true, extraSpecialChars = false) => {
+    const len = Math.max(0, phpInt(length));
+    let chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    if (phpBool(specialChars)) chars += "!@#$%^&*()";
+    if (phpBool(extraSpecialChars)) chars += "-_ []{}<>~`+=,.;:/?|";
+    let password = "";
+    for (let i = 0; i < len; i++) {
+      const idx = phpInt(ctx.callFn("random_int", [0, chars.length - 1]));
+      password += chars[idx];
+    }
+    return phpStr(ctx.callFn("apply_filters", ["random_password", password, len, phpBool(specialChars), phpBool(extraSpecialChars)]));
+  });
+  ctx.defineFn("wp_generate_uuid4", () => {
+    const raw = phpStr(ctx.callFn("random_bytes", [16]));
+    const b = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) b[i] = i < raw.length ? raw.charCodeAt(i) & 0xff : 0;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const hex = Array.from(b, (x) => (x < 16 ? "0" : "") + x.toString(16)).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
   });
   ctx.defineFn("wp_create_nonce", (action = "-1") =>
     phpStr(bridge.callHost("wp_create_nonce", { action: phpStr(action), uid: state.user?.id ?? 0, token: "" }))

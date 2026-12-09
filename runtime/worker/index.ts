@@ -74,6 +74,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     objectKeys: Map<any, Set<string>>;
     hookLists: Map<string, any[]>;
     callbackIds: Set<string>;
+    restRouteIds: Set<string>;
     didActionCounts: Map<string, number>;
   }
   let bootHeap: HeapSnapshot | null = null;
@@ -109,6 +110,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       objectKeys: new Map(),
       hookLists: new Map(),
       callbackIds: new Set(bridge.callbacksById.keys()),
+      restRouteIds: new Set(bridge.restRoutes.keys()),
       didActionCounts: new Map(bridge.didActionCounts),
     };
     const seen = new Set<any>();
@@ -217,6 +219,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     }
     for (const id of Array.from(bridge.callbacksById.keys())) {
       if (!snap.callbackIds.has(id)) bridge.callbacksById.delete(id);
+    }
+    for (const id of Array.from(bridge.restRoutes.keys())) {
+      if (!snap.restRouteIds.has(id)) bridge.restRoutes.delete(id);
     }
     bridge.didActionCounts.clear();
     for (const [tag, cnt] of snap.didActionCounts.entries()) {
@@ -352,9 +357,10 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     ctx.responseStatusCode = 200;
     ctx.resetOutput();
 
-    // Preserve all boot-discovered callback IDs (so Go BaseHooks can invoke them) and snapshot
-    // newly created REST controller instances (so per-request caches like has_cart_token reset).
+    // Preserve all boot-discovered callback IDs & REST route IDs (so Go BaseHooks / REST can invoke them)
+    // and snapshot newly created REST controller instances (so per-request caches like has_cart_token reset).
     preInitSnap.callbackIds = new Set(bridge.callbacksById.keys());
+    preInitSnap.restRouteIds = new Set(bridge.restRoutes.keys());
     const restRoots: any[] = [];
     for (const rr of bridge.restRoutes.values()) {
       if (rr.cb instanceof PhpArray) restRoots.push(rr.cb.get(0));
@@ -423,6 +429,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (!isSameRequest) {
       ctx.responseHeaders.length = 0;
       ctx.responseStatusCode = 200;
+      bridge.runtimeCache.clear();
       bridge.enqueuedStyles = [];
       bridge.enqueuedScripts = [];
       bridge.localizedScripts = [];
@@ -449,6 +456,11 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       ctx.constants.set("DOING_AJAX", true);
     } else {
       ctx.constants.delete("DOING_AJAX");
+    }
+    if (payload.is_cron) {
+      ctx.constants.set("DOING_CRON", true);
+    } else {
+      ctx.constants.delete("DOING_CRON");
     }
     ctx.setGlobal("post", state.currentPost);
     const qObj = state.query
@@ -683,6 +695,12 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             resetPerRequest(payload);
             const route = bridge.restRoutes.get(payload.callback_id);
             if (!route) return jsonResponse({ ok: false, error: "rest callback not found" }, 404);
+            // Fire canonical WordPress rest_api_init once per REST request so plugins hooking
+            // rest_api_init (e.g. REST auth, legacy payment proxies, rest_post_dispatch filters)
+            // register their request-scoped callbacks before route execution.
+            if ((bridge.didActionCounts.get("rest_api_init") ?? 0) === 0) {
+              try { ctx.callFn("do_action", ["rest_api_init", ctx.callFn("rest_get_server")]); } catch {}
+            }
             const ReqCls = ctx.getClass("WP_REST_Request", false);
             const wpReq = ReqCls ? new ReqCls(payload.request?.method ?? "GET", payload.request?.route ?? "") : {};
             if (typeof wpReq.set_url_params === "function") wpReq.set_url_params(payload.request?.params ?? {});
@@ -745,6 +763,20 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             meta.response_headers.push(...lateMeta.response_headers);
             Object.assign(meta.headers, lateMeta.headers);
             return jsonResponse({ ok: true, status, data: plain, ...meta });
+          }
+
+          case "invoke_cron": {
+            resetPerRequest({ ...payload, is_cron: true });
+            if ((bridge.didActionCounts.get("init") ?? 0) === 0) {
+              try { ctx.callFn("do_action", ["init"]); } catch {}
+            }
+            const hookName = phpStr(payload.hook ?? "");
+            const args = Array.isArray(payload.args) ? payload.args : [];
+            if (hookName) {
+              ctx.callFn("do_action", [hookName, ...args]);
+            }
+            try { ctx.callFn("do_action", ["shutdown"]); } catch {}
+            return jsonResponse({ ok: true, output: ctx.flushRootOutput(), ...drainResponseMeta() });
           }
 
           case "invoke_admin_notices": {
