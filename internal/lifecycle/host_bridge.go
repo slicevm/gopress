@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gopress/gopress/internal/auth"
+	"github.com/gopress/gopress/internal/db"
 	"github.com/gopress/gopress/internal/httpapi"
 	"github.com/gopress/gopress/internal/query"
 	"github.com/gopress/gopress/internal/rest"
@@ -415,6 +416,10 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		if rawArgs, ok := p["args"].([]any); ok {
 			args = rawArgs
 		}
+		if req.ReqID != "" {
+			ctx = db.WithTxScope(ctx, req.ReqID)
+		}
+		trimmedUpper := strings.ToUpper(strings.TrimSpace(sqlStr))
 		mode := strArg(p, "mode")
 		switch mode {
 		case "var":
@@ -424,18 +429,47 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 			row, err := e.WPDB.GetRow(ctx, sqlStr, args...)
 			return wrapResp(row, err)
 		case "exec":
+			if trimmedUpper == "START TRANSACTION" || trimmedUpper == "BEGIN" || strings.HasPrefix(trimmedUpper, "BEGIN ") {
+				if err := e.WPDB.BeginTxScope(ctx, req.ReqID); err != nil {
+					return wrapResp(nil, err)
+				}
+				return wrapResp(map[string]any{"rows_affected": int64(0), "insert_id": int64(0)}, nil)
+			}
+			if trimmedUpper == "COMMIT" {
+				if err := e.WPDB.CommitTxScope(req.ReqID); err != nil {
+					return wrapResp(nil, err)
+				}
+				return wrapResp(map[string]any{"rows_affected": int64(0), "insert_id": int64(0)}, nil)
+			}
+			if trimmedUpper == "ROLLBACK" {
+				if err := e.WPDB.RollbackTxScope(req.ReqID); err != nil {
+					return wrapResp(nil, err)
+				}
+				return wrapResp(map[string]any{"rows_affected": int64(0), "insert_id": int64(0)}, nil)
+			}
+			if strings.HasPrefix(trimmedUpper, "SELECT ") || strings.HasPrefix(trimmedUpper, "SHOW ") || strings.HasPrefix(trimmedUpper, "DESCRIBE ") || strings.HasPrefix(trimmedUpper, "DESC ") || strings.HasPrefix(trimmedUpper, "EXPLAIN ") {
+				rows, err := e.WPDB.GetResults(ctx, sqlStr, args...)
+				if err != nil {
+					return wrapResp(nil, err)
+				}
+				return wrapResp(map[string]any{"rows": rows, "rows_affected": int64(len(rows)), "insert_id": int64(0)}, nil)
+			}
 			res, err := e.WPDB.Exec(ctx, sqlStr, args...)
 			if err != nil {
 				return wrapResp(nil, err)
 			}
 			aff, _ := res.RowsAffected()
-			return wrapResp(aff, nil)
+			insID, _ := res.LastInsertId()
+			return wrapResp(map[string]any{"rows_affected": aff, "insert_id": insID}, nil)
 		default:
 			rows, err := e.WPDB.GetResults(ctx, sqlStr, args...)
 			return wrapResp(rows, err)
 		}
 
 	case "wpdb_insert":
+		if req.ReqID != "" {
+			ctx = db.WithTxScope(ctx, req.ReqID)
+		}
 		tbl := strArg(p, "table")
 		if !strings.HasPrefix(tbl, e.WPDB.Prefix()) {
 			return HostCallResponse{OK: false, Error: "invalid table prefix"}
@@ -444,7 +478,25 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		id, err := e.WPDB.Insert(ctx, tbl, data)
 		return wrapResp(id, err)
 
+	case "wpdb_replace":
+		if req.ReqID != "" {
+			ctx = db.WithTxScope(ctx, req.ReqID)
+		}
+		tbl := strArg(p, "table")
+		if !strings.HasPrefix(tbl, e.WPDB.Prefix()) {
+			return HostCallResponse{OK: false, Error: "invalid table prefix"}
+		}
+		data, _ := p["data"].(map[string]any)
+		aff, id, err := e.WPDB.Replace(ctx, tbl, data)
+		if err != nil {
+			return wrapResp(nil, err)
+		}
+		return wrapResp(map[string]any{"rows_affected": aff, "insert_id": id}, nil)
+
 	case "wpdb_update":
+		if req.ReqID != "" {
+			ctx = db.WithTxScope(ctx, req.ReqID)
+		}
 		tbl := strArg(p, "table")
 		if !strings.HasPrefix(tbl, e.WPDB.Prefix()) {
 			return HostCallResponse{OK: false, Error: "invalid table prefix"}
@@ -455,6 +507,9 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		return wrapResp(aff, err)
 
 	case "wpdb_delete":
+		if req.ReqID != "" {
+			ctx = db.WithTxScope(ctx, req.ReqID)
+		}
 		tbl := strArg(p, "table")
 		if !strings.HasPrefix(tbl, e.WPDB.Prefix()) {
 			return HostCallResponse{OK: false, Error: "invalid table prefix"}
@@ -462,6 +517,25 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		where, _ := p["where"].(map[string]any)
 		aff, err := e.WPDB.Delete(ctx, tbl, where)
 		return wrapResp(aff, err)
+
+	case "db_delta":
+		var queries []string
+		if rawQ, ok := p["queries"].([]any); ok {
+			for _, q := range rawQ {
+				queries = append(queries, fmt.Sprint(q))
+			}
+		} else if s := strArg(p, "queries"); s != "" {
+			queries = []string{s}
+		}
+		execute := true
+		if ex, ok := p["execute"].(bool); ok {
+			execute = ex
+		}
+		msgs, err := e.WPDB.DBDelta(ctx, queries, execute)
+		return wrapResp(msgs, err)
+
+	case "wpdb_db_version":
+		return wrapResp(e.WPDB.ServerVersion(ctx), nil)
 
 	case "wp_remote_request":
 		method := strings.ToUpper(strArg(p, "method"))

@@ -243,19 +243,96 @@ export class PhpContext {
     this.defineFn("phpversion", () => "8.4.11");
     this.defineFn("php_sapi_name", () => phpStr(this.constants.get("PHP_SAPI") ?? "fpm-fcgi"));
     this.defineFn("headers_sent", () => false);
-    this.defineFn("header", (hdr: string) => {
-      const s = phpStr(hdr);
+    this.defineFn("header", (hdr: string, replace = true, responseCode = 0) => {
+      const s = phpStr(hdr).trim();
+      const rc = Number(responseCode) || 0;
+      if (rc > 0) this.responseStatusCode = rc;
+      const statusMatch = /^HTTP\/[0-9.]+\s+(\d{3})/i.exec(s);
+      if (statusMatch) {
+        this.responseStatusCode = Number(statusMatch[1]) || 200;
+        return;
+      }
       const idx = s.indexOf(":");
       if (idx > 0) {
-        this.responseHeaders.push({ name: s.slice(0, idx).trim(), value: s.slice(idx + 1).trim() });
+        const name = s.slice(0, idx).trim();
+        const value = s.slice(idx + 1).trim();
+        const low = name.toLowerCase();
+        if (phpBool(replace) && low !== "set-cookie") {
+          for (let i = this.responseHeaders.length - 1; i >= 0; i--) {
+            if (this.responseHeaders[i].name.toLowerCase() === low) {
+              this.responseHeaders.splice(i, 1);
+            }
+          }
+        }
+        this.responseHeaders.push({ name, value });
       }
     });
+    this.defineFn("header_remove", (name?: string) => {
+      if (name === undefined || name === null) {
+        this.responseHeaders.length = 0;
+        return;
+      }
+      const low = phpStr(name).toLowerCase();
+      for (let i = this.responseHeaders.length - 1; i >= 0; i--) {
+        if (this.responseHeaders[i].name.toLowerCase() === low) {
+          this.responseHeaders.splice(i, 1);
+        }
+      }
+    });
+    this.defineFn("headers_list", () => PhpArray.from(this.responseHeaders.map((h) => `${h.name}: ${h.value}`)));
     this.defineFn("http_response_code", (code?: any) => {
       const prev = this.responseStatusCode;
       if (code !== undefined && code !== null) this.responseStatusCode = Number(code) || 200;
       return prev;
     });
-    this.defineFn("setcookie", () => true);
+    const emitSetCookie = (raw: boolean, name: string, value = "", expiresOrOpts: any = 0, path = "", domain = "", secure = false, httponly = false) => {
+      const n = phpStr(name).trim();
+      if (!n) return false;
+      let val = phpStr(value);
+      let expires = 0;
+      let cPath = phpStr(path);
+      let cDomain = phpStr(domain);
+      let cSecure = phpBool(secure);
+      let cHttpOnly = phpBool(httponly);
+      let cSameSite = "";
+      const opts = deref(expiresOrOpts);
+      if (opts instanceof PhpArray) {
+        expires = Number(opts.get("expires") ?? 0) || 0;
+        cPath = phpStr(opts.get("path") ?? "");
+        cDomain = phpStr(opts.get("domain") ?? "");
+        cSecure = phpBool(opts.get("secure") ?? false);
+        cHttpOnly = phpBool(opts.get("httponly") ?? false);
+        cSameSite = phpStr(opts.get("samesite") ?? "");
+      } else {
+        expires = Number(opts) || 0;
+      }
+      const encodedVal = raw ? val : encodeURIComponent(val);
+      const parts = [`${n}=${encodedVal}`];
+      if (val === "") {
+        parts.push("Expires=Thu, 01 Jan 1970 00:00:01 GMT");
+        parts.push("Max-Age=0");
+      } else if (expires > 0) {
+        const dt = new Date(expires * 1000);
+        if (!Number.isNaN(dt.getTime())) {
+          parts.push(`Expires=${dt.toUTCString()}`);
+          const maxAge = Math.max(0, Math.floor(expires - Date.now() / 1000));
+          parts.push(`Max-Age=${maxAge}`);
+        }
+      }
+      if (cPath) parts.push(`Path=${cPath}`);
+      if (cDomain) parts.push(`Domain=${cDomain}`);
+      if (cSecure) parts.push("Secure");
+      if (cHttpOnly) parts.push("HttpOnly");
+      if (cSameSite) parts.push(`SameSite=${cSameSite}`);
+      this.responseHeaders.push({ name: "Set-Cookie", value: parts.join("; ") });
+      return true;
+    };
+    this.defineFn("setcookie", (name: string, value = "", expOrOpts: any = 0, path = "", domain = "", secure = false, httponly = false) =>
+      emitSetCookie(false, name, value, expOrOpts, path, domain, secure, httponly)
+    );
+    this.defineFn("setrawcookie", (name: string, value = "", expOrOpts: any = 0, path = "", domain = "", secure = false, httponly = false) =>
+      emitSetCookie(true, name, value, expOrOpts, path, domain, secure, httponly)
+    );
     this.defineFn("ini_get", () => "");
     this.defineFn("extension_loaded", (ext: string) => ["json", "pcre", "mbstring", "ctype", "filter", "hash", "spl", "date"].includes(phpStr(ext).toLowerCase()));
     this.defineFn("error_log", () => true);
@@ -265,16 +342,29 @@ export class PhpContext {
     class PhpStdClass { [key: string]: any; }
     class PhpException extends Error {
       code: number;
-      constructor(message = "", code = 0) {
+      previous: any = null;
+      constructor(message = "", code = 0, previous: any = null) {
         super(phpStr(message));
         this.code = Number(code) || 0;
+        this.previous = previous;
+      }
+      __m___construct(message = "", code = 0, previous: any = null) {
+        this.message = phpStr(message);
+        this.code = Number(code) || 0;
+        this.previous = previous;
       }
       getMessage() { return this.message; }
       getCode() { return this.code; }
+      getPrevious() { return this.previous; }
+      getFile() { return ""; }
+      getLine() { return 0; }
+      getTrace() { return new PhpArray(); }
+      getTraceAsString() { return this.stack ?? ""; }
     }
     class PhpDateTimeZone {
       name: string;
       constructor(tz = "UTC") { this.name = phpStr(tz) || "UTC"; }
+      __m___construct(tz = "UTC") { this.name = phpStr(tz) || "UTC"; }
       getName() { return this.name; }
       getOffset() { return 0; }
     }
@@ -287,10 +377,18 @@ export class PhpContext {
         if (Number.isNaN(this.date.getTime())) this.date = new Date();
         this.tz = tz instanceof PhpDateTimeZone ? tz : new PhpDateTimeZone("UTC");
       }
+      __m___construct(time = "now", tz?: any) {
+        const s = phpStr(time);
+        this.date = !s || s === "now" ? new Date() : new Date(s.replace(" ", "T") + (s.includes("T") || s.endsWith("Z") ? "" : "Z"));
+        if (Number.isNaN(this.date.getTime())) this.date = new Date();
+        this.tz = tz instanceof PhpDateTimeZone ? tz : new PhpDateTimeZone("UTC");
+      }
       getTimestamp() { return Math.floor(this.date.getTime() / 1000); }
+      setTimestamp(ts: any) { this.date = new Date((Number(ts) || 0) * 1000); return this; }
       format(fmt: string) { return phpStr(this.date.toISOString()); }
       getOffset() { return 0; }
       getTimezone() { return this.tz; }
+      setTimezone(tz: any) { if (tz instanceof PhpDateTimeZone) this.tz = tz; return this; }
     }
     this.defineClass("stdClass", PhpStdClass);
     this.defineClass("Exception", PhpException);

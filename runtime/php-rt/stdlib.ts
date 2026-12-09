@@ -166,6 +166,30 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
     abs: (n) => Math.abs(phpNum(n)),
     ceil: (n) => Math.ceil(phpNum(n)),
     floor: (n) => Math.floor(phpNum(n)),
+    pow: (base, exp) => Math.pow(phpNum(base), phpNum(exp)),
+    sqrt: (n) => Math.sqrt(phpNum(n)),
+    log: (n, base?) => (base !== undefined ? Math.log(phpNum(n)) / Math.log(phpNum(base)) : Math.log(phpNum(n))),
+    log10: (n) => Math.log10(phpNum(n)),
+    exp: (n) => Math.exp(phpNum(n)),
+    fmod: (x, y) => phpNum(x) % phpNum(y),
+    intdiv: (x, y) => Math.trunc(phpInt(x) / (phpInt(y) || 1)),
+    sin: (n) => Math.sin(phpNum(n)),
+    cos: (n) => Math.cos(phpNum(n)),
+    tan: (n) => Math.tan(phpNum(n)),
+    pi: () => Math.PI,
+    is_nan: (n) => Number.isNaN(Number(deref(n))),
+    is_finite: (n) => Number.isFinite(Number(deref(n))),
+    is_infinite: (n) => !Number.isFinite(Number(deref(n))) && !Number.isNaN(Number(deref(n))),
+    hexdec: (s) => parseInt(phpStr(s).replace(/^0x/i, ""), 16) || 0,
+    dechex: (n) => (phpInt(n) >>> 0).toString(16),
+    bindec: (s) => parseInt(phpStr(s), 2) || 0,
+    decbin: (n) => (phpInt(n) >>> 0).toString(2),
+    octdec: (s) => parseInt(phpStr(s), 8) || 0,
+    decoct: (n) => (phpInt(n) >>> 0).toString(8),
+    base_convert: (num, fromBase, toBase) => {
+      const n = parseInt(phpStr(num), phpInt(fromBase));
+      return Number.isNaN(n) ? "0" : n.toString(phpInt(toBase));
+    },
     round: (n, prec = 0) => {
       const f = Math.pow(10, phpInt(prec));
       return Math.round(phpNum(n) * f) / f;

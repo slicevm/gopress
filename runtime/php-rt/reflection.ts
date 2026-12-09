@@ -411,7 +411,9 @@ export class ReflectionClass {
     return new this.cls(...list);
   }
   newInstanceWithoutConstructor(): any {
-    return Object.create(this.cls.prototype);
+    const inst = Object.create(this.cls.prototype);
+    if (typeof inst.__php_init_props === "function") inst.__php_init_props();
+    return inst;
   }
 }
 

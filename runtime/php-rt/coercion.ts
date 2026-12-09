@@ -121,21 +121,25 @@ export function phpSet(target: any, key: any, value: any): any {
     }
     target = target.value;
   }
+  const val = deref(value);
+  // PHP arrays have value (copy-on-write) semantics when assigned into another array slot,
+  // while PHP objects keep handle/reference semantics.
+  const stored = val instanceof PhpArray ? val.clone() : val;
   if (target instanceof PhpArray) {
-    return target.set(key, value);
+    return target.set(key, stored);
   }
   if (target && typeof target === "object") {
     if (typeof target.__m_offsetSet === "function") {
-      target.__m_offsetSet(key, value);
-      return value;
+      target.__m_offsetSet(key, stored);
+      return stored;
     }
     if (typeof target.offsetSet === "function") {
-      target.offsetSet(key, value);
-      return value;
+      target.offsetSet(key, stored);
+      return stored;
     }
-    target[key] = value;
+    target[key] = stored;
   }
-  return value;
+  return stored;
 }
 
 export function phpArrayIsset(target: any, key: any): boolean {
@@ -171,13 +175,41 @@ export function phpArrayUnset(target: any, key: any): void {
   delete target[key];
 }
 
+// Zend Engine per-(object, property) reentrancy guards for __get/__set/__isset/__unset.
+// In PHP, accessing $this->$name inside __set($name, $val) bypasses __set and sets the property directly.
+const magicGetGuard = new WeakMap<object, Set<string>>();
+const magicSetGuard = new WeakMap<object, Set<string>>();
+const magicIssetGuard = new WeakMap<object, Set<string>>();
+const magicUnsetGuard = new WeakMap<object, Set<string>>();
+
+function enterMagicGuard(map: WeakMap<object, Set<string>>, obj: object, name: string): boolean {
+  let s = map.get(obj);
+  if (s && s.has(name)) return false;
+  if (!s) {
+    s = new Set<string>();
+    map.set(obj, s);
+  }
+  s.add(name);
+  return true;
+}
+
+function exitMagicGuard(map: WeakMap<object, Set<string>>, obj: object, name: string): void {
+  map.get(obj)?.delete(name);
+}
+
 export function phpPropGet(obj: any, name: string): any {
   obj = deref(obj);
   if (obj === null || obj === undefined) return null;
   if (typeof obj === "object" && !(obj instanceof PhpArray)) {
     if (name in obj) return obj[name];
-    if (typeof obj.__m___get === "function") return obj.__m___get(name);
-    if (typeof obj.__get === "function") return obj.__get(name);
+    const fn = typeof obj.__m___get === "function" ? obj.__m___get : typeof obj.__get === "function" ? obj.__get : null;
+    if (fn && enterMagicGuard(magicGetGuard, obj, name)) {
+      try {
+        return fn.call(obj, name);
+      } finally {
+        exitMagicGuard(magicGetGuard, obj, name);
+      }
+    }
   }
   return obj[name];
 }
@@ -188,13 +220,14 @@ export function phpPropSet(obj: any, name: string, val: any): any {
   if (obj === null || obj === undefined) return val;
   if (typeof obj === "object" && !(obj instanceof PhpArray)) {
     if (!(name in obj)) {
-      if (typeof obj.__m___set === "function") {
-        obj.__m___set(name, val);
-        return val;
-      }
-      if (typeof obj.__set === "function") {
-        obj.__set(name, val);
-        return val;
+      const fn = typeof obj.__m___set === "function" ? obj.__m___set : typeof obj.__set === "function" ? obj.__set : null;
+      if (fn && enterMagicGuard(magicSetGuard, obj, name)) {
+        try {
+          fn.call(obj, name, val);
+          return val;
+        } finally {
+          exitMagicGuard(magicSetGuard, obj, name);
+        }
       }
     }
   }
@@ -207,8 +240,14 @@ export function phpPropIsset(obj: any, name: string): boolean {
   if (obj === null || obj === undefined) return false;
   if (typeof obj === "object" && !(obj instanceof PhpArray)) {
     if (name in obj) return obj[name] !== null && obj[name] !== undefined;
-    if (typeof obj.__m___isset === "function") return phpBool(obj.__m___isset(name));
-    if (typeof obj.__isset === "function") return phpBool(obj.__isset(name));
+    const fn = typeof obj.__m___isset === "function" ? obj.__m___isset : typeof obj.__isset === "function" ? obj.__isset : null;
+    if (fn && enterMagicGuard(magicIssetGuard, obj, name)) {
+      try {
+        return phpBool(fn.call(obj, name));
+      } finally {
+        exitMagicGuard(magicIssetGuard, obj, name);
+      }
+    }
   }
   return obj[name] !== null && obj[name] !== undefined;
 }
@@ -217,13 +256,14 @@ export function phpPropUnset(obj: any, name: string): void {
   obj = deref(obj);
   if (!obj || typeof obj !== "object") return;
   if (!(obj instanceof PhpArray) && !(name in obj)) {
-    if (typeof obj.__m___unset === "function") {
-      obj.__m___unset(name);
-      return;
-    }
-    if (typeof obj.__unset === "function") {
-      obj.__unset(name);
-      return;
+    const fn = typeof obj.__m___unset === "function" ? obj.__m___unset : typeof obj.__unset === "function" ? obj.__unset : null;
+    if (fn && enterMagicGuard(magicUnsetGuard, obj, name)) {
+      try {
+        fn.call(obj, name);
+        return;
+      } finally {
+        exitMagicGuard(magicUnsetGuard, obj, name);
+      }
     }
   }
   delete obj[name];

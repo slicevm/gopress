@@ -353,6 +353,11 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     state.currentPost = state.posts[0] ?? null;
     state.user = payload.user ?? null;
     state.isAdmin = Boolean(payload.is_admin);
+    if (payload.is_ajax) {
+      ctx.constants.set("DOING_AJAX", true);
+    } else {
+      ctx.constants.delete("DOING_AJAX");
+    }
     ctx.setGlobal("post", state.currentPost);
     const qObj = state.query
       ? {
@@ -416,6 +421,17 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     ctx.setGlobal("_SERVER", PhpArray.from(serverMap));
   }
 
+  function drainResponseMeta() {
+    const drainedHeaders = ctx.responseHeaders.splice(0, ctx.responseHeaders.length);
+    const status = ctx.responseStatusCode;
+    return {
+      redirect: bridge.pendingRedirect,
+      headers: bridge.pendingHeaders,
+      response_headers: drainedHeaders,
+      status_code: status,
+    };
+  }
+
   return {
     async fetch(req: any): Promise<Response> {
       const token = req.headers?.get?.("x-gopress-token") ?? "";
@@ -468,23 +484,28 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           case "invoke_hook": {
             resetPerRequest(payload);
             const rec = bridge.callbacksById.get(payload.callback_id);
-            if (!rec) return jsonResponse({ ok: true, value: payload.value, output: "" });
+            if (!rec) return jsonResponse({ ok: true, value: payload.value, output: "", ...drainResponseMeta() });
             const args = payload.is_action
               ? (Array.isArray(payload.args) ? payload.args : [])
               : [payload.value, ...(Array.isArray(payload.args) ? payload.args : [])];
             let res: any = payload.value;
+            let didExit = false;
             try {
               res = ctx.callCallable(rec.cb, args.slice(0, Math.max(payload.is_action ? 0 : 1, rec.acceptedArgs)));
             } catch (e) {
-              if (!(e instanceof PhpExitSignal)) throw e;
+              if (e instanceof PhpExitSignal) {
+                didExit = true;
+              } else {
+                throw e;
+              }
             }
             const plain = res !== undefined ? (res instanceof PhpArray ? res.toPlain() : res) : payload.value;
             return jsonResponse({
               ok: true,
               value: plain,
               output: ctx.flushRootOutput(),
-              redirect: bridge.pendingRedirect,
-              headers: bridge.pendingHeaders,
+              exited: didExit,
+              ...drainResponseMeta(),
             });
           }
 
@@ -505,34 +526,53 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             return jsonResponse({
               ok: true,
               html: ctx.flushRootOutput(),
-              redirect: bridge.pendingRedirect,
-              headers: bridge.pendingHeaders,
+              ...drainResponseMeta(),
             });
           }
 
           case "invoke_shortcode": {
             resetPerRequest(payload);
             const cb = bridge.shortcodes.get(payload.tag);
-            if (!cb) return jsonResponse({ ok: true, html: "" });
+            if (!cb) return jsonResponse({ ok: true, html: "", ...drainResponseMeta() });
             const res = ctx.callCallable(cb, [PhpArray.from(payload.atts ?? {}), payload.inner ?? "", payload.tag]);
             const echoed = ctx.flushRootOutput();
-            return jsonResponse({ ok: true, html: echoed + phpStr(res) });
+            return jsonResponse({ ok: true, html: echoed + phpStr(res), ...drainResponseMeta() });
           }
 
           case "invoke_rest": {
             resetPerRequest(payload);
             const route = bridge.restRoutes.get(payload.callback_id);
             if (!route) return jsonResponse({ ok: false, error: "rest callback not found" }, 404);
-            const wpReq = {
-              get_param: (k: string) => payload.request?.params?.[k] ?? payload.request?.body?.[k] ?? payload.request?.query?.[k] ?? null,
-              get_params: () => PhpArray.from({ ...(payload.request?.query ?? {}), ...(payload.request?.body ?? {}), ...(payload.request?.params ?? {}) }),
-              get_json_params: () => PhpArray.from(payload.request?.body ?? {}),
-              get_header: (k: string) => payload.request?.headers?.[k.toLowerCase()] ?? "",
-              get_method: () => payload.request?.method ?? "GET",
-            };
-            const data = ctx.callCallable(route.cb, [wpReq]);
+            const ReqCls = ctx.getClass("WP_REST_Request", false);
+            const wpReq = ReqCls ? new ReqCls(payload.request?.method ?? "GET", payload.request?.route ?? "") : {};
+            if (typeof wpReq.set_url_params === "function") wpReq.set_url_params(payload.request?.params ?? {});
+            if (typeof wpReq.set_query_params === "function") wpReq.set_query_params(payload.request?.query ?? {});
+            if (typeof wpReq.set_body_params === "function") wpReq.set_body_params(payload.request?.body ?? {});
+            if (typeof wpReq.set_body === "function" && payload.request?.raw_body) wpReq.set_body(payload.request.raw_body);
+            if (typeof wpReq.set_headers === "function") wpReq.set_headers(payload.request?.headers ?? {});
+            const rawRes = ctx.callCallable(route.cb, [wpReq]);
+            let status = 200;
+            let data: any = rawRes;
+            const RespCls = ctx.getClass("WP_REST_Response", false);
+            const ErrCls = ctx.getClass("WP_Error", false);
+            if (RespCls && rawRes instanceof RespCls) {
+              status = Number(rawRes.get_status?.() ?? 200) || 200;
+              data = rawRes.get_data?.();
+              const hdrs = rawRes.get_headers?.();
+              if (hdrs instanceof PhpArray) {
+                for (const [hk, hv] of hdrs.entries()) {
+                  bridge.pendingHeaders[phpStr(hk)] = phpStr(hv);
+                }
+              }
+            } else if (ErrCls && rawRes instanceof ErrCls) {
+              const code = rawRes.get_error_code?.() || "rest_error";
+              const msg = rawRes.get_error_message?.() || "REST error";
+              const errData = rawRes.error_data?.[code];
+              status = Number(errData?.status ?? 400) || 400;
+              data = { code, message: msg, data: errData ?? { status } };
+            }
             const plain = data instanceof PhpArray ? data.toPlain() : data;
-            return jsonResponse({ ok: true, status: 200, data: plain });
+            return jsonResponse({ ok: true, status, data: plain, ...drainResponseMeta() });
           }
 
           case "invoke_admin_notices": {

@@ -231,16 +231,49 @@ export function normalizeQueryArgsForHost(plain: Record<string, any>): Record<st
   return out;
 }
 
+export function escapeSqlString(s: string): string {
+  return s
+    .replace(/\\/g, "\\\\")
+    .replace(/\0/g, "\\0")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/'/g, "\\'")
+    .replace(/"/g, '\\"')
+    .replace(/\x1a/g, "\\Z");
+}
+
+/**
+ * Formats a WordPress $wpdb->prepare() template into a properly escaped SQL string,
+ * supporting %s, %d, %f, %i (WP 6.2+ identifier), %%, numbered %1$s, and quoted '%s' / "%s".
+ */
+export function formatWpdbPrepare(fmt: string, args: any[]): string {
+  let autoIdx = 0;
+  return fmt.replace(/(['"]?)%(?:(\d+)\$)?([sdfi%])\1/g, (_match, quote, posStr, spec) => {
+    if (spec === "%") return quote ? quote + "%" + quote : "%";
+    const val = posStr ? args[Number(posStr) - 1] : args[autoIdx++];
+    switch (spec) {
+      case "d": {
+        const n = Math.trunc(Number(val));
+        return Number.isFinite(n) ? String(n) : "0";
+      }
+      case "f": {
+        const f = Number(val);
+        return Number.isFinite(f) ? String(f) : "0";
+      }
+      case "i": {
+        const ident = phpStr(val).replace(/`/g, "``");
+        return "`" + ident + "`";
+      }
+      case "s":
+      default:
+        return "'" + escapeSqlString(phpStr(val)) + "'";
+    }
+  });
+}
+
 export function unwrapPrepared(q: any): { sql: string; args: any[] } {
   if (q && typeof q === "object" && q.__prepared) {
-    let idx = 0;
-    const bound: any[] = [];
-    const sql = String(q.sql).replace(/%([sdf%])/g, (_m, spec) => {
-      if (spec === "%") return "%";
-      bound.push(q.args[idx++]);
-      return "?";
-    });
-    return { sql, args: bound };
+    return { sql: formatWpdbPrepare(String(q.sql), q.args ?? []), args: [] };
   }
   return { sql: phpStr(q), args: [] };
 }

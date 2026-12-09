@@ -34,6 +34,98 @@ type WPDB struct {
 	prefix  string
 	mu      sync.RWMutex
 	onTrace TraceFunc
+	txs     sync.Map // reqScopeID (string) -> *sql.Tx
+}
+
+type txScopeKey struct{}
+
+// WithTxScope binds a request/transaction scope ID to ctx so $wpdb START TRANSACTION/COMMIT/ROLLBACK
+// pin all queries in that scope to a single *sql.Tx.
+func WithTxScope(ctx context.Context, scopeID string) context.Context {
+	if scopeID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, txScopeKey{}, scopeID)
+}
+
+func txScopeFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	s, _ := ctx.Value(txScopeKey{}).(string)
+	return s
+}
+
+func (w *WPDB) activeTx(ctx context.Context) *sql.Tx {
+	scope := txScopeFrom(ctx)
+	if scope == "" {
+		return nil
+	}
+	if v, ok := w.txs.Load(scope); ok {
+		if tx, ok2 := v.(*sql.Tx); ok2 {
+			return tx
+		}
+	}
+	return nil
+}
+
+// BeginTxScope starts a real SQL transaction bound to scopeID (no-op if already active).
+func (w *WPDB) BeginTxScope(ctx context.Context, scopeID string) error {
+	if scopeID == "" {
+		return nil
+	}
+	if _, loaded := w.txs.Load(scopeID); loaded {
+		return nil
+	}
+	tx, err := w.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	w.txs.Store(scopeID, tx)
+	return nil
+}
+
+// CommitTxScope commits the active SQL transaction bound to scopeID.
+func (w *WPDB) CommitTxScope(scopeID string) error {
+	if scopeID == "" {
+		return nil
+	}
+	v, ok := w.txs.LoadAndDelete(scopeID)
+	if !ok {
+		return nil
+	}
+	if tx, ok2 := v.(*sql.Tx); ok2 {
+		return tx.Commit()
+	}
+	return nil
+}
+
+// RollbackTxScope rolls back any active uncommitted SQL transaction bound to scopeID.
+func (w *WPDB) RollbackTxScope(scopeID string) error {
+	if scopeID == "" {
+		return nil
+	}
+	v, ok := w.txs.LoadAndDelete(scopeID)
+	if !ok {
+		return nil
+	}
+	if tx, ok2 := v.(*sql.Tx); ok2 {
+		return tx.Rollback()
+	}
+	return nil
+}
+
+// ServerVersion returns the live MariaDB/MySQL or SQLite version string.
+func (w *WPDB) ServerVersion(ctx context.Context) string {
+	q := "SELECT VERSION()"
+	if w.driver == "sqlite" {
+		q = "SELECT sqlite_version()"
+	}
+	v, err := w.GetVar(ctx, q)
+	if err != nil || v == nil {
+		return "11.4.0"
+	}
+	return fmt.Sprint(v)
 }
 
 // Open connects to MariaDB/MySQL or SQLite and validates table prefix safety.
@@ -183,7 +275,15 @@ func (w *WPDB) Prepare(format string, args ...any) (string, []any, error) {
 // GetResults executes a parameterized query and returns all rows as maps.
 func (w *WPDB) GetResults(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
 	start := time.Now()
-	rows, err := w.db.QueryContext(ctx, query, args...)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if tx := w.activeTx(ctx); tx != nil {
+		rows, err = tx.QueryContext(ctx, query, args...)
+	} else {
+		rows, err = w.db.QueryContext(ctx, query, args...)
+	}
 	w.recordTrace(query, len(args), start, err)
 	if err != nil {
 		return nil, err
@@ -225,7 +325,15 @@ func (w *WPDB) GetRow(ctx context.Context, query string, args ...any) (map[strin
 // GetVar executes a query and returns the first column of the first row.
 func (w *WPDB) GetVar(ctx context.Context, query string, args ...any) (any, error) {
 	start := time.Now()
-	rows, err := w.db.QueryContext(ctx, query, args...)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if tx := w.activeTx(ctx); tx != nil {
+		rows, err = tx.QueryContext(ctx, query, args...)
+	} else {
+		rows, err = w.db.QueryContext(ctx, query, args...)
+	}
 	w.recordTrace(query, len(args), start, err)
 	if err != nil {
 		return nil, err
@@ -244,7 +352,15 @@ func (w *WPDB) GetVar(ctx context.Context, query string, args ...any) (any, erro
 // GetCol executes a query and returns the first column of every row.
 func (w *WPDB) GetCol(ctx context.Context, query string, args ...any) ([]any, error) {
 	start := time.Now()
-	rows, err := w.db.QueryContext(ctx, query, args...)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if tx := w.activeTx(ctx); tx != nil {
+		rows, err = tx.QueryContext(ctx, query, args...)
+	} else {
+		rows, err = w.db.QueryContext(ctx, query, args...)
+	}
 	w.recordTrace(query, len(args), start, err)
 	if err != nil {
 		return nil, err
@@ -261,12 +377,49 @@ func (w *WPDB) GetCol(ctx context.Context, query string, args ...any) ([]any, er
 	return out, rows.Err()
 }
 
-// Exec executes an INSERT/UPDATE/DELETE statement with bound parameters.
+// Exec executes an INSERT/UPDATE/DELETE/DDL statement with bound parameters.
 func (w *WPDB) Exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	start := time.Now()
-	res, err := w.db.ExecContext(ctx, query, args...)
+	var (
+		res sql.Result
+		err error
+	)
+	if tx := w.activeTx(ctx); tx != nil {
+		res, err = tx.ExecContext(ctx, query, args...)
+	} else {
+		res, err = w.db.ExecContext(ctx, query, args...)
+	}
 	w.recordTrace(query, len(args), start, err)
 	return res, err
+}
+
+// Replace safely executes REPLACE INTO for a validated table and column map.
+func (w *WPDB) Replace(ctx context.Context, table string, data map[string]any) (int64, int64, error) {
+	if err := security.ValidateSQLIdentifier(table); err != nil {
+		return 0, 0, err
+	}
+	if len(data) == 0 {
+		return 0, 0, errors.New("db: replace requires at least one column")
+	}
+	cols := make([]string, 0, len(data))
+	placeholders := make([]string, 0, len(data))
+	args := make([]any, 0, len(data))
+	for col, val := range data {
+		if err := security.ValidateSQLIdentifier(col); err != nil {
+			return 0, 0, err
+		}
+		cols = append(cols, "`"+col+"`")
+		placeholders = append(placeholders, "?")
+		args = append(args, val)
+	}
+	q := fmt.Sprintf("REPLACE INTO `%s` (%s) VALUES (%s)", table, strings.Join(cols, ", "), strings.Join(placeholders, ", "))
+	res, err := w.Exec(ctx, q, args...)
+	if err != nil {
+		return 0, 0, err
+	}
+	aff, _ := res.RowsAffected()
+	id, _ := res.LastInsertId()
+	return aff, id, nil
 }
 
 // Insert safely inserts a map of column->value into a validated table name.

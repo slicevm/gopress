@@ -100,7 +100,19 @@ button:hover{background:#135e96}
 }
 
 func (e *Engine) handleAdminAjax(ctx context.Context, w http.ResponseWriter, r *http.Request, reqHooks *hooks.Registry, user *auth.User) {
-	_ = r.ParseForm()
+	if strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+		_ = r.ParseMultipartForm(8 << 20)
+	} else {
+		_ = r.ParseForm()
+	}
+	rc := RequestContextFrom(ctx)
+	if rc != nil {
+		rc.IsAjax = true
+		rc.CaptureOutput = true
+		if len(r.PostForm) > 0 {
+			rc.PostParams = flattenPostForm(r)
+		}
+	}
 	action := r.FormValue("action")
 	if action == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -116,12 +128,23 @@ func (e *Engine) handleAdminAjax(ctx context.Context, w http.ResponseWriter, r *
 		_, _ = w.Write([]byte("0"))
 		return
 	}
-	res, err := reqHooks.ApplyFilters(ctx, hookTag, "", r.Form)
-	if err != nil {
+	if err := reqHooks.DoAction(ctx, hookTag); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	_, _ = w.Write([]byte(fmt.Sprint(res)))
+	if rc != nil {
+		rc.FlushHeaders(w)
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		}
+		st := rc.StatusCode()
+		if st != http.StatusOK {
+			w.WriteHeader(st)
+		}
+		_, _ = w.Write([]byte(security.RedactSecrets(rc.CapturedOutput(), e.Cfg.SecretList())))
+		return
+	}
+	_, _ = w.Write([]byte("0"))
 }
 
 func (e *Engine) handleAdminShell(ctx context.Context, w http.ResponseWriter, r *http.Request, reqHooks *hooks.Registry, _ *assets.Queue, user *auth.User) {
@@ -178,6 +201,16 @@ func (e *Engine) serveStaticAsset(w http.ResponseWriter, r *http.Request) {
 func flattenQuery(r *http.Request) map[string]string {
 	out := make(map[string]string)
 	for k, vals := range r.URL.Query() {
+		if len(vals) > 0 {
+			out[k] = vals[0]
+		}
+	}
+	return out
+}
+
+func flattenPostForm(r *http.Request) map[string]string {
+	out := make(map[string]string)
+	for k, vals := range r.PostForm {
 		if len(vals) > 0 {
 			out[k] = vals[0]
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
@@ -58,6 +59,9 @@ func (m *SandboxManager) attachRequestContext(ctx context.Context, payload map[s
 	if rc.User != nil {
 		payload["user"] = rc.User
 	}
+	if rc.IsAjax {
+		payload["is_ajax"] = true
+	}
 	if q := rc.Query(); q != nil {
 		payload["query"] = q
 	}
@@ -101,7 +105,17 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: "ocap denied: module lacks allow_mail capability"})
 		return
 	}
-	if (req.Op == "update_option" || req.Op == "update_post_meta" || req.Op == "wpdb_insert" || req.Op == "wpdb_update" || req.Op == "wpdb_delete") && !caller.Manifest.OCap.AllowDBWrite {
+	isDBWrite := req.Op == "update_option" || req.Op == "add_option" || req.Op == "delete_option" ||
+		req.Op == "update_post_meta" || req.Op == "add_post_meta" || req.Op == "delete_post_meta" ||
+		req.Op == "wpdb_insert" || req.Op == "wpdb_replace" || req.Op == "wpdb_update" || req.Op == "wpdb_delete" ||
+		req.Op == "db_delta"
+	if !isDBWrite && req.Op == "wpdb_query" && fmt.Sprint(req.Params["mode"]) == "exec" {
+		up := strings.ToUpper(strings.TrimSpace(fmt.Sprint(req.Params["sql"])))
+		if !strings.HasPrefix(up, "SELECT ") && !strings.HasPrefix(up, "SHOW ") && !strings.HasPrefix(up, "DESCRIBE ") && !strings.HasPrefix(up, "DESC ") && !strings.HasPrefix(up, "EXPLAIN ") {
+			isDBWrite = true
+		}
+	}
+	if isDBWrite && !caller.Manifest.OCap.AllowDBWrite {
 		writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: "ocap denied: module lacks allow_db_write capability"})
 		return
 	}
@@ -214,6 +228,38 @@ func (m *SandboxManager) applyRemoteFilters(ctx context.Context, tag string, val
 	return cur
 }
 
+type sandboxResponseMeta struct {
+	Redirect        *lifecycle.RedirectInfo   `json:"redirect,omitempty"`
+	Headers         map[string]string         `json:"headers,omitempty"`
+	ResponseHeaders []lifecycle.ResponseHeader `json:"response_headers,omitempty"`
+	StatusCode      int                       `json:"status_code,omitempty"`
+	Exited          bool                      `json:"exited,omitempty"`
+}
+
+func applySandboxResponseMeta(ctx context.Context, meta sandboxResponseMeta, output string) {
+	rc := lifecycle.RequestContextFrom(ctx)
+	if rc == nil {
+		return
+	}
+	if len(meta.Headers) > 0 {
+		rc.AddResponseHeaderMap(meta.Headers)
+	}
+	if len(meta.ResponseHeaders) > 0 {
+		rc.AddResponseHeaders(meta.ResponseHeaders)
+	}
+	if meta.StatusCode > 0 && meta.StatusCode != http.StatusOK {
+		rc.SetStatusCode(meta.StatusCode)
+	}
+	if meta.Redirect != nil {
+		rc.SetRedirect(meta.Redirect)
+	}
+	if meta.Exited {
+		rc.RecordEarlyExit(output)
+	} else if rc.CaptureOutput && output != "" {
+		rc.AppendOutput(output)
+	}
+}
+
 func (m *SandboxManager) doRemoteAction(ctx context.Context, tag string, args []any, excludeSlug string) string {
 	m.mu.RLock()
 	routes := m.hooksByTag[tag]
@@ -237,15 +283,15 @@ func (m *SandboxManager) doRemoteAction(ctx context.Context, tag string, args []
 		payload["value"] = nil
 		payload["args"] = args
 		var out struct {
-			OK       bool                    `json:"ok"`
-			Output   string                  `json:"output"`
-			Redirect *lifecycle.RedirectInfo `json:"redirect,omitempty"`
+			OK     bool   `json:"ok"`
+			Output string `json:"output"`
+			sandboxResponseMeta
 		}
-		_ = inst.call(ctx, payload, &out)
+		if err := inst.call(ctx, payload, &out); err != nil {
+			log.Printf("[gopress:sandbox] doRemoteAction(%s -> %s:%s) err: %v", tag, hr.moduleSlug, hr.callbackID, err)
+		}
 		cleanup()
-		if out.Redirect != nil {
-			lifecycle.RequestContextFrom(ctx).SetRedirect(out.Redirect)
-		}
+		applySandboxResponseMeta(ctx, out.sandboxResponseMeta, out.Output)
 		if out.OK && out.Output != "" {
 			buf.WriteString(out.Output)
 		}
@@ -267,20 +313,20 @@ func (m *SandboxManager) InvokeHook(ctx context.Context, hookName, callbackID st
 	defer cleanup()
 	payload["hook"] = hookName
 	payload["callback_id"] = callbackID
+	payload["is_action"] = value == nil
 	payload["value"] = value
 	payload["args"] = args
 	var out struct {
-		OK       bool                    `json:"ok"`
-		Value    any                     `json:"value"`
-		Redirect *lifecycle.RedirectInfo `json:"redirect,omitempty"`
-		Error    string                  `json:"error"`
+		OK     bool   `json:"ok"`
+		Value  any    `json:"value"`
+		Output string `json:"output"`
+		Error  string `json:"error"`
+		sandboxResponseMeta
 	}
 	if err := inst.call(ctx, payload, &out); err != nil {
 		return value, err
 	}
-	if out.Redirect != nil {
-		lifecycle.RequestContextFrom(ctx).SetRedirect(out.Redirect)
-	}
+	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, out.Output)
 	if !out.OK {
 		return value, fmt.Errorf("sandbox hook %s: %s", hookName, out.Error)
 	}
@@ -334,10 +380,12 @@ func (m *SandboxManager) RenderTemplate(ctx context.Context, req lifecycle.Templ
 		HTML  string `json:"html"`
 		Error string `json:"error"`
 		Stack string `json:"stack"`
+		sandboxResponseMeta
 	}
 	if err := inst.call(ctx, payload, &out); err != nil {
 		return "", err
 	}
+	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
 	if !out.OK {
 		return "", fmt.Errorf("theme sandbox %s (%s): %s\n%s", slug, req.TemplateRel, out.Error, out.Stack)
 	}
@@ -357,6 +405,8 @@ func (m *SandboxManager) InvokeShortcode(ctx context.Context, tag string, atts m
 	inst.mu.RUnlock()
 
 	payload := m.basePayload("invoke_shortcode")
+	cleanup := m.attachRequestContext(ctx, payload)
+	defer cleanup()
 	payload["tag"] = tag
 	payload["atts"] = atts
 	payload["inner"] = inner
@@ -367,10 +417,12 @@ func (m *SandboxManager) InvokeShortcode(ctx context.Context, tag string, atts m
 		OK    bool   `json:"ok"`
 		HTML  string `json:"html"`
 		Error string `json:"error"`
+		sandboxResponseMeta
 	}
 	if err := inst.call(ctx, payload, &out); err != nil {
 		return "", err
 	}
+	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
 	if !out.OK {
 		return "", fmt.Errorf("shortcode[%s] %s: %s", inst.Manifest.Slug, tag, out.Error)
 	}
@@ -385,18 +437,22 @@ func (m *SandboxManager) InvokeREST(ctx context.Context, callbackID string, req 
 		return &rest.Response{Status: 404, Data: map[string]any{"error": "sandbox rest handler not active"}}, nil
 	}
 	payload := m.basePayload("invoke_rest")
+	cleanup := m.attachRequestContext(ctx, payload)
+	defer cleanup()
 	payload["callback_id"] = callbackID
 	payload["request"] = req
 
 	var out struct {
-		OK     bool   `json:"ok"`
-		Status int    `json:"status"`
-		Data   any    `json:"data"`
-		Error  string `json:"error"`
+		OK     bool              `json:"ok"`
+		Status int               `json:"status"`
+		Data   any               `json:"data"`
+		Error  string            `json:"error"`
+		sandboxResponseMeta
 	}
 	if err := inst.call(ctx, payload, &out); err != nil {
 		return nil, err
 	}
+	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
 	if !out.OK {
 		return &rest.Response{Status: 500, Data: map[string]any{"error": out.Error}}, nil
 	}
@@ -404,7 +460,19 @@ func (m *SandboxManager) InvokeREST(ctx context.Context, callbackID string, req 
 	if st == 0 {
 		st = 200
 	}
-	return &rest.Response{Status: st, Data: out.Data}, nil
+	respHdrs := make(map[string]string)
+	var cookies []string
+	for k, v := range out.Headers {
+		respHdrs[k] = v
+	}
+	for _, h := range out.ResponseHeaders {
+		if strings.EqualFold(h.Name, "Set-Cookie") {
+			cookies = append(cookies, h.Value)
+		} else {
+			respHdrs[h.Name] = h.Value
+		}
+	}
+	return &rest.Response{Status: st, Headers: respHdrs, Cookies: cookies, Data: out.Data}, nil
 }
 
 // InvokeAdminNotices fans out admin_notices across all warm plugin sandboxes in parallel.

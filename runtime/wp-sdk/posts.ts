@@ -87,7 +87,18 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   ctx.defineFn("rewind_posts", () => { state.postIdx = -1; });
   ctx.defineFn("get_the_ID", () => state.currentPost?.ID ?? 0);
   ctx.defineFn("the_ID", () => ctx.echo(state.currentPost?.ID ?? 0));
-  ctx.defineFn("get_post_type", (p?: any) => (p?.post_type ?? state.currentPost?.post_type ?? "post"));
+  ctx.defineFn("get_post_type", (p?: any) => {
+    p = deref(p);
+    if (typeof p === "number" || (typeof p === "string" && /^\d+$/.test(p))) {
+      const id = phpInt(p);
+      if (id <= 0) return state.currentPost?.post_type ?? false;
+      if (state.currentPost && Number(state.currentPost.ID) === id) return state.currentPost.post_type ?? "post";
+      const row = bridge.callHost("get_post", { id });
+      return row ? (row.post_type ?? "post") : false;
+    }
+    if (p && typeof p === "object") return p.post_type ?? false;
+    return state.currentPost?.post_type ?? false;
+  });
   ctx.defineFn("get_the_title", (p?: any) => {
     const post = typeof p === "number" ? bridge.callHost("get_post", { id: p }) : (p || state.currentPost);
     const raw = post?.post_title ?? "";
@@ -357,60 +368,83 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   ctx.defineFn("get_category_link", (term: any) => ctx.callFn("get_term_link", [term, "category"]));
   ctx.defineFn("get_tag_link", (term: any) => ctx.callFn("get_term_link", [term, "post_tag"]));
 
-  // Post Types, Taxonomies & Queried Object Inspection
-  const builtinPostTypes: Record<string, any> = {
-    post: { name: "post", label: "Posts", public: true, publicly_queryable: true, hierarchical: false, has_archive: false, show_in_rest: true },
-    page: { name: "page", label: "Pages", public: true, publicly_queryable: false, hierarchical: true, has_archive: false, show_in_rest: true },
-    attachment: { name: "attachment", label: "Media", public: true, publicly_queryable: true, hierarchical: false, has_archive: false, show_in_rest: true },
+  // Post Types, Taxonomies & Queried Object Inspection (backed by live $wp_post_types & $wp_taxonomies globals)
+  const getPostTypesMap = (): PhpArray => {
+    let m = ctx.getGlobal("wp_post_types");
+    if (!(m instanceof PhpArray)) {
+      m = new PhpArray([
+        ["post", { name: "post", label: "Posts", public: true, publicly_queryable: true, hierarchical: false, has_archive: false, show_in_rest: true, _builtin: true }],
+        ["page", { name: "page", label: "Pages", public: true, publicly_queryable: false, hierarchical: true, has_archive: false, show_in_rest: true, _builtin: true }],
+        ["attachment", { name: "attachment", label: "Media", public: true, publicly_queryable: true, hierarchical: false, has_archive: false, show_in_rest: true, _builtin: true }],
+      ]);
+      ctx.setGlobal("wp_post_types", m);
+    }
+    return m;
   };
-  const builtinTaxos: Record<string, any> = {
-    category: { name: "category", label: "Categories", public: true, publicly_queryable: true, hierarchical: true, object_type: PhpArray.from(["post"]) },
-    post_tag: { name: "post_tag", label: "Tags", public: true, publicly_queryable: true, hierarchical: false, object_type: PhpArray.from(["post"]) },
+  const getTaxosMap = (): PhpArray => {
+    let m = ctx.getGlobal("wp_taxonomies");
+    if (!(m instanceof PhpArray)) {
+      m = new PhpArray([
+        ["category", { name: "category", label: "Categories", public: true, publicly_queryable: true, hierarchical: true, object_type: PhpArray.from(["post"]), _builtin: true }],
+        ["post_tag", { name: "post_tag", label: "Tags", public: true, publicly_queryable: true, hierarchical: false, object_type: PhpArray.from(["post"]), _builtin: true }],
+      ]);
+      ctx.setGlobal("wp_taxonomies", m);
+    }
+    return m;
   };
+  getPostTypesMap();
+  getTaxosMap();
   const builtinPostTypeSupports: Record<string, Set<string>> = {
     post: new Set(["title", "editor", "author", "thumbnail", "excerpt", "trackbacks", "custom-fields", "comments", "revisions", "post-formats"]),
     page: new Set(["title", "editor", "author", "thumbnail", "page-attributes", "custom-fields", "comments", "revisions"]),
     attachment: new Set(["title", "author", "comments"]),
   };
+  ctx.defineFn("add_post_type_support", (pt: string, feature: any) => {
+    const k = phpStr(pt);
+    if (!builtinPostTypeSupports[k]) builtinPostTypeSupports[k] = new Set();
+    const feats = feature instanceof PhpArray ? feature.values().map(phpStr) : [phpStr(feature)];
+    for (const f of feats) builtinPostTypeSupports[k].add(f);
+  });
   ctx.defineFn("post_type_supports", (pt: string, feature: string) =>
     Boolean(builtinPostTypeSupports[phpStr(pt)]?.has(phpStr(feature)))
   );
-  ctx.defineFn("post_type_exists", (pt: string) => Boolean(builtinPostTypes[phpStr(pt)]));
-  ctx.defineFn("get_post_type_object", (pt: string) => builtinPostTypes[phpStr(pt)] ?? null);
+  ctx.defineFn("post_type_exists", (pt: string) => getPostTypesMap().has(phpStr(pt)));
+  ctx.defineFn("get_post_type_object", (pt: string) => getPostTypesMap().get(phpStr(pt)) ?? null);
   ctx.defineFn("get_post_types", (args?: any, output = "names") => {
     const out = new PhpArray();
     const filter = args instanceof PhpArray ? args.toPlain() : (args || {});
-    for (const [k, obj] of Object.entries(builtinPostTypes)) {
-      if (filter.public !== undefined && Boolean(obj.public) !== Boolean(filter.public)) continue;
-      if (filter.publicly_queryable !== undefined && Boolean(obj.publicly_queryable) !== Boolean(filter.publicly_queryable)) continue;
+    for (const [k, obj] of getPostTypesMap().entries()) {
+      if (filter.public !== undefined && Boolean(obj?.public) !== Boolean(filter.public)) continue;
+      if (filter.publicly_queryable !== undefined && Boolean(obj?.publicly_queryable) !== Boolean(filter.publicly_queryable)) continue;
       out.set(k, phpStr(output) === "objects" ? obj : k);
     }
     return out;
   });
-  ctx.defineFn("is_post_type_hierarchical", (pt: string) => Boolean(builtinPostTypes[phpStr(pt)]?.hierarchical));
+  ctx.defineFn("is_post_type_hierarchical", (pt: string) => Boolean(getPostTypesMap().get(phpStr(pt))?.hierarchical));
   ctx.defineFn("is_post_type_viewable", (pt: any) => {
     const name = typeof pt === "object" ? phpStr(pt?.name) : phpStr(pt);
-    const obj = builtinPostTypes[name];
+    const obj = getPostTypesMap().get(name);
     return Boolean(obj && (obj.publicly_queryable || (obj._builtin !== false && obj.public)));
   });
-  ctx.defineFn("taxonomy_exists", (tx: string) => Boolean(builtinTaxos[phpStr(tx)]));
-  ctx.defineFn("get_taxonomy", (tx: string) => builtinTaxos[phpStr(tx)] ?? false);
+  ctx.defineFn("taxonomy_exists", (tx: string) => getTaxosMap().has(phpStr(tx)));
+  ctx.defineFn("get_taxonomy", (tx: string) => getTaxosMap().get(phpStr(tx)) ?? false);
   ctx.defineFn("get_taxonomies", (_args?: any, output = "names") => {
     const out = new PhpArray();
-    for (const [k, obj] of Object.entries(builtinTaxos)) out.set(k, phpStr(output) === "objects" ? obj : k);
+    for (const [k, obj] of getTaxosMap().entries()) out.set(k, phpStr(output) === "objects" ? obj : k);
     return out;
   });
   ctx.defineFn("get_object_taxonomies", (pt: any, output = "names") => {
     const name = typeof pt === "object" ? phpStr(pt?.post_type) : phpStr(pt);
     const out = new PhpArray();
-    if (name === "post") {
-      for (const [k, obj] of Object.entries(builtinTaxos)) out.set(k, phpStr(output) === "objects" ? obj : k);
+    for (const [k, obj] of getTaxosMap().entries()) {
+      const types = obj?.object_type instanceof PhpArray ? obj.object_type.values().map(phpStr) : Array.isArray(obj?.object_type) ? obj.object_type.map(phpStr) : [];
+      if (types.includes(name)) out.set(k, phpStr(output) === "objects" ? obj : k);
     }
     return out;
   });
   ctx.defineFn("is_taxonomy_viewable", (tx: any) => {
     const name = typeof tx === "object" ? phpStr(tx?.name) : phpStr(tx);
-    return Boolean(builtinTaxos[name]?.publicly_queryable);
+    return Boolean(getTaxosMap().get(name)?.publicly_queryable);
   });
   ctx.defineFn("get_queried_object", () => {
     if (state.query?.IsSingle || state.query?.IsPage || state.query?.IsSingular) return wrapPost(state.currentPost);
@@ -466,8 +500,6 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   // Conditional & Environment Tags
   ctx.defineFn("is_multisite", () => false);
   ctx.defineFn("is_ssl", () => bridge.cfg.siteUrl.startsWith("https://"));
-  ctx.defineFn("wp_doing_cron", () => false);
-  ctx.defineFn("wp_doing_ajax", () => false);
   ctx.defineFn("is_customize_preview", () => false);
   ctx.defineFn("has_custom_logo", () => false);
   ctx.defineFn("the_custom_logo", () => {});

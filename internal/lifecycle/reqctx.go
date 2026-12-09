@@ -2,7 +2,9 @@ package lifecycle
 
 import (
 	"context"
+	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -17,20 +19,32 @@ type RedirectInfo struct {
 	Headers  map[string]string `json:"headers,omitempty"`
 }
 
+// ResponseHeader represents a single HTTP response header (preserving multi-value headers like Set-Cookie).
+type ResponseHeader struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
 // RequestContext carries live per-request WordPress state across Go hooks and isolated SliceVM sandboxes.
 type RequestContext struct {
-	ID         string
-	Method     string
-	URL        string
-	Headers    map[string]string
-	Cookies    map[string]string
-	GetParams  map[string]string
-	PostParams map[string]string
-	User       *auth.User
+	ID            string
+	Method        string
+	URL           string
+	Headers       map[string]string
+	Cookies       map[string]string
+	GetParams     map[string]string
+	PostParams    map[string]string
+	User          *auth.User
+	IsAjax        bool
+	CaptureOutput bool
 
-	mu       sync.RWMutex
-	query    *query.WPQuery
-	redirect *RedirectInfo
+	mu              sync.RWMutex
+	query           *query.WPQuery
+	redirect        *RedirectInfo
+	responseHeaders []ResponseHeader
+	statusCode      int
+	earlyExit       bool
+	capturedOutput  strings.Builder
 }
 
 var nextReqID atomic.Uint64
@@ -80,6 +94,114 @@ func (rc *RequestContext) Redirect() *RedirectInfo {
 	rc.mu.RLock()
 	defer rc.mu.RUnlock()
 	return rc.redirect
+}
+
+// AddResponseHeaders appends HTTP response headers (including multiple Set-Cookie headers) emitted by sandboxes.
+func (rc *RequestContext) AddResponseHeaders(hdrs []ResponseHeader) {
+	if rc == nil || len(hdrs) == 0 {
+		return
+	}
+	rc.mu.Lock()
+	for _, h := range hdrs {
+		if h.Name != "" {
+			rc.responseHeaders = append(rc.responseHeaders, h)
+		}
+	}
+	rc.mu.Unlock()
+}
+
+// AddResponseHeaderMap merges single-value headers (e.g. bridge.pendingHeaders).
+func (rc *RequestContext) AddResponseHeaderMap(hdrs map[string]string) {
+	if rc == nil || len(hdrs) == 0 {
+		return
+	}
+	rc.mu.Lock()
+	for k, v := range hdrs {
+		if k != "" && v != "" {
+			rc.responseHeaders = append(rc.responseHeaders, ResponseHeader{Name: k, Value: v})
+		}
+	}
+	rc.mu.Unlock()
+}
+
+// FlushHeaders writes all accumulated sandbox response headers (Set-Cookie via Add, others via Set) onto w.
+func (rc *RequestContext) FlushHeaders(w http.ResponseWriter) {
+	if rc == nil || w == nil {
+		return
+	}
+	rc.mu.RLock()
+	hdrs := make([]ResponseHeader, len(rc.responseHeaders))
+	copy(hdrs, rc.responseHeaders)
+	rc.mu.RUnlock()
+	for _, h := range hdrs {
+		if strings.EqualFold(h.Name, "Set-Cookie") {
+			w.Header().Add("Set-Cookie", h.Value)
+		} else {
+			w.Header().Set(h.Name, h.Value)
+		}
+	}
+}
+
+func (rc *RequestContext) SetStatusCode(code int) {
+	if rc == nil || code <= 0 {
+		return
+	}
+	rc.mu.Lock()
+	if code != http.StatusOK || rc.statusCode == 0 {
+		rc.statusCode = code
+	}
+	rc.mu.Unlock()
+}
+
+func (rc *RequestContext) StatusCode() int {
+	if rc == nil {
+		return http.StatusOK
+	}
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	if rc.statusCode <= 0 {
+		return http.StatusOK
+	}
+	return rc.statusCode
+}
+
+func (rc *RequestContext) AppendOutput(out string) {
+	if rc == nil || out == "" {
+		return
+	}
+	rc.mu.Lock()
+	rc.capturedOutput.WriteString(out)
+	rc.mu.Unlock()
+}
+
+func (rc *RequestContext) RecordEarlyExit(out string) {
+	if rc == nil {
+		return
+	}
+	rc.mu.Lock()
+	if out != "" {
+		rc.capturedOutput.WriteString(out)
+	}
+	rc.earlyExit = true
+	rc.mu.Unlock()
+}
+
+func (rc *RequestContext) EarlyExit() (bool, string) {
+	if rc == nil {
+		return false, ""
+	}
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	return rc.earlyExit, rc.capturedOutput.String()
+}
+
+func (rc *RequestContext) CapturedOutput() string {
+	if rc == nil {
+		return ""
+	}
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	return rc.capturedOutput.String()
 }
 
 type reqCtxKey struct{}

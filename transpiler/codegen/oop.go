@@ -36,8 +36,7 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 	}
 	var propNames []string
 	var propMetaParts []string
-	var propInits []string
-	var subPropDefaults []propDefault
+	var propDefaults []propDefault
 	var staticProps []string
 	var constDefs []string
 	var traitUses []string
@@ -63,12 +62,10 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 				}
 				if isStatic {
 					staticProps = append(staticProps, fmt.Sprintf("  static %s: any = %s;", safePropIdent(pname), defExpr))
-				} else if parentName != "" {
-					// Subclass fields in JS run AFTER super() and would overwrite properties set by parent::__construct()!
-					// Defer initialization into constructor guarded by !hasOwnProperty to preserve PHP inheritance semantics.
-					subPropDefaults = append(subPropDefaults, propDefault{name: pname, expr: defExpr})
 				} else {
-					propInits = append(propInits, fmt.Sprintf("  %s: any = %s;", safePropIdent(pname), defExpr))
+					// All instance property defaults are applied in __php_init_props() parent-first,
+					// child-last so subclass defaults override parent defaults before __construct() runs!
+					propDefaults = append(propDefaults, propDefault{name: pname, expr: defExpr})
 				}
 			}
 		case "Stmt_ClassConst":
@@ -139,15 +136,17 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 	for _, sp := range staticProps {
 		e.buf.WriteString(strings.Repeat("  ", e.indent-1) + sp + "\n")
 	}
-	for _, pi := range propInits {
-		e.buf.WriteString(strings.Repeat("  ", e.indent-1) + pi + "\n")
-	}
 
-	var subInitBuf strings.Builder
-	for _, spd := range subPropDefaults {
-		fmt.Fprintf(&subInitBuf, "      if (!Object.prototype.hasOwnProperty.call(this, %s)) { this[%s] = %s; }\n", jsStr(spd.name), jsStr(spd.name), spd.expr)
+	// PHP exact property default inheritance: parent defaults run first, subclass overrides them unconditionally,
+	// BEFORE the leaf class's __construct() runs!
+	e.line("__php_init_props(): void {")
+	if parentName != "" {
+		e.line("  super[\"__php_init_props\"]?.();")
 	}
-	subInitCode := subInitBuf.String()
+	for _, pd := range propDefaults {
+		e.line("  this[%s] = %s;", jsStr(pd.name), pd.expr)
+	}
+	e.line("}")
 
 	hasCtor := false
 	type methodByRef struct {
@@ -161,19 +160,27 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 		if strings.EqualFold(mName, "__construct") {
 			hasCtor = true
 		}
-		if idxs := e.emitClassMethod(m, fullName, parentName, subInitCode); len(idxs) > 0 {
+		if idxs := e.emitClassMethod(m, fullName, parentName); len(idxs) > 0 {
 			isStatic := (asInt(m["flags"]) & 8) != 0
 			methodRefs = append(methodRefs, methodByRef{name: mName, isStatic: isStatic, idxs: idxs})
 		}
 	}
-	if !hasCtor && parentName != "" {
-		e.line("constructor(...__args: any[]) {")
-		e.line("  super(...__args);")
-		if subInitCode != "" {
-			e.buf.WriteString(subInitCode)
+	// Exact PHP constructor dispatch: ONLY the instantiated leaf class (`new.target === jsCls`) runs
+	// __php_init_props() and __m___construct(...__args) once! Parent constructors never auto-run unless
+	// explicitly called via parent::__construct().
+	e.line("constructor(...__args: any[]) {")
+	if parentName != "" {
+		if hasCtor {
+			e.line("  super();")
+		} else {
+			e.line("  super(...__args);")
 		}
-		e.line("}")
 	}
+	e.line("  if (new.target === %s) {", jsCls)
+	e.line("    this.__php_init_props();")
+	e.line("    if (typeof (this as any).__m___construct === \"function\") { (this as any).__m___construct(...__args); }")
+	e.line("  }")
+	e.line("}")
 	// Index signature helper so dynamic PHP properties ($this->foo = 1) satisfy strict TS
 	e.line("[key: string]: any;")
 
@@ -203,7 +210,7 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 	}
 }
 
-func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName, subInitCode string) []int {
+func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName string) []int {
 	mName := extractName(m["name"])
 	if mName == "" {
 		return nil
@@ -235,19 +242,6 @@ func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName, subIn
 
 	isCtor := strings.EqualFold(mName, "__construct")
 	if isCtor {
-		e.line("constructor(%s) {", paramsSig)
-		if parentName != "" {
-			e.line("  super();")
-			if subInitCode != "" {
-				e.buf.WriteString(subInitCode)
-			}
-		}
-		e.line("  const __this = this;")
-		e.buf.WriteString(paramSetup)
-		e.buf.WriteString(hoisted.String())
-		e.buf.WriteString(body)
-		e.line("}")
-		// Also expose __m___construct so parent::__construct() works cleanly
 		e.line("\"__m___construct\"(%s): any {", paramsSig)
 		e.line("  const __this = this;")
 		e.buf.WriteString(paramSetup)

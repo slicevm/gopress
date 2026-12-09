@@ -34,6 +34,7 @@ type Request struct {
 type Response struct {
 	Status  int               `json:"status"`
 	Headers map[string]string `json:"headers,omitempty"`
+	Cookies []string          `json:"cookies,omitempty"`
 	Data    any               `json:"data"`
 }
 
@@ -154,6 +155,11 @@ func (s *Server) ServeREST(ctx context.Context, restRoute string, w http.Respons
 		status := resp.Status
 		if status == 0 {
 			status = http.StatusOK
+		}
+		for _, c := range resp.Cookies {
+			if c != "" {
+				w.Header().Add("Set-Cookie", c)
+			}
 		}
 		s.writeJSON(w, status, resp.Headers, resp.Data)
 		return

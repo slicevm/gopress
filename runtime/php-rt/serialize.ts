@@ -43,50 +43,67 @@ function bytesToUtf8(bytes: Uint8Array, start: number, end: number): string {
 
 /** Serialize any PHP value (null, bool, int, float, string, PhpArray, object) into PHP serialization wire format. */
 export function phpSerialize(val: any): string {
-  const v = deref(val);
-  if (v === null || v === undefined) return "N;";
-  if (typeof v === "boolean") return v ? "b:1;" : "b:0;";
-  if (typeof v === "number") {
-    if (Number.isNaN(v)) return "d:NAN;";
-    if (!Number.isFinite(v)) return v > 0 ? "d:INF;" : "d:-INF;";
-    if (Number.isInteger(v) && v >= -9007199254740991 && v <= 9007199254740991) {
-      return `i:${v};`;
+  const seen = new Map<any, number>();
+  let refCounter = 0;
+
+  const ser = (raw: any, depth: number): string => {
+    const v = deref(raw);
+    if (depth > 32) return "N;";
+    refCounter++;
+    if (v === null || v === undefined) return "N;";
+    if (typeof v === "boolean") return v ? "b:1;" : "b:0;";
+    if (typeof v === "number") {
+      if (Number.isNaN(v)) return "d:NAN;";
+      if (!Number.isFinite(v)) return v > 0 ? "d:INF;" : "d:-INF;";
+      if (Number.isInteger(v) && v >= -9007199254740991 && v <= 9007199254740991) {
+        return `i:${v};`;
+      }
+      return `d:${v};`;
     }
-    return `d:${v};`;
-  }
-  if (typeof v === "string") {
-    return `s:${utf8ByteLength(v)}:"${v}";`;
-  }
-  if (v instanceof PhpArray) {
-    const entries = v.entries();
-    let body = "";
-    for (const [k, item] of entries) {
-      const keySer = typeof k === "number" || /^-?(0|[1-9]\d*)$/.test(String(k))
-        ? `i:${Number(k)};`
-        : `s:${utf8ByteLength(String(k))}:"${String(k)}";`;
-      body += keySer + phpSerialize(item);
+    if (typeof v === "string") {
+      return `s:${utf8ByteLength(v)}:"${v}";`;
     }
-    return `a:${entries.length}:{${body}}`;
-  }
-  if (Array.isArray(v)) {
-    let body = "";
-    for (let i = 0; i < v.length; i++) {
-      body += `i:${i};${phpSerialize(v[i])}`;
+    if (v instanceof PhpArray) {
+      const entries = v.entries();
+      let body = "";
+      for (const [k, item] of entries) {
+        const keySer = typeof k === "number" || /^-?(0|[1-9]\d*)$/.test(String(k))
+          ? `i:${Number(k)};`
+          : `s:${utf8ByteLength(String(k))}:"${String(k)}";`;
+        body += keySer + ser(item, depth + 1);
+      }
+      return `a:${entries.length}:{${body}}`;
     }
-    return `a:${v.length}:{${body}}`;
-  }
-  if (typeof v === "object") {
-    const ctorName = (v.constructor && v.constructor.name && v.constructor.name !== "Object")
-      ? v.constructor.name
-      : "stdClass";
-    const keys = Object.keys(v).filter((k) => !k.startsWith("__php_"));
-    let body = "";
-    for (const k of keys) {
-      body += `s:${utf8ByteLength(k)}:"${k}";${phpSerialize(v[k])}`;
+    if (Array.isArray(v)) {
+      let body = "";
+      for (let i = 0; i < v.length; i++) {
+        body += `i:${i};${ser(v[i], depth + 1)}`;
+      }
+      return `a:${v.length}:{${body}}`;
     }
-    return `O:${utf8ByteLength(ctorName)}:"${ctorName}":${keys.length}:{${body}}`;
-  }
-  return "N;";
+    if (typeof v === "object") {
+      const prevId = seen.get(v);
+      if (prevId !== undefined) return `r:${prevId};`;
+      seen.set(v, refCounter);
+      const ctorName = (v.constructor?.__php_meta?.n)
+        || (v.constructor && v.constructor.name && v.constructor.name !== "Object" ? v.constructor.name : "stdClass");
+      let keys: string[];
+      if (typeof v.__m___sleep === "function") {
+        const sleepRes = v.__m___sleep();
+        keys = sleepRes instanceof PhpArray ? sleepRes.values().map(String) : Object.keys(v).filter((k) => !k.startsWith("__php_"));
+      } else {
+        keys = Object.keys(v).filter((k) => !k.startsWith("__php_"));
+      }
+      let body = "";
+      for (const k of keys) {
+        body += `s:${utf8ByteLength(k)}:"${k}";${ser(v[k], depth + 1)}`;
+      }
+      return `O:${utf8ByteLength(ctorName)}:"${ctorName}":${keys.length}:{${body}}`;
+    }
+    return "N;";
+  };
+
+  return ser(val, 0);
 }
 
 export interface UnserializeOptions {

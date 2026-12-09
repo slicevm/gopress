@@ -956,3 +956,122 @@ console.log(ctx.flushRootOutput());
 		}
 	}
 }
+
+func TestWpdbPrepareCookiesRestAndObjectCacheInSliceVM(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+global $wpdb;
+
+// 1. $wpdb->prepare() returns a real SQL string supporting %s, %d, %f, %i, %%, quoted '%s', and concatenation
+$sql = $wpdb->prepare("SELECT * FROM %i WHERE slug = '%s' AND price > %f AND qty = %d AND note LIKE '%%promo%%'", "wp_products", "o'reilly", 19.95, 3);
+$sql .= " LIMIT 5";
+
+// 2. Real Set-Cookie (both positional and PHP 7.3+ options array) & header() / headers_list()
+setcookie("wp_guest_cart", "abc|123", [
+    "expires" => 1893456000,
+    "path" => "/",
+    "httponly" => true,
+    "samesite" => "Lax",
+]);
+header("X-Store-Cache: MISS");
+header("X-Store-Cache: HIT", true);
+$hdrs = headers_list();
+
+// 3. Real WP_REST_Request (ArrayAccess + params + json body + headers) & WP_REST_Response
+$req = new WP_REST_Request("POST", "/wc/store/v1/cart/add-item");
+$req->set_body('{"id":42,"quantity":2}');
+$req->set_header("X-WC-Store-API-Nonce", "tok_999");
+$resp = rest_ensure_response(["added" => $req["id"], "qty" => $req->get_param("quantity")]);
+$resp->set_status(201);
+$resp->header("X-Cart-Hash", "hash_xyz");
+
+// 4. Virtual core admin include (wp-admin/includes/upgrade.php)
+$incOk = require_once ABSPATH . "wp-admin/includes/upgrade.php";
+
+echo json_encode([
+    "is_str" => is_string($sql),
+    "sql" => $sql,
+    "hdrs" => $hdrs,
+    "req_is_aa" => ($req instanceof ArrayAccess),
+    "req_id" => $req["id"],
+    "req_nonce" => $req->get_header("x-wc-store-api-nonce"),
+    "resp_status" => $resp->get_status(),
+    "resp_data" => $resp->get_data(),
+    "inc_ok" => $incOk,
+    "doing_ajax" => wp_doing_ajax(),
+    "cache_supports" => wp_cache_supports("get_multiple"),
+]);
+`
+
+	astFile, err := parser.ParseSource(ctx, "phaseb.php", phpCode)
+	if err != nil {
+		t.Fatalf("parse php: %v", err)
+	}
+	tmpDir := t.TempDir()
+	for _, sub := range []string{"php-rt", "wp-sdk"} {
+		srcDir := filepath.Join(repoRoot, "runtime", sub)
+		entries, _ := os.ReadDir(srcDir)
+		_ = os.MkdirAll(filepath.Join(tmpDir, sub), 0o755)
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+				data, _ := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+				_ = os.WriteFile(filepath.Join(tmpDir, sub, ent.Name()), data, 0o644)
+			}
+		}
+	}
+	tsCode, _ := EmitFile(*astFile, "phaseb.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "phaseb.ts"), []byte(tsCode), 0o644)
+
+	runner := `
+import { PhpContext } from "./php-rt/context.ts";
+import { HostBridge } from "./wp-sdk/bridge.ts";
+import { installWordPressAPI } from "./wp-sdk/wp_api.ts";
+import { register } from "./phaseb.ts";
+const ctx = new PhpContext();
+ctx.constants.set("DOING_AJAX", true);
+const bridge = new HostBridge({ rpcUrl: "", token: "", homeUrl: "http://localhost:8080", siteUrl: "http://localhost:8080", themeSlug: "" });
+const state = { query: null, posts: [], postIdx: -1, currentPost: null, user: null, themeSlug: "", parentThemeSlug: "", isAdmin: false };
+installWordPressAPI(ctx, bridge, state);
+register(ctx);
+ctx.requireFile("phaseb.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "run.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s", err, string(outBytes))
+	}
+	gotStr := strings.TrimSpace(string(outBytes))
+	for _, want := range []string{
+		`"is_str":true`,
+		"SELECT * FROM `wp_products` WHERE slug = 'o\\\\'reilly' AND price > 19.95 AND qty = 3 AND note LIKE '%promo%' LIMIT 5",
+		`Set-Cookie: wp_guest_cart=abc%7C123;`,
+		`HttpOnly; SameSite=Lax`,
+		`X-Store-Cache: HIT`,
+		`"req_is_aa":true`,
+		`"req_id":42`,
+		`"req_nonce":"tok_999"`,
+		`"resp_status":201`,
+		`"inc_ok":1`,
+		`"doing_ajax":true`,
+		`"cache_supports":true`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing %s in output:\n%s", want, gotStr)
+		}
+	}
+}

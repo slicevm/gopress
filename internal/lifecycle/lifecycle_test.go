@@ -119,4 +119,42 @@ func TestFullWordPressExecutionLifecycle(t *testing.T) {
 			t.Errorf("FSE output missing %q:\n%s", must, fseOut)
 		}
 	}
+
+	// 6. Verify admin-ajax.php action output + Set-Cookie + status code propagation
+	eng.BaseHooks.AddAction("wp_ajax_nopriv_ping_cart", "test:ajax", 10, func(actCtx context.Context, _ ...any) error {
+		rc := RequestContextFrom(actCtx)
+		rc.AddResponseHeaders([]ResponseHeader{
+			{Name: "Content-Type", Value: "application/json; charset=UTF-8"},
+			{Name: "Set-Cookie", Value: "gp_cart=abc123; Path=/; HttpOnly"},
+			{Name: "Set-Cookie", Value: "gp_items=2; Path=/"},
+		})
+		rc.AppendOutput(`{"ok":true,"items":2}`)
+		return nil
+	})
+	ajaxReq := httptest.NewRequest(http.MethodPost, "/wp-admin/admin-ajax.php", strings.NewReader("action=ping_cart"))
+	ajaxReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	wAjax := httptest.NewRecorder()
+	eng.ServeHTTP(wAjax, ajaxReq)
+	if wAjax.Code != http.StatusOK || !strings.Contains(wAjax.Body.String(), `"items":2`) {
+		t.Fatalf("admin-ajax failed: status=%d body=%s", wAjax.Code, wAjax.Body.String())
+	}
+	if len(wAjax.Result().Cookies()) != 2 {
+		t.Fatalf("expected 2 Set-Cookie headers preserved on admin-ajax, got %d", len(wAjax.Result().Cookies()))
+	}
+
+	// 7. Verify template_redirect early-exit (e.g. /?wc-ajax= or JSON endpoint calling exit)
+	eng.BaseHooks.AddAction("template_redirect", "test:early_ajax", 10, func(actCtx context.Context, _ ...any) error {
+		rc := RequestContextFrom(actCtx)
+		if rc.GetParams["custom_ajax"] == "1" {
+			rc.AddResponseHeaders([]ResponseHeader{{Name: "Content-Type", Value: "application/json"}})
+			rc.SetStatusCode(http.StatusCreated)
+			rc.RecordEarlyExit(`{"early":true}`)
+		}
+		return nil
+	})
+	wEarly := httptest.NewRecorder()
+	eng.ServeHTTP(wEarly, httptest.NewRequest(http.MethodGet, "/?custom_ajax=1", nil))
+	if wEarly.Code != http.StatusCreated || wEarly.Body.String() != `{"early":true}` {
+		t.Fatalf("expected early exit 201 JSON, got status=%d body=%s", wEarly.Code, wEarly.Body.String())
+	}
 }

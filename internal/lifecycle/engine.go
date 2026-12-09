@@ -427,21 +427,32 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build live RequestContext so every isolated plugin/theme sandbox sees the real URL, query, headers, cookies, and redirect channel.
+	// Build live RequestContext so every isolated plugin/theme sandbox sees the real URL, query, POST, headers, cookies, and redirect channel.
 	rc := NewRequestContext(r.Method, r.URL.RequestURI())
+	defer e.WPDB.RollbackTxScope(rc.ID)
 	rc.Headers = flattenHeaders(r)
 	rc.Cookies = flattenCookies(r)
 	rc.GetParams = flattenQuery(r)
+	if (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) &&
+		!strings.HasPrefix(r.URL.Path, "/wp-json/") &&
+		strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/x-www-form-urlencoded") {
+		_ = r.ParseForm()
+		rc.PostParams = flattenPostForm(r)
+	}
 	rc.User = curUser
 	ctx = WithRequestContext(ctx, rc)
 
 	// Stage 1: Parse Request & Route (WP::parse_request + WP_Rewrite)
 	match := e.Rewrite.ParseRequest(r.URL.Path, r.URL.Query())
+	if match.Kind == "ajax" {
+		rc.IsAjax = true
+	}
 
 	// Stage 2: Request Init hooks (run on frontend/feed requests so redirect/routing plugins execute per-request)
 	if match.Kind == "front" || match.Kind == "feed" {
 		_ = reqHooks.DoAction(ctx, "init")
 		if redir := rc.Redirect(); redir != nil {
+			rc.FlushHeaders(w)
 			writeRedirectResponse(w, redir)
 			e.recordRequestTrace(RequestTrace{
 				Timestamp:  start,
@@ -452,6 +463,15 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
 				Hooks:      reqHooks.Traces(),
 			})
+			return
+		}
+		if exited, out := rc.EarlyExit(); exited {
+			rc.FlushHeaders(w)
+			if w.Header().Get("Content-Type") == "" {
+				w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+			}
+			w.WriteHeader(rc.StatusCode())
+			_, _ = w.Write([]byte(out))
 			return
 		}
 	}
@@ -467,6 +487,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "rest":
 		_ = reqHooks.DoAction(ctx, "rest_api_init", e.REST)
 		e.REST.ServeREST(ctx, match.RestRoute, statusCapture, r, curUser)
+		rc.FlushHeaders(statusCapture)
 
 	case "login":
 		e.handleLogin(ctx, statusCapture, r)
@@ -500,10 +521,21 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Stage 4: Template Resolution (template_redirect -> template_include)
 		_ = reqHooks.DoAction(ctx, "template_redirect")
 		if redir := rc.Redirect(); redir != nil {
+			rc.FlushHeaders(statusCapture)
 			writeRedirectResponse(statusCapture, redir)
 			break
 		}
+		if exited, out := rc.EarlyExit(); exited {
+			rc.FlushHeaders(statusCapture)
+			if statusCapture.Header().Get("Content-Type") == "" {
+				statusCapture.Header().Set("Content-Type", "text/html; charset=UTF-8")
+			}
+			statusCapture.WriteHeader(rc.StatusCode())
+			_, _ = statusCapture.Write([]byte(security.RedactSecrets(out, e.Cfg.SecretList())))
+			break
+		}
 		if wpq.Is404 {
+			rc.FlushHeaders(statusCapture)
 			statusCapture.WriteHeader(http.StatusNotFound)
 		}
 
@@ -531,7 +563,13 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// Security DLP: redact any secret keys/salts before sending response bytes
 		htmlOut = security.RedactSecrets(htmlOut, e.Cfg.SecretList())
-		statusCapture.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		rc.FlushHeaders(statusCapture)
+		if statusCapture.Header().Get("Content-Type") == "" {
+			statusCapture.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		}
+		if st := rc.StatusCode(); st != http.StatusOK && !wpq.Is404 {
+			statusCapture.WriteHeader(st)
+		}
 		_, _ = statusCapture.Write([]byte(htmlOut))
 	}
 
