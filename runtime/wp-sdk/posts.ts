@@ -8,14 +8,18 @@ import { formatPostPermalinkJS, formatTermLinkJS } from "./rewrite.ts";
 import { RequestState, WP_Post, WP_Term, escHtml, escUrl, normalizeQueryArgsForHost, wrapPost, wrapTerm } from "./types.ts";
 
 export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: RequestState): void {
-  // General WP_Query class backed by GoPress Core's get_posts RPC
+  // General WP_Query class backed by GoPress Core's wp_query RPC
   class WP_Query_RT {
-    posts: WP_Post[] = [];
+    static __php_meta = { n: "WP_Query", p: "", i: [], f: 0, file: "", m: {}, pr: {} };
+    posts: PhpArray = new PhpArray();
     post_count = 0;
     found_posts = 0;
+    max_num_pages = 0;
     current_post = -1;
     post: WP_Post | null = null;
     query_vars: PhpArray = new PhpArray();
+    queried_object: any = null;
+    queried_object_id = 0;
     [key: string]: any;
 
     constructor(args?: any) {
@@ -24,50 +28,92 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     query(args: any): PhpArray {
       const plain = args instanceof PhpArray ? args.toPlain() : (args || {});
       this.query_vars = PhpArray.from(plain);
-      const rows = bridge.callHost("get_posts", normalizeQueryArgsForHost(plain)) ?? [];
-      const arr = Array.isArray(rows) ? rows : [];
+      const normArgs = normalizeQueryArgsForHost(plain);
+      const res = bridge.callHost("wp_query", normArgs);
+      let arr: any[] = [];
+      let foundPosts = 0;
+      let maxNumPages = 1;
+      if (res && typeof res === "object" && !Array.isArray(res) && Array.isArray(res.posts)) {
+        arr = res.posts;
+        foundPosts = phpInt(res.found_posts ?? arr.length);
+        maxNumPages = phpInt(res.max_num_pages ?? 1);
+      } else {
+        const fallback = bridge.callHost("get_posts", normArgs) ?? [];
+        arr = Array.isArray(fallback) ? fallback : [];
+        foundPosts = arr.length;
+        maxNumPages = arr.length > 0 ? 1 : 0;
+      }
       const fields = phpStr(plain.fields || "");
       if (fields === "ids") {
-        const ids = arr.map((r: any) => phpInt(r.ID ?? r));
-        this.posts = ids as any;
+        const ids = PhpArray.from(arr.map((r: any) => phpInt(r.ID ?? r)));
+        this.posts = ids;
         this.post_count = ids.length;
-        this.found_posts = ids.length;
+        this.found_posts = foundPosts;
+        this.max_num_pages = maxNumPages;
         this.current_post = -1;
-        return PhpArray.from(ids);
+        this.post = null;
+        return ids;
       }
       if (fields === "id=>parent") {
         const out = new PhpArray();
         for (const r of arr) out.set(phpInt(r.ID), phpInt(r.post_parent));
-        this.posts = out as any;
+        this.posts = out;
         this.post_count = out.length;
-        this.found_posts = out.length;
+        this.found_posts = foundPosts;
+        this.max_num_pages = maxNumPages;
         this.current_post = -1;
+        this.post = null;
         return out;
       }
-      this.posts = arr.map((r: any) => new WP_Post(r));
-      this.post_count = this.posts.length;
-      this.found_posts = this.posts.length;
+      const wrapped = PhpArray.from(arr.map((r: any) => new WP_Post(r)));
+      this.posts = wrapped;
+      this.post_count = wrapped.length;
+      this.found_posts = foundPosts;
+      this.max_num_pages = maxNumPages;
       this.current_post = -1;
-      this.post = this.posts[0] ?? null;
-      return PhpArray.from(this.posts);
+      this.post = (wrapped.get(0) as WP_Post) ?? null;
+      return wrapped;
     }
     get_posts(): PhpArray {
-      return PhpArray.from(this.posts);
+      return this.posts;
     }
     have_posts(): boolean {
-      return this.current_post + 1 < this.posts.length;
+      return this.current_post + 1 < this.post_count;
     }
     the_post(): WP_Post | null {
-      if (this.current_post + 1 < this.posts.length) {
+      if (this.current_post + 1 < this.post_count) {
         this.current_post++;
-        this.post = this.posts[this.current_post];
+        this.post = this.posts.get(this.current_post) ?? null;
+        if (this.post) {
+          state.currentPost = this.post;
+          ctx.setGlobal("post", this.post);
+          ctx.callFn("do_action", ["the_post", this.post, this]);
+        }
         return this.post;
       }
       return null;
     }
+    rewind_posts(): void {
+      this.current_post = -1;
+      this.post = this.posts.get(0) ?? null;
+    }
     get(k: string, def: any = ""): any {
       return this.query_vars.has(k) ? this.query_vars.get(k) : def;
     }
+    set(k: string, v: any): void {
+      this.query_vars.set(k, v);
+    }
+    is_main_query(): boolean { return false; }
+    is_singular(): boolean { return false; }
+    is_single(): boolean { return false; }
+    is_page(): boolean { return false; }
+    is_archive(): boolean { return false; }
+    is_post_type_archive(): boolean { return false; }
+    is_tax(): boolean { return false; }
+    is_search(): boolean { return Boolean(this.get("s")); }
+    is_404(): boolean { return false; }
+    get_queried_object(): any { return this.queried_object; }
+    get_queried_object_id(): number { return this.queried_object_id; }
   }
   ctx.defineClass("WP_Query", WP_Query_RT);
   ctx.defineClass("WP_Post", WP_Post);
@@ -144,6 +190,7 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     return link;
   });
   ctx.defineFn("the_permalink", () => ctx.echo(escUrl(ctx.callFn("get_permalink"))));
+  ctx.defineFn("get_the_permalink", (p?: any) => ctx.callFn("get_permalink", [p]));
   ctx.defineFn("get_the_date", (fmt = "", p?: any) => {
     const post = p ? ctx.callFn("get_post", [p]) : state.currentPost;
     const raw = post?.post_date ?? "";
@@ -206,8 +253,13 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   });
   ctx.defineFn("wp_reset_query", () => ctx.callFn("wp_reset_postdata"));
   ctx.defineFn("setup_postdata", (p: any) => {
-    state.currentPost = wrapPost(p);
-    ctx.setGlobal("post", state.currentPost);
+    const post = wrapPost(p);
+    state.currentPost = post;
+    ctx.setGlobal("post", post);
+    if (post) {
+      ctx.setGlobal("id", post.ID);
+      ctx.callFn("do_action", ["the_post", post, state.query]);
+    }
     return true;
   });
   ctx.defineFn("has_shortcode", (content: string, tag: string) => phpStr(content).includes(`[${phpStr(tag)}`));

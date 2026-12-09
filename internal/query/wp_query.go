@@ -524,11 +524,26 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 				op = "IN"
 			}
 			col := "t.slug"
+			isNumericField := false
 			switch strings.ToLower(tc.Field) {
 			case "term_id", "id":
 				col = "t.term_id"
+				isNumericField = true
+			case "term_taxonomy_id":
+				col = "tt.term_taxonomy_id"
+				isNumericField = true
 			case "name":
 				col = "t.name"
+			}
+			cleanTerms := tc.Terms
+			if isNumericField {
+				cleanTerms = make([]string, 0, len(tc.Terms))
+				for _, t := range tc.Terms {
+					t = strings.TrimSpace(t)
+					if n, err := strconv.ParseInt(t, 10, 64); err == nil && n > 0 {
+						cleanTerms = append(cleanTerms, strconv.FormatInt(n, 10))
+					}
+				}
 			}
 			switch op {
 			case "EXISTS":
@@ -543,7 +558,7 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 				taxArgs = append(taxArgs, tc.Taxonomy)
 			case "AND":
 				var andParts []string
-				for _, term := range tc.Terms {
+				for _, term := range cleanTerms {
 					andParts = append(andParts, fmt.Sprintf(
 						"EXISTS (SELECT 1 FROM `%s` tr INNER JOIN `%s` tt ON tr.term_taxonomy_id = tt.term_taxonomy_id INNER JOIN `%s` t ON t.term_id = tt.term_id WHERE tr.object_id = p.ID AND tt.taxonomy = ? AND %s = ?)",
 						tRel, tTax, tTerms, col))
@@ -553,12 +568,15 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 					taxExprs = append(taxExprs, "("+strings.Join(andParts, " AND ")+")")
 				}
 			default: // IN or NOT IN
-				if len(tc.Terms) == 0 {
+				if len(cleanTerms) == 0 {
+					if op != "NOT IN" && len(tc.Terms) > 0 {
+						taxExprs = append(taxExprs, "1=0")
+					}
 					continue
 				}
-				ph := make([]string, len(tc.Terms))
+				ph := make([]string, len(cleanTerms))
 				taxArgs = append(taxArgs, tc.Taxonomy)
-				for j, term := range tc.Terms {
+				for j, term := range cleanTerms {
 					ph[j] = "?"
 					taxArgs = append(taxArgs, term)
 				}
@@ -655,17 +673,12 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 		q.FoundPosts = int(asInt64(cntRaw))
 	}
 
-	// Ordering (strict column allowlist)
-	orderCol := safeOrderBy(q.Args.OrderBy)
-	if obLower == "meta_value" && orderMetaKey != "" {
-		orderCol = "pm_ord.meta_value"
-	} else if obLower == "meta_value_num" && orderMetaKey != "" {
-		orderCol = "CAST(pm_ord.meta_value AS SIGNED)"
-	}
+	// Ordering (strict column allowlist; supports space-separated multi-column orderby like "menu_order title")
 	orderDir := "DESC"
 	if strings.EqualFold(q.Args.Order, "ASC") {
 		orderDir = "ASC"
 	}
+	orderClause := buildOrderByClause(q.Args.OrderBy, orderDir, orderMetaKey)
 
 	perPage := q.Args.PostsPerPage
 	if perPage == 0 {
@@ -694,8 +707,8 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 		q.MaxNumPages = 1
 	}
 
-	selectQ := fmt.Sprintf("SELECT DISTINCT p.* FROM `%s` p %s WHERE %s ORDER BY %s %s%s",
-		tPosts, joinSQL, whereSQL, orderCol, orderDir, limitSQL)
+	selectQ := fmt.Sprintf("SELECT DISTINCT p.* FROM `%s` p %s WHERE %s%s%s",
+		tPosts, joinSQL, whereSQL, orderClause, limitSQL)
 	rows, err := r.wpdb.GetResults(ctx, selectQ, queryArgs...)
 	if err != nil {
 		return nil, err
@@ -873,8 +886,8 @@ func (q *WPQuery) CurrentPost() *Post {
 // RewindPosts resets The Loop cursor.
 func (q *WPQuery) RewindPosts() { q.CurrentIdx = -1 }
 
-func safeOrderBy(ob string) string {
-	switch strings.ToLower(ob) {
+func safeOrderByToken(ob, orderMetaKey string) string {
+	switch strings.ToLower(strings.TrimSpace(ob)) {
 	case "id":
 		return "p.ID"
 	case "title":
@@ -885,9 +898,53 @@ func safeOrderBy(ob string) string {
 		return "p.menu_order"
 	case "modified":
 		return "p.post_modified"
+	case "parent":
+		return "p.post_parent"
+	case "comment_count":
+		return "p.comment_count"
+	case "type":
+		return "p.post_type"
+	case "author":
+		return "p.post_author"
+	case "meta_value":
+		if orderMetaKey != "" {
+			return "pm_ord.meta_value"
+		}
+		return "p.post_date"
+	case "meta_value_num":
+		if orderMetaKey != "" {
+			return "CAST(pm_ord.meta_value AS SIGNED)"
+		}
+		return "p.post_date"
+	case "date":
+		return "p.post_date"
 	default:
 		return "p.post_date"
 	}
+}
+
+func buildOrderByClause(rawOrderBy, defaultDir, orderMetaKey string) string {
+	trimmed := strings.TrimSpace(rawOrderBy)
+	if strings.EqualFold(trimmed, "none") {
+		return ""
+	}
+	if trimmed == "" {
+		return " ORDER BY p.post_date " + defaultDir
+	}
+	tokens := strings.Fields(trimmed)
+	parts := make([]string, 0, len(tokens))
+	seen := make(map[string]bool)
+	for _, tok := range tokens {
+		col := safeOrderByToken(tok, orderMetaKey)
+		if !seen[col] {
+			seen[col] = true
+			parts = append(parts, col+" "+defaultDir)
+		}
+	}
+	if len(parts) == 0 {
+		return " ORDER BY p.post_date " + defaultDir
+	}
+	return " ORDER BY " + strings.Join(parts, ", ")
 }
 
 func safeMetaCompare(c string) string {

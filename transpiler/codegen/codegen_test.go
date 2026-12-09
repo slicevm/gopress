@@ -1075,3 +1075,160 @@ console.log(ctx.flushRootOutput());
 		}
 	}
 }
+
+func TestPhaseCCopyByValueArraysStaticOnInstanceAndWPHelpers(t *testing.T) {
+	phpSrc := `<?php
+function scale_deep( $val ) {
+    if ( ! is_array( $val ) ) {
+        return $val / 100;
+    }
+    foreach ( $val as $k => $v ) {
+        $val[ $k ] = scale_deep( $v );
+    }
+    return $val;
+}
+
+class Ledger {
+    protected $totals = array( 'items' => 29998, 'nested' => array( 'tax' => 500 ) );
+    protected $changes = array();
+    public static function table_name() {
+        return 'wp_custom_ledger';
+    }
+    public function get_schema_table() {
+        return $this->table_name();
+    }
+    public function set_nested_change( $group, $key, $val ) {
+        $this->changes[ $group ][ $key ] = $val;
+    }
+    public function get_nested_change( $group, $key ) {
+        return $this->changes[ $group ][ $key ] ?? '';
+    }
+    public function get_totals( $raw = false ) {
+        return $raw ? $this->totals : scale_deep( $this->totals );
+    }
+}
+
+function read_global_product() {
+    global $live_prod;
+    return $live_prod;
+}
+
+class MyRestCtrl extends WP_REST_Controller {
+    public function __construct() {
+        $this->namespace = 'custom/v1';
+        $this->rest_base = 'items';
+    }
+}
+
+$ledger = new Ledger();
+$ledger->set_nested_change( 'billing', 'email', 'ada@gopress.dev' );
+$GLOBALS['live_prod'] = 'Mechanical Keyboard';
+$scaled1 = $ledger->get_totals( false );
+$scaled2 = $ledger->get_totals( false );
+$rawAfter = $ledger->get_totals( true );
+
+$orig = array( 'a' => array( 'x' => 10 ) );
+$copy = $orig;
+$copy['a']['x'] = 99;
+
+$auto = null;
+$auto['x']['y'] = 'vivified';
+
+$ctrl = new MyRestCtrl();
+echo json_encode( array(
+    'scaled1'      => $scaled1['items'],
+    'scaled2'      => $scaled2['items'],
+    'raw_items'    => $rawAfter['items'],
+    'raw_tax'      => $rawAfter['nested']['tax'],
+    'orig_x'       => $orig['a']['x'],
+    'copy_x'       => $copy['a']['x'],
+    'nested_email' => $ledger->get_nested_change( 'billing', 'email' ),
+    'auto_xy'      => $auto['x']['y'],
+    'live_global'  => read_global_product(),
+    'callable_yes' => is_callable( array( $ledger, 'table_name' ) ),
+    'callable_no'  => is_callable( array( $ledger, 'does_not_exist' ) ),
+    'static_call'  => $ledger->get_schema_table(),
+    'method_ex'    => method_exists( $ledger, 'table_name' ),
+    'email_ok'     => is_email( 'ada@gopress.dev' ),
+    'email_bad'    => is_email( 'not-an-email' ),
+    'ids'          => wp_parse_id_list( '5, 12, 5, 3' ),
+    'rest_prefix'  => rest_get_url_prefix(),
+    'ctrl_params'  => array_keys( $ctrl->get_collection_params() ),
+) );
+`
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatalf("abs: %v", err)
+	}
+	ctx := context.Background()
+	parser := astbridge.NewNikicParser(repoRoot)
+	astFile, err := parser.ParseSource(ctx, "phasec_test.php", phpSrc)
+	if err != nil {
+		t.Fatalf("parse php: %v", err)
+	}
+	tmpDir := t.TempDir()
+	for _, sub := range []string{"php-rt", "wp-sdk"} {
+		srcDir := filepath.Join(repoRoot, "runtime", sub)
+		entries, _ := os.ReadDir(srcDir)
+		_ = os.MkdirAll(filepath.Join(tmpDir, sub), 0o755)
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+				data, _ := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+				_ = os.WriteFile(filepath.Join(tmpDir, sub, ent.Name()), data, 0o644)
+			}
+		}
+	}
+	tsCode, _ := EmitFile(*astFile, "phasec_test.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "phasec_test.ts"), []byte(tsCode), 0o644)
+
+	runner := `import { PhpContext } from "./php-rt/context.ts";
+import { HostBridge } from "./wp-sdk/bridge.ts";
+import { installWordPressAPI } from "./wp-sdk/wp_api.ts";
+import { register } from "./phasec_test.ts";
+
+const ctx = new PhpContext();
+const bridge = new HostBridge({ rpcUrl: "", token: "", homeUrl: "http://localhost:8080", siteUrl: "http://localhost:8080", themeSlug: "twentytwentyone" });
+const state = { query: null, posts: [], postIdx: -1, currentPost: null, user: null, themeSlug: "twentytwentyone", parentThemeSlug: "", isAdmin: false };
+installWordPressAPI(ctx, bridge, state);
+register(ctx);
+ctx.requireFile("phasec_test.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "runner.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s", err, string(outBytes))
+	}
+	gotStr := strings.TrimSpace(string(outBytes))
+	for _, want := range []string{
+		`"scaled1":299.98`,
+		`"scaled2":299.98`,
+		`"raw_items":29998`,
+		`"raw_tax":500`,
+		`"orig_x":10`,
+		`"copy_x":99`,
+		`"nested_email":"ada@gopress.dev"`,
+		`"auto_xy":"vivified"`,
+		`"live_global":"Mechanical Keyboard"`,
+		`"callable_yes":true`,
+		`"callable_no":false`,
+		`"static_call":"wp_custom_ledger"`,
+		`"method_ex":true`,
+		`"email_ok":"ada@gopress.dev"`,
+		`"email_bad":false`,
+		`"ids":[5,12,3]`,
+		`"rest_prefix":"wp-json"`,
+		`"page"`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing %s in output:\n%s", want, gotStr)
+		}
+	}
+}

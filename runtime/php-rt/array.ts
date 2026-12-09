@@ -247,11 +247,14 @@ export class PhpArray {
     return Array.from(this.map.entries());
   }
 
-  clone(): PhpArray {
+  clone(seen?: WeakMap<PhpArray, PhpArray>): PhpArray {
+    if (seen?.has(this)) return seen.get(this)!;
+    const map = seen ?? new WeakMap<PhpArray, PhpArray>();
     const copy = new PhpArray();
+    map.set(this, copy);
     copy.nextInt = this.nextInt;
     for (const [k, v] of this.map.entries()) {
-      copy.map.set(k, v instanceof PhpArray ? v.clone() : v);
+      copy.map.set(k, v instanceof PhpArray ? v.clone(map) : v);
     }
     return copy;
   }

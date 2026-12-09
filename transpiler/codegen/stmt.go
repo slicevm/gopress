@@ -407,6 +407,7 @@ func (e *Emitter) emitFunction(n astbridge.Node) {
 	fnScope.byRef = asBool(n["byRef"])
 	stmts := asNodeSlice(n["stmts"])
 	fnScope.usesFuncArgs = detectUsesFuncArgs(stmts)
+	collectMutatedArrayVars(stmts, fnScope)
 	paramsSig, paramSetup, byRefIdxs := e.buildParams(asNodeSlice(n["params"]), fnScope, fnScope.usesFuncArgs)
 	collectRefVars(stmts, fnScope)
 
@@ -476,6 +477,9 @@ func (e *Emitter) buildParams(params []astbridge.Node, sc *scope, captureAll boo
 					fmt.Fprintf(&setup, "%sif (!isRef(%s)) { %s = new Ref(%s === undefined ? %s : %s); }\n", pad, ident, ident, ident, defExpr, ident)
 				} else {
 					fmt.Fprintf(&setup, "%slet %s: any = __php_args[%d] !== undefined ? __php_args[%d] : %s;\n", pad, ident, idx, idx, defExpr)
+					if sc.mutatedArr[name] {
+						fmt.Fprintf(&setup, "%sif (%s instanceof PhpArray) { %s = %s.clone(); }\n", pad, ident, ident, ident)
+					}
 				}
 			}
 			continue
@@ -496,6 +500,9 @@ func (e *Emitter) buildParams(params []astbridge.Node, sc *scope, captureAll boo
 				fmt.Fprintf(&setup, "%sif (!isRef(%s)) { %s = new Ref(%s === undefined ? %s : %s); }\n", pad, ident, ident, ident, defExpr, ident)
 			} else {
 				fmt.Fprintf(&setup, "%sif (%s === undefined) { %s = %s; }\n", pad, ident, ident, defExpr)
+				if sc.mutatedArr[name] {
+					fmt.Fprintf(&setup, "%sif (%s instanceof PhpArray) { %s = %s.clone(); }\n", pad, ident, ident, ident)
+				}
 			}
 		}
 	}
@@ -534,23 +541,26 @@ func (e *Emitter) emitAssignStmt(lhs astbridge.Node, rhsCode string) {
 				return
 			}
 			if sc.globals[name] || sc.statics[name] || sc.refs[name] {
-				e.line("%s.value = deref(%s);", phpVarIdent(name), rhsCode)
+				if sc.mutatedArr[name] {
+					e.line("%s.value = phpVal(%s);", phpVarIdent(name), rhsCode)
+				} else {
+					e.line("%s.value = deref(%s);", phpVarIdent(name), rhsCode)
+				}
 				return
 			}
 			sc.locals[name] = true
-			e.line("%s = deref(%s);", phpVarIdent(name), rhsCode)
+			if sc.mutatedArr[name] {
+				e.line("%s = phpVal(%s);", phpVarIdent(name), rhsCode)
+			} else {
+				e.line("%s = deref(%s);", phpVarIdent(name), rhsCode)
+			}
 			return
 		}
 		// Dynamic variable-variable assignment: $$key = $val
 		e.line("$ctx.setGlobal(phpStr(%s), %s);", e.emitExpr(asNode(lhs["name"])), rhsCode)
 		return
 	case "Expr_ArrayDimFetch":
-		target := e.emitExpr(asNode(lhs["var"]))
-		dim := "null"
-		if d := asNode(lhs["dim"]); d != nil {
-			dim = e.emitExpr(d)
-		}
-		e.line("phpSet(%s, %s, %s);", target, dim, rhsCode)
+		e.line("%s;", e.emitArrayDimAssign(lhs, rhsCode))
 		return
 	case "Expr_PropertyFetch":
 		obj := e.emitExpr(asNode(lhs["var"]))

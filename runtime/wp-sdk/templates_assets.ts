@@ -32,18 +32,59 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     if (name && requireThemeFile(`sidebar-${phpStr(name)}.php`)) return;
     requireThemeFile("sidebar.php");
   });
-  ctx.defineFn("get_template_part", (slug: string, name = "") => {
-    if (name && requireThemeFile(`${phpStr(slug)}-${phpStr(name)}.php`)) return;
-    requireThemeFile(`${phpStr(slug)}.php`);
+  ctx.defineFn("get_template_part", (slug: string, name = "", args: any = new PhpArray()) => {
+    const s = phpStr(slug);
+    const n = phpStr(name);
+    ctx.callFn("do_action", [`get_template_part_${s}`, s, n, args]);
+    ctx.callFn("do_action", ["get_template_part", s, n, new PhpArray(), args]);
+    if (n && requireThemeFile(`${s}-${n}.php`)) return;
+    requireThemeFile(`${s}.php`);
+  });
+  ctx.defineFn("locate_template", (templateNames: any, load = false, requireOnce = true, args: any = new PhpArray()) => {
+    const list = PhpArray.from(deref(templateNames)).values().map(phpStr).filter(Boolean);
+    let located = "";
+    const themeDirs = [`themes/${state.themeSlug}`];
+    if (state.parentThemeSlug && state.parentThemeSlug !== state.themeSlug) {
+      themeDirs.push(`themes/${state.parentThemeSlug}`);
+    }
+    for (const rawName of list) {
+      const clean = rawName.replace(/^\/+/, "");
+      for (const dir of themeDirs) {
+        const candidate = `${dir}/${clean}`;
+        if (ctx.modules.has(candidate) || ctx.vfsFiles.has(candidate)) {
+          located = `/var/www/html/wp-content/${candidate}`;
+          break;
+        }
+      }
+      if (located) break;
+    }
+    if (phpBool(load) && located) {
+      ctx.callFn("load_template", [located, requireOnce, args]);
+    }
+    return located;
+  });
+  ctx.defineFn("load_template", (templateFile: string, requireOnce = true, args: any = new PhpArray()) => {
+    const path = phpStr(templateFile);
+    if (!path) return;
+    ctx.setGlobal("args", PhpArray.from(deref(args)));
+    ctx.requireFile(path, phpBool(requireOnce), false);
   });
   ctx.defineFn("comments_template", () => {
     requireThemeFile("comments.php");
   });
-  ctx.defineFn("wp_get_theme", () => ({
-    get: (k: string) => (k === "Version" ? "2.4" : state.themeSlug),
-    get_stylesheet: () => state.themeSlug,
-    get_template: () => state.themeSlug,
-  }));
+  ctx.defineFn("wp_get_theme", (stylesheet?: any) => {
+    const slug = phpStr(stylesheet || state.themeSlug || "twentytwentyone");
+    return {
+      get: (k: string) => (k === "Version" ? "2.4" : k === "Name" ? slug : slug),
+      get_stylesheet: () => slug,
+      get_template: () => state.parentThemeSlug || slug,
+      get_stylesheet_directory: () => `/var/www/html/wp-content/themes/${slug}`,
+      get_template_directory: () => `/var/www/html/wp-content/themes/${state.parentThemeSlug || slug}`,
+      get_theme_root: () => "/var/www/html/wp-content/themes",
+      exists: () => true,
+      parent: () => (state.parentThemeSlug && state.parentThemeSlug !== slug ? ctx.callFn("wp_get_theme", [state.parentThemeSlug]) : false),
+    };
+  });
 
   // Head / Footer / Body / Post Classes
   ctx.defineFn("wp_head", () => {

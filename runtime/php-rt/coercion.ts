@@ -214,9 +214,57 @@ export function phpPropGet(obj: any, name: string): any {
   return obj[name];
 }
 
+export function phpVal(v: any): any {
+  v = deref(v);
+  return v instanceof PhpArray ? v.clone() : v;
+}
+
+export function phpPropEnsureArr(obj: any, name: string): any {
+  const cur = phpPropGet(obj, name);
+  if (cur === null || cur === undefined || cur === false || cur === "") {
+    const arr = new PhpArray();
+    phpPropSet(obj, name, arr);
+    return phpPropGet(obj, name);
+  }
+  return cur;
+}
+
+export function phpSetPath(target: any, dims: any[], val: any): any {
+  let cur = deref(target);
+  if (!cur || typeof cur !== "object") return deref(val);
+  for (let i = 0; i < dims.length - 1; i++) {
+    const k = deref(dims[i]);
+    if (cur instanceof PhpArray) {
+      let next = k === null || k === undefined ? null : cur.get(k);
+      if (next === null || next === undefined || next === false || next === "") {
+        next = new PhpArray();
+        if (k === null || k === undefined) cur.push(next);
+        else cur.set(k, next);
+      }
+      cur = next;
+    } else if (typeof cur.__m_offsetGet === "function" && typeof cur.__m_offsetSet === "function") {
+      let next = cur.__m_offsetGet(k);
+      if (next === null || next === undefined || next === false || next === "") {
+        next = new PhpArray();
+        cur.__m_offsetSet(k, next);
+      }
+      cur = next;
+    } else {
+      let next = cur[k];
+      if (next === null || next === undefined || next === false || next === "") {
+        next = new PhpArray();
+        cur[k] = next;
+      }
+      cur = next;
+    }
+  }
+  return phpSet(cur, dims[dims.length - 1], val);
+}
+
 export function phpPropSet(obj: any, name: string, val: any): any {
   obj = deref(obj);
   val = deref(val);
+  if (val instanceof PhpArray) val = val.clone();
   if (obj === null || obj === undefined) return val;
   if (typeof obj === "object" && !(obj instanceof PhpArray)) {
     if (!(name in obj)) {

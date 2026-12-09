@@ -537,21 +537,22 @@ func (e *Emitter) emitAssignExpr(lhs astbridge.Node, rhsCode string) string {
 			}
 			sc := e.curScope()
 			if sc.globals[name] || sc.statics[name] || sc.refs[name] {
+				if sc.mutatedArr[name] {
+					return fmt.Sprintf("(%s.value = phpVal(%s))", phpVarIdent(name), rhsCode)
+				}
 				return fmt.Sprintf("(%s.value = deref(%s))", phpVarIdent(name), rhsCode)
 			}
 			sc.locals[name] = true
+			if sc.mutatedArr[name] {
+				return fmt.Sprintf("(%s = phpVal(%s))", phpVarIdent(name), rhsCode)
+			}
 			return fmt.Sprintf("(%s = deref(%s))", phpVarIdent(name), rhsCode)
 		}
 		// Dynamic variable-variable assignment: $$key = $val
 		nameExpr := e.emitExpr(asNode(lhs["name"]))
 		return fmt.Sprintf("($ctx.setGlobal(phpStr(%s), %s), $ctx.getGlobal(phpStr(%s)))", nameExpr, rhsCode, nameExpr)
 	case "Expr_ArrayDimFetch":
-		target := e.emitExpr(asNode(lhs["var"]))
-		dim := "null"
-		if d := asNode(lhs["dim"]); d != nil {
-			dim = e.emitExpr(d)
-		}
-		return fmt.Sprintf("phpSet(%s, %s, %s)", target, dim, rhsCode)
+		return e.emitArrayDimAssign(lhs, rhsCode)
 	case "Expr_PropertyFetch":
 		obj := e.emitExpr(asNode(lhs["var"]))
 		prop := e.emitPropName(lhs["name"])
@@ -579,6 +580,53 @@ func (e *Emitter) emitAssignExpr(lhs astbridge.Node, rhsCode string) string {
 		return fmt.Sprintf("(() => { %s })()", strings.Join(parts, " "))
 	}
 	return fmt.Sprintf("(%s = %s)", e.emitExpr(lhs), rhsCode)
+}
+
+// emitArrayDimAssign handles PHP array indexing assignments with full nested autovivification:
+// e.g. $this->changes['billing']['email'] = 'a@b.c', $a['x']['y'][] = 1, $nullVar['k'] = 'v'.
+func (e *Emitter) emitArrayDimAssign(lhs astbridge.Node, rhsCode string) string {
+	var revDims []string
+	cur := lhs
+	for cur != nil && cur.Type() == "Expr_ArrayDimFetch" {
+		dim := "null"
+		if d := asNode(cur["dim"]); d != nil {
+			dim = e.emitExpr(d)
+		}
+		revDims = append(revDims, dim)
+		cur = asNode(cur["var"])
+	}
+	dims := make([]string, len(revDims))
+	for i := range revDims {
+		dims[i] = revDims[len(revDims)-1-i]
+	}
+
+	var baseExpr string
+	if cur != nil && cur.Type() == "Expr_Variable" {
+		if name, ok := cur["name"].(string); ok && name != "" && name != "this" && !isSuperglobal(name) {
+			sc := e.curScope()
+			ident := phpVarIdent(name)
+			if sc.globals[name] || sc.statics[name] || sc.refs[name] {
+				baseExpr = fmt.Sprintf("((%s.value === null || %s.value === undefined || %s.value === false || %s.value === \"\") ? (%s.value = new PhpArray()) : %s.value)", ident, ident, ident, ident, ident, ident)
+			} else {
+				if !sc.params[name] {
+					sc.locals[name] = true
+				}
+				baseExpr = fmt.Sprintf("((%s === null || %s === undefined || %s === false || %s === \"\") ? (%s = new PhpArray()) : %s)", ident, ident, ident, ident, ident, ident)
+			}
+		}
+	} else if cur != nil && cur.Type() == "Expr_PropertyFetch" {
+		obj := e.emitExpr(asNode(cur["var"]))
+		prop := e.emitPropName(cur["name"])
+		baseExpr = fmt.Sprintf("phpPropEnsureArr(%s, %s)", obj, prop)
+	}
+	if baseExpr == "" {
+		baseExpr = e.emitExpr(cur)
+	}
+
+	if len(dims) == 1 {
+		return fmt.Sprintf("phpSet(%s, %s, %s)", baseExpr, dims[0], rhsCode)
+	}
+	return fmt.Sprintf("phpSetPath(%s, [%s], %s)", baseExpr, strings.Join(dims, ", "), rhsCode)
 }
 
 // emitRefExpr produces a Ref/SlotRef handle for PHP return-by-reference (`return self::$x;`)
@@ -681,6 +729,7 @@ func (e *Emitter) emitClosure(n astbridge.Node) string {
 	}
 	stmts := asNodeSlice(n["stmts"])
 	cScope.usesFuncArgs = detectUsesFuncArgs(stmts)
+	collectMutatedArrayVars(stmts, cScope)
 	paramsSig, paramSetup, byRefIdxs := e.buildParams(asNodeSlice(n["params"]), cScope, cScope.usesFuncArgs)
 	collectRefVars(stmts, cScope)
 	e.pushScope(cScope)

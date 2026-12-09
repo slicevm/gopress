@@ -178,54 +178,74 @@ export function normalizeQueryArgsForHost(plain: Record<string, any>): Record<st
   if (Array.isArray(out.post__not_in)) out.post__not_in = out.post__not_in.map((x: any) => Number(x)).filter((n: number) => !Number.isNaN(n));
   if (Array.isArray(out.post_name__in)) out.post_name__in = out.post_name__in.map((x: any) => String(x));
   if (out.meta_value !== undefined) out.meta_value = String(out.meta_value);
+  if (out.orderby && typeof out.orderby === "object") {
+    const obEntries = Object.entries(out.orderby);
+    out.orderby = obEntries.map(([k]) => String(k)).join(" ");
+    if (!out.order && obEntries.length > 0) out.order = String(obEntries[0][1] || "DESC");
+  }
 
-  // Normalize WordPress meta_query (may have string 'relation' key mixed with clause objects)
+  // Normalize WordPress meta_query (supports nested arrays + 'relation')
   if (out.meta_query && typeof out.meta_query === "object") {
-    const rawMQ = out.meta_query;
     const clauses: any[] = [];
-    const entries = Array.isArray(rawMQ) ? rawMQ.map((v, i) => [String(i), v] as const) : Object.entries(rawMQ);
-    for (const [k, v] of entries) {
-      if (k.toLowerCase() === "relation" && typeof v === "string") {
-        out.meta_relation = v.toUpperCase();
-        continue;
-      }
-      if (v && typeof v === "object" && "key" in v) {
-        const c: any = {
-          key: String(v.key ?? ""),
-          compare: String(v.compare ?? ""),
-          type: String(v.type ?? ""),
-        };
-        if (Array.isArray(v.value)) {
-          c.values = v.value.map((x: any) => String(x));
-        } else if (v.value !== undefined && v.value !== null) {
-          c.value = String(v.value);
+    const walkMQ = (node: any) => {
+      if (!node || typeof node !== "object") return;
+      const entries = Array.isArray(node) ? node.map((v, i) => [String(i), v] as const) : Object.entries(node);
+      for (const [k, v] of entries) {
+        if (k.toLowerCase() === "relation" && typeof v === "string") {
+          if (!out.meta_relation) out.meta_relation = v.toUpperCase();
+          continue;
         }
-        clauses.push(c);
+        if (v && typeof v === "object") {
+          if ("key" in v) {
+            const c: any = {
+              key: String(v.key ?? ""),
+              compare: String(v.compare ?? ""),
+              type: String(v.type ?? ""),
+            };
+            if (Array.isArray(v.value)) {
+              c.values = v.value.filter((x: any) => x !== null && x !== undefined).map((x: any) => String(x));
+            } else if (v.value !== undefined && v.value !== null) {
+              c.value = String(v.value);
+            }
+            clauses.push(c);
+          } else {
+            walkMQ(v);
+          }
+        }
       }
-    }
+    };
+    walkMQ(out.meta_query);
     out.meta_query = clauses;
   }
 
-  // Normalize WordPress tax_query (may have string 'relation' key mixed with clause objects)
+  // Normalize WordPress tax_query (supports nested arrays + 'relation' + null filtering)
   if (out.tax_query && typeof out.tax_query === "object") {
-    const rawTQ = out.tax_query;
     const clauses: any[] = [];
-    const entries = Array.isArray(rawTQ) ? rawTQ.map((v, i) => [String(i), v] as const) : Object.entries(rawTQ);
-    for (const [k, v] of entries) {
-      if (k.toLowerCase() === "relation" && typeof v === "string") {
-        out.tax_relation = v.toUpperCase();
-        continue;
+    const walkTQ = (node: any) => {
+      if (!node || typeof node !== "object") return;
+      const entries = Array.isArray(node) ? node.map((v, i) => [String(i), v] as const) : Object.entries(node);
+      for (const [k, v] of entries) {
+        if (k.toLowerCase() === "relation" && typeof v === "string") {
+          if (!out.tax_relation) out.tax_relation = v.toUpperCase();
+          continue;
+        }
+        if (v && typeof v === "object") {
+          if ("taxonomy" in v) {
+            const rawTerms = Array.isArray(v.terms) ? v.terms : (v.terms !== undefined && v.terms !== null ? [v.terms] : []);
+            const terms = rawTerms.filter((x: any) => x !== null && x !== undefined && x !== "").map((x: any) => String(x));
+            clauses.push({
+              taxonomy: String(v.taxonomy ?? ""),
+              field: String(v.field ?? "slug"),
+              terms,
+              operator: String(v.operator ?? "IN"),
+            });
+          } else {
+            walkTQ(v);
+          }
+        }
       }
-      if (v && typeof v === "object" && "taxonomy" in v) {
-        const terms = Array.isArray(v.terms) ? v.terms.map((x: any) => String(x)) : v.terms !== undefined ? [String(v.terms)] : [];
-        clauses.push({
-          taxonomy: String(v.taxonomy ?? ""),
-          field: String(v.field ?? "slug"),
-          terms,
-          operator: String(v.operator ?? "IN"),
-        });
-      }
-    }
+    };
+    walkTQ(out.tax_query);
     out.tax_query = clauses;
   }
   return out;

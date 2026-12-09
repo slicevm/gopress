@@ -23,24 +23,38 @@ export function phpClassOf(ctx: PhpContext, v: any): any {
   return null;
 }
 
+function findMethodOnTarget(target: any, mKey: string, name: string): { owner: any; fn: Function } | null {
+  if (!target) return null;
+  if (typeof target[mKey] === "function") return { owner: target, fn: target[mKey] };
+  if (typeof target[name] === "function") return { owner: target, fn: target[name] };
+  const targetM = mKey.toLowerCase();
+  const targetRaw = name.toLowerCase();
+  let proto = target;
+  while (proto && proto !== Object.prototype && proto !== Function.prototype) {
+    for (const k of Object.getOwnPropertyNames(proto)) {
+      const low = k.toLowerCase();
+      if ((low === targetM || low === targetRaw) && typeof target[k] === "function") {
+        return { owner: target, fn: target[k] };
+      }
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return null;
+}
+
 export function phpMethod(obj: any, name: string, args: any[]): any {
   obj = deref(obj);
   if (obj === null || obj === undefined) return null;
   const mKey = "__m_" + name;
   if (typeof obj[mKey] === "function") return obj[mKey](...args);
   if (typeof obj[name] === "function") return obj[name](...args);
-  // PHP method names are case-insensitive; fallback scan prototype chain if exact case misses
-  const targetM = mKey.toLowerCase();
-  const targetRaw = name.toLowerCase();
-  let proto = obj;
-  while (proto && proto !== Object.prototype && proto !== Function.prototype) {
-    for (const k of Object.getOwnPropertyNames(proto)) {
-      const low = k.toLowerCase();
-      if ((low === targetM || low === targetRaw) && typeof obj[k] === "function") {
-        return obj[k](...args);
-      }
-    }
-    proto = Object.getPrototypeOf(proto);
+  // PHP method names are case-insensitive; scan instance prototype chain first
+  const instHit = findMethodOnTarget(obj, mKey, name);
+  if (instHit) return instHit.fn.apply(instHit.owner, args);
+  // In PHP, calling a static method on an instance ($this->staticFn() / $obj->staticFn()) is valid!
+  if (typeof obj === "object" && typeof obj.constructor === "function" && obj.constructor !== Object) {
+    const staticHit = findMethodOnTarget(obj.constructor, mKey, name);
+    if (staticHit) return staticHit.fn.apply(staticHit.owner, args);
   }
   // PHP Magic Methods: __callStatic (when target is a class constructor) or __call (instance)
   if (typeof obj === "function") {
@@ -56,7 +70,8 @@ export function phpMethod(obj: any, name: string, args: any[]): any {
 export function phpMethodHasByRef(obj: any, name: string, idx: number): boolean {
   obj = deref(obj);
   if (obj === null || obj === undefined) return false;
-  const fn = obj["__m_" + name] ?? obj[name];
+  const mKey = "__m_" + name;
+  const fn = obj[mKey] ?? obj[name] ?? (typeof obj === "object" && obj.constructor ? (obj.constructor[mKey] ?? obj.constructor[name]) : null);
   if (typeof fn === "function" && fn.__php_byref instanceof Set) {
     return fn.__php_byref.has(idx);
   }
@@ -511,12 +526,72 @@ export class PhpContext {
     installReflectionClasses(this);
     this.defineFn("method_exists", (obj: any, method: string) => {
       obj = deref(obj);
-      const mKey = "__m_" + method;
+      const m = phpStr(method);
+      const mKey = "__m_" + m;
       if (typeof obj === "string") {
-        const cls = this.classes.get(obj.toLowerCase());
-        return Boolean(cls && (typeof cls[mKey] === "function" || typeof cls[method] === "function" || typeof cls.prototype?.[mKey] === "function" || typeof cls.prototype?.[method] === "function"));
+        const cls = this.getClass(obj, true);
+        return Boolean(cls && (findMethodOnTarget(cls, mKey, m) || findMethodOnTarget(cls.prototype, mKey, m)));
       }
-      return Boolean(obj && (typeof obj[mKey] === "function" || typeof obj[method] === "function"));
+      if (obj && (typeof obj === "object" || typeof obj === "function")) {
+        if (findMethodOnTarget(obj, mKey, m)) return true;
+        if (typeof obj === "object" && typeof obj.constructor === "function" && obj.constructor !== Object) {
+          return Boolean(findMethodOnTarget(obj.constructor, mKey, m));
+        }
+      }
+      return false;
+    });
+    this.defineFn("is_callable", (v: any, syntaxOnly = false) => {
+      const d = deref(v);
+      const syn = phpBool(syntaxOnly);
+      if (typeof d === "function") return true;
+      if (typeof d === "string") {
+        const s = d.trim();
+        if (!s) return false;
+        if (syn) return true;
+        if (s.includes("::")) {
+          const [clsName, method] = s.split("::");
+          const cls = this.getClass(clsName, true);
+          if (!cls) return false;
+          const mKey = "__m_" + method;
+          return Boolean(
+            findMethodOnTarget(cls, mKey, method) ||
+            findMethodOnTarget(cls.prototype, mKey, method) ||
+            typeof cls.__m___callStatic === "function" ||
+            typeof cls.__callStatic === "function"
+          );
+        }
+        return this.functions.has(s.replace(/^\\+/, "").toLowerCase());
+      }
+      if (d instanceof PhpArray) {
+        if (!d.has(0) || !d.has(1)) return false;
+        const target = deref(d.get(0));
+        const method = deref(d.get(1));
+        if (typeof method !== "string" || !method) return false;
+        if (syn) return typeof target === "string" || (target !== null && typeof target === "object");
+        const mKey = "__m_" + method;
+        if (typeof target === "string") {
+          const cls = this.getClass(target, true);
+          if (!cls) return false;
+          return Boolean(
+            findMethodOnTarget(cls, mKey, method) ||
+            findMethodOnTarget(cls.prototype, mKey, method) ||
+            typeof cls.__m___callStatic === "function" ||
+            typeof cls.__callStatic === "function"
+          );
+        }
+        if (target && typeof target === "object") {
+          if (findMethodOnTarget(target, mKey, method)) return true;
+          if (typeof target.constructor === "function" && target.constructor !== Object && findMethodOnTarget(target.constructor, mKey, method)) {
+            return true;
+          }
+          return typeof target.__m___call === "function" || typeof target.__call === "function";
+        }
+        return false;
+      }
+      if (d && typeof d === "object") {
+        return typeof d.__m___invoke === "function" || typeof d.__invoke === "function";
+      }
+      return false;
     });
     this.defineFn("property_exists", (obj: any, prop: string) => {
       obj = deref(obj);
@@ -670,9 +745,53 @@ export class PhpContext {
     });
 
     // Core PHP superglobals initialized per request
-    for (const sg of ["_GET", "_POST", "_COOKIE", "_SERVER", "_REQUEST", "_FILES", "GLOBALS"]) {
+    for (const sg of ["_GET", "_POST", "_COOKIE", "_SERVER", "_REQUEST", "_FILES"]) {
       this.setGlobal(sg, new PhpArray());
     }
+    // $GLOBALS is a live bidirectional proxy over this.globals (so $GLOBALS['x'] = v <-> global $x stay in sync!)
+    const selfCtx = this;
+    class PhpGlobalsArray extends PhpArray {
+      get(key: any): any {
+        const k = phpStr(key);
+        if (k === "GLOBALS") return this;
+        const r = selfCtx.globals.get(k);
+        return r ? r.value : null;
+      }
+      has(key: any): boolean {
+        const k = phpStr(key);
+        if (k === "GLOBALS") return true;
+        const r = selfCtx.globals.get(k);
+        return Boolean(r && r.value !== undefined);
+      }
+      set(key: any, value: any): any {
+        const k = phpStr(key);
+        if (k !== "GLOBALS") {
+          selfCtx.globalRef(k).value = value;
+        }
+        return value;
+      }
+      unset(key: any): void {
+        const k = phpStr(key);
+        if (k !== "GLOBALS") {
+          const r = selfCtx.globals.get(k);
+          if (r) r.value = null;
+          selfCtx.globals.delete(k);
+        }
+      }
+      keys(): any[] {
+        return Array.from(selfCtx.globals.keys()).filter((k) => k !== "GLOBALS");
+      }
+      values(): any[] {
+        return this.keys().map((k) => selfCtx.globals.get(k)?.value ?? null);
+      }
+      entries(): Array<[any, any]> {
+        return this.keys().map((k) => [k, selfCtx.globals.get(k)?.value ?? null]);
+      }
+      get length(): number {
+        return this.keys().length;
+      }
+    }
+    this.globals.set("GLOBALS", new Ref<any>(new PhpGlobalsArray()));
     this.constants.set("PHP_EOL", "\n");
     this.constants.set("DIRECTORY_SEPARATOR", "/");
     this.constants.set("PHP_VERSION", "8.4.11");
@@ -767,12 +886,6 @@ export class PhpContext {
 
   setGlobal(name: string, val: any): void {
     this.globalRef(name).value = val;
-    if (name !== "GLOBALS") {
-      const gArr = this.globals.get("GLOBALS")?.value;
-      if (gArr instanceof PhpArray) {
-        gArr.set(name, val);
-      }
-    }
   }
 
   defineFn(name: string, fn: (...args: any[]) => any): void {

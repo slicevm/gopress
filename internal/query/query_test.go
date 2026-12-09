@@ -2,6 +2,7 @@ package query
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/gopress/gopress/internal/db"
@@ -194,6 +195,27 @@ func TestAdvancedWPQueryAndCRUDHooks(t *testing.T) {
 	}, nil, false)
 	if err != nil || len(qTaxNotIn.Posts) != 2 {
 		t.Fatalf("tax NOT IN failed: count=%d err=%v", len(qTaxNotIn.Posts), err)
+	}
+
+	// 4b. TaxQuery by term_taxonomy_id + multi-column space-separated orderby ("menu_order title")
+	qTaxTTID, err := repo.Execute(ctx, QueryArgs{
+		PostType: []string{"post"},
+		TaxQuery: []TaxClause{{Taxonomy: "category", Field: "term_taxonomy_id", Terms: []string{fmt.Sprint(termGo.TermTaxonomyID)}, Operator: "IN"}},
+		OrderBy:  "menu_order title",
+		Order:    "ASC",
+	}, nil, false)
+	if err != nil || len(qTaxTTID.Posts) != 1 || qTaxTTID.Posts[0].ID != id1 {
+		t.Fatalf("tax term_taxonomy_id + multi-column orderby failed: count=%d err=%v", len(qTaxTTID.Posts), err)
+	}
+	// Non-numeric term_taxonomy_id in NOT IN must safely be a no-op (not exclude valid posts)
+	qTaxNullNotIn, err := repo.Execute(ctx, QueryArgs{
+		PostType: []string{"post"},
+		TaxQuery: []TaxClause{{Taxonomy: "category", Field: "term_taxonomy_id", Terms: []string{"null", ""}, Operator: "NOT IN"}},
+		OrderBy:  "menu_order title",
+		Order:    "ASC",
+	}, nil, false)
+	if err != nil || len(qTaxNullNotIn.Posts) != 3 {
+		t.Fatalf("tax NOT IN with empty/null IDs failed: count=%d err=%v", len(qTaxNullNotIn.Posts), err)
 	}
 
 	// 5. Update, Trash, Force Delete hooks + DeletePostMeta

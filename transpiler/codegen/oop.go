@@ -231,6 +231,7 @@ func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName string
 
 	stmts := asNodeSlice(m["stmts"])
 	mScope.usesFuncArgs = detectUsesFuncArgs(stmts)
+	collectMutatedArrayVars(stmts, mScope)
 	e.pushScope(mScope)
 	paramsSig, paramSetup, byRefIdxs := e.buildParams(asNodeSlice(m["params"]), mScope, mScope.usesFuncArgs)
 	collectRefVars(stmts, mScope)
@@ -288,6 +289,7 @@ func (e *Emitter) emitTrait(n astbridge.Node) {
 		mScope.inTrait = true
 		stmts := asNodeSlice(st["stmts"])
 		mScope.usesFuncArgs = detectUsesFuncArgs(stmts)
+		collectMutatedArrayVars(stmts, mScope)
 		paramsSig, paramSetup, _ := e.buildParams(asNodeSlice(st["params"]), mScope, mScope.usesFuncArgs)
 		collectRefVars(stmts, mScope)
 		e.pushScope(mScope)

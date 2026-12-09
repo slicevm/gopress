@@ -177,6 +177,25 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		}
 		return wrapResp(wpq.Posts, nil)
 
+	case "wp_query":
+		var qa query.QueryArgs
+		if raw, err := json.Marshal(p); err == nil {
+			_ = json.Unmarshal(raw, &qa)
+		}
+		if qa.PostsPerPage == 0 {
+			qa.PostsPerPage = 10
+		}
+		wpq, err := e.Repo.Execute(ctx, qa, e.BaseHooks, false)
+		if err != nil {
+			return wrapResp(nil, err)
+		}
+		return wrapResp(map[string]any{
+			"posts":         wpq.Posts,
+			"found_posts":   wpq.FoundPosts,
+			"max_num_pages": wpq.MaxNumPages,
+			"post_count":    wpq.PostCount,
+		}, nil)
+
 	case "wp_insert_post":
 		var post query.Post
 		if raw, err := json.Marshal(p); err == nil {

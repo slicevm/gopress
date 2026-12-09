@@ -31,7 +31,7 @@ func TestWooCommercePhaseBEmpirical(t *testing.T) {
 	}
 	defer wpdb.Close()
 
-	// Clone core WordPress table structures from `wordpress` DB into `wc_phaseb_test`
+	// Clone core WordPress table structures from `wordpress` DB into `wc_phaseb_test` and reset test rows for determinism
 	for _, tbl := range []string{
 		"wp_options", "wp_posts", "wp_postmeta", "wp_users", "wp_usermeta",
 		"wp_terms", "wp_term_taxonomy", "wp_term_relationships", "wp_termmeta",
@@ -40,6 +40,14 @@ func TestWooCommercePhaseBEmpirical(t *testing.T) {
 		if _, err := wpdb.Exec(ctx, fmt.Sprintf("CREATE TABLE IF NOT EXISTS wc_phaseb_test.%s LIKE wordpress.%s", tbl, tbl)); err != nil {
 			t.Fatalf("clone %s: %v", tbl, err)
 		}
+	}
+	for _, tbl := range []string{
+		"wp_posts", "wp_postmeta", "wp_term_relationships", "wp_comments", "wp_commentmeta",
+		"wp_wc_product_meta_lookup", "wp_woocommerce_sessions", "wp_wc_orders",
+		"wp_wc_order_addresses", "wp_wc_order_operational_data", "wp_wc_orders_meta",
+		"wp_woocommerce_order_items", "wp_woocommerce_order_itemmeta",
+	} {
+		_, _ = wpdb.Exec(ctx, fmt.Sprintf("TRUNCATE TABLE wc_phaseb_test.%s", tbl))
 	}
 
 	cfg := config.FromEnv()
@@ -78,17 +86,22 @@ func TestWooCommercePhaseBEmpirical(t *testing.T) {
 	if tsDir == "" {
 		tsDir = `C:\Users\shlom\.gemini\antigravity\brain\66c59948-2ec5-4e15-9046-b549b0122f68\scratch\wc_bundle\plugins\woocommerce\ts`
 	}
-	diagSrc, err := os.ReadFile(filepath.Join(tsDir, "diag_boot.ts"))
+	entryPath := filepath.Join(tsDir, "index.ts")
+	if _, err := os.Stat(entryPath); err != nil {
+		entryPath = filepath.Join(tsDir, "diag_boot.ts")
+	}
+	diagSrc, err := os.ReadFile(entryPath)
 	if err != nil {
-		t.Fatalf("read diag_boot.ts: %v", err)
+		t.Fatalf("read %s: %v", entryPath, err)
 	}
 	lines := strings.Split(string(diagSrc), "\n")
 	var imports, regs []string
 	for _, l := range lines {
-		if strings.HasPrefix(l, `import { register as reg_`) {
-			imports = append(imports, l)
-		} else if strings.HasPrefix(l, "  reg_") {
-			regs = append(regs, l)
+		trim := strings.TrimSpace(l)
+		if strings.HasPrefix(trim, `import { register as reg_`) {
+			imports = append(imports, trim)
+		} else if strings.HasPrefix(trim, "reg_") && strings.HasSuffix(trim, "(ctx);") {
+			regs = append(regs, "  "+trim)
 		}
 	}
 
@@ -103,7 +116,7 @@ func TestWooCommercePhaseBEmpirical(t *testing.T) {
 const t0 = Date.now();
 const ctx = new PhpContext();
 const bridge = new HostBridge({ rpcUrl: %q, token: "", homeUrl: "http://localhost:8080", siteUrl: "http://localhost:8080", themeSlug: "twentytwentyone" });
-bridge.reqId = "wc_phaseb_req_1";
+bridge.reqId = "wc_phasec_req_1";
 bridge.seedOptions({
   blogname: "GoPress Woo Store",
   siteurl: "http://localhost:8080",
@@ -125,14 +138,16 @@ ctx.callFn("do_action", ["setup_theme"]);
 ctx.callFn("do_action", ["after_setup_theme"]);
 ctx.callFn("do_action", ["init"]);
 ctx.callFn("do_action", ["wp_loaded"]);
+ctx.callFn("do_action", ["rest_api_init"]);
 console.log("[1] Booted WooCommerce in", Date.now() - t0, "ms");
 
-// Step 2: Run REAL WC_Install::create_tables() via dbDelta()!
+// Step 2: Run REAL WC_Install::create_tables() + create_terms() via dbDelta()!
 try {
   const tInst = Date.now();
   const WC_Install = ctx.getClass("WC_Install", true);
   if (WC_Install && typeof WC_Install.__m_create_tables === "function") {
     const res = WC_Install.__m_create_tables();
+    if (typeof WC_Install.__m_create_terms === "function") WC_Install.__m_create_terms();
     console.log("[2] WC_Install::create_tables() OK in", Date.now() - tInst, "ms | result:", res instanceof Object && typeof res.toPlain === "function" ? JSON.stringify(res.toPlain()) : res);
   } else {
     console.log("[2] WC_Install class:", Boolean(WC_Install));
@@ -161,48 +176,34 @@ try {
     if (loaded) {
       console.log("[3] wc_get_product() -> name:", loaded.__m_get_name(), "| sku:", loaded.__m_get_sku(), "| price:", loaded.__m_get_price(), "| html:", loaded.__m_get_price_html());
     } else {
-      console.log("[3] wc_get_product() returned:", loaded, "get_post_type:", ctx.callFn("get_post_type", [prodId]), "get_post:", JSON.stringify(ctx.callFn("get_post", [prodId])));
-      try {
-        const p2 = new ProdCls(prodId);
-        console.log("[3] direct new ProdCls(prodId) OK -> name:", p2.__m_get_name(), "| price:", p2.__m_get_price());
-      } catch (e2: any) {
-        console.log("[3] direct new ProdCls(prodId) THREW:", e2 && e2.stack ? e2.stack : e2);
-      }
+      console.log("[3] wc_get_product() returned:", loaded);
     }
-  } else {
-    console.log("[3] WC_Product_Simple class NOT FOUND");
   }
 } catch (e: any) {
   console.log("[3] Product ERROR:", e && e.stack ? e.stack : e);
 }
 
-// Step 4: Render [products] shortcode!
+// Step 4: Render [products cache="false"] shortcode!
 try {
-  const html = ctx.callFn("do_shortcode", ["[products]"]);
-  console.log("[4] [products] shortcode len:", String(html).length, "| preview:", String(html).slice(0, 400).replace(/\s+/g, " "));
+  const html = ctx.callFn("do_shortcode", ['[products cache="false"]']);
+  console.log("[4] [products] shortcode len:", String(html).length, "| preview:", String(html).slice(0, 600).replace(/\s+/g, " "));
 } catch (e: any) {
   console.log("[4] [products] ERROR:", e && e.stack ? e.stack : e);
 }
 
-// Step 5: Initialize guest session + cart, add product to cart, verify subtotal & Set-Cookie!
+// Step 5: Initialize guest session + cart, add product to cart, verify subtotal, grand total & Set-Cookie!
 try {
   const wc = ctx.callFn("WC", []);
   if (wc) {
-    console.log("[5a] initializing session...");
     if (typeof wc.__m_initialize_session === "function") wc.__m_initialize_session();
-    console.log("[5b] session initialized:", Boolean(wc.session), "| initializing cart...");
     if (typeof wc.__m_initialize_cart === "function") wc.__m_initialize_cart();
-    console.log("[5c] cart initialized:", Boolean(wc.cart), "| setting session cookie...");
     if (wc.session && typeof wc.session.__m_set_customer_session_cookie === "function") {
       wc.session.__m_set_customer_session_cookie(true);
     }
-    console.log("[5d] adding to cart prodId=", prodId);
     if (wc.cart && prodId > 0) {
       const key = wc.cart.__m_add_to_cart(prodId, 2);
       wc.cart.__m_calculate_totals();
       console.log("[5] add_to_cart key:", key, "| count:", wc.cart.__m_get_cart_contents_count(), "| subtotal:", wc.cart.__m_get_subtotal(), "| total:", wc.cart.__m_get_total("edit"));
-    } else {
-      console.log("[5] wc.cart:", Boolean(wc.cart), "prodId:", prodId);
     }
     if (wc.session && typeof wc.session.__m_save_data === "function") {
       wc.session.__m_save_data();
@@ -211,6 +212,55 @@ try {
   }
 } catch (e: any) {
   console.log("[5] Cart/Session ERROR:", e && e.stack ? e.stack : e);
+}
+
+// Step 6: Create and persist a REAL WC_Order, then reload via wc_get_order()!
+try {
+  const order = ctx.callFn("wc_create_order", []);
+  if (order && prodId > 0) {
+    const prod = ctx.callFn("wc_get_product", [prodId]);
+    order.__m_add_product(prod, 2);
+    order.__m_set_billing_first_name("Ada");
+    order.__m_set_billing_last_name("Lovelace");
+    order.__m_set_billing_email("ada@gopress.dev");
+    order.__m_set_billing_city("San Francisco");
+    order.__m_set_billing_country("US");
+    order.__m_calculate_totals();
+    const oid = order.__m_save();
+    const reloaded = ctx.callFn("wc_get_order", [oid]);
+    console.log("[6] WC_Order saved ID:", oid, "| liveTotal:", order.__m_get_total(), "| reloaded:", Boolean(reloaded), "| total:", reloaded?.__m_get_total?.(), "| email:", reloaded?.__m_get_billing_email?.(), "| name:", reloaded?.__m_get_formatted_billing_full_name?.(), "| items:", reloaded?.__m_get_items?.()?.length, "| status:", reloaded?.__m_get_status?.());
+    if (!reloaded) {
+      const dsCls = ctx.getClass("WC_Data_Store", true);
+      const ds = dsCls.__m_load("order");
+      console.log("[6] debug ds:", ds?.__m_get_current_class_name?.(), "order_type:", ds?.__m_get_order_type?.(oid), "post:", JSON.stringify(ctx.callFn("get_post", [oid])));
+    }
+  }
+} catch (e: any) {
+  console.log("[6] Order ERROR:", e && e.stack ? e.stack : e);
+}
+
+// Step 7: Inspect & invoke a registered WooCommerce REST route (/wc/store/v1/products or /wc/v3/products)!
+try {
+  let matchedRoute: any = null;
+  const wcRoutes: string[] = [];
+  for (const r of bridge.restRoutes.values()) {
+    const full = "/" + r.namespace.replace(/^\/+|\/+$/g, "") + "/" + r.route.replace(/^\/+/, "");
+    wcRoutes.push(full);
+    if (!matchedRoute && (full === "/wc/store/v1/products" || full === "/wc/v3/products") && r.methods.includes("GET")) {
+      matchedRoute = { full, r };
+    }
+  }
+  console.log("[7] REST routes registered:", wcRoutes.length, "| sample:", wcRoutes.slice(0, 8).join(", "));
+  if (matchedRoute) {
+    const ReqCls = ctx.getClass("WP_REST_Request", false);
+    const req = new ReqCls("GET", matchedRoute.full);
+    const resp = ctx.callCallable(matchedRoute.r.cb, [req]);
+    const data = resp && typeof resp.get_data === "function" ? resp.get_data() : resp;
+    const plain = data && typeof data.toPlain === "function" ? data.toPlain() : data;
+    console.log("[7] REST", matchedRoute.full, "respType:", resp?.constructor?.name, "preview:", JSON.stringify(plain).slice(0, 400));
+  }
+} catch (e: any) {
+  console.log("[7] REST ERROR:", e && e.stack ? e.stack : e);
 }
 `)
 
@@ -244,14 +294,18 @@ try {
 	if runErr != nil {
 		t.Fatalf("SliceVM run failed: %v", runErr)
 	}
-	if len(wcTables) < 30 {
-		t.Fatalf("expected >= 30 WooCommerce custom tables, got %d", len(wcTables))
+	if len(wcTables) < 36 {
+		t.Fatalf("expected >= 36 WooCommerce custom tables (including HPOS), got %d", len(wcTables))
 	}
 	for _, want := range []string{
 		"name: GoPress Mechanical Keyboard | sku: GP-KB-01 | price: 149.99",
-		"count: 2 | subtotal: 299.98",
+		`<h2 class="woocommerce-loop-product__title">GoPress Mechanical Keyboard</h2>`,
+		`href="http://localhost:8080/product/gopress-mechanical-keyboard/"`,
+		"count: 2 | subtotal: 299.98 | total: 299.98",
 		"wp_woocommerce_session_",
 		"woocommerce_items_in_cart=1",
+		"reloaded: true | total: 299.98 | email: ada@gopress.dev | name: Ada Lovelace | items: 1 | status: pending",
+		`REST /wc/store/v1/products respType: WP_REST_Response_RT preview: [{"id":1,"name":"GoPress Mechanical Keyboard"`,
 	} {
 		if !strings.Contains(outStr, want) {
 			t.Errorf("missing expected WooCommerce empirical output %q", want)

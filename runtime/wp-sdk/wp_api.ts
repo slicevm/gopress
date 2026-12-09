@@ -846,13 +846,133 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       this.jsonParams.unset(key);
     }
   }
+  class WP_REST_Controller_RT {
+    static __php_meta = { n: "WP_REST_Controller", p: "", i: [], f: 0, file: "", m: {}, pr: {} };
+    namespace = "";
+    rest_base = "";
+    schema: any = null;
+    register_routes() {}
+    get_items_permissions_check(_req?: any) { return new WP_Error("invalid-method", "Method not implemented.", { status: 405 }); }
+    get_items(_req?: any) { return new WP_Error("invalid-method", "Method not implemented.", { status: 405 }); }
+    get_item_permissions_check(_req?: any) { return new WP_Error("invalid-method", "Method not implemented.", { status: 405 }); }
+    get_item(_req?: any) { return new WP_Error("invalid-method", "Method not implemented.", { status: 405 }); }
+    create_item_permissions_check(_req?: any) { return new WP_Error("invalid-method", "Method not implemented.", { status: 405 }); }
+    create_item(_req?: any) { return new WP_Error("invalid-method", "Method not implemented.", { status: 405 }); }
+    update_item_permissions_check(_req?: any) { return new WP_Error("invalid-method", "Method not implemented.", { status: 405 }); }
+    update_item(_req?: any) { return new WP_Error("invalid-method", "Method not implemented.", { status: 405 }); }
+    delete_item_permissions_check(_req?: any) { return new WP_Error("invalid-method", "Method not implemented.", { status: 405 }); }
+    delete_item(_req?: any) { return new WP_Error("invalid-method", "Method not implemented.", { status: 405 }); }
+    prepare_item_for_database(_req?: any) { return new WP_Error("invalid-method", "Method not implemented.", { status: 405 }); }
+    prepare_item_for_response(_item?: any, _req?: any) { return new WP_Error("invalid-method", "Method not implemented.", { status: 405 }); }
+    prepare_response_for_collection(resp: any) {
+      if (!(resp instanceof WP_REST_Response_RT)) return resp;
+      const data = resp.get_data();
+      const out = data instanceof PhpArray ? data.clone() : PhpArray.from(data ?? {});
+      const links = resp.get_links();
+      if (links && links.length > 0) out.set("_links", links);
+      return out;
+    }
+    filter_response_by_context(data: any, _context: any = "view") { return data; }
+    get_item_schema() { return this.add_additional_fields_schema(new PhpArray()); }
+    get_public_item_schema() {
+      const schema = typeof (this as any).__m_get_item_schema === "function" ? (this as any).__m_get_item_schema() : this.get_item_schema();
+      return PhpArray.from(deref(schema));
+    }
+    get_collection_params() {
+      return PhpArray.from({
+        context: this.get_context_param(),
+        page: { description: "Current page of the collection.", type: "integer", default: 1, minimum: 1 },
+        per_page: { description: "Maximum number of items to be returned.", type: "integer", default: 10, minimum: 1, maximum: 100 },
+        search: { description: "Limit results to those matching a string.", type: "string" },
+      });
+    }
+    get_context_param(args: any = new PhpArray()) {
+      const out = PhpArray.from({ description: "Scope under which the request is made.", type: "string", default: "view" });
+      for (const [k, v] of PhpArray.from(deref(args)).entries()) out.set(k, v);
+      return out;
+    }
+    add_additional_fields_to_object(prepared: any, _req?: any) { return prepared; }
+    update_additional_fields_for_object(_obj?: any, _req?: any) { return true; }
+    add_additional_fields_schema(schema: any) { return schema; }
+    get_additional_fields(_objType?: any) { return new PhpArray(); }
+    get_object_type() { return null; }
+    get_fields_for_response(_req?: any) {
+      const schema = typeof (this as any).__m_get_item_schema === "function" ? (this as any).__m_get_item_schema() : this.get_item_schema();
+      const props = schema instanceof PhpArray ? schema.get("properties") : null;
+      return props instanceof PhpArray ? PhpArray.from(props.keys()) : new PhpArray();
+    }
+    get_endpoint_args_for_item_schema(method = "POST") {
+      const schema = typeof (this as any).__m_get_item_schema === "function" ? (this as any).__m_get_item_schema() : this.get_item_schema();
+      const props = schema instanceof PhpArray ? schema.get("properties") : null;
+      const out = new PhpArray();
+      if (props instanceof PhpArray) {
+        for (const [k, prop] of props.entries()) {
+          const p = PhpArray.from(deref(prop));
+          if (phpBool(p.get("readonly"))) continue;
+          if (phpStr(method) === "POST" && p.has("default")) p.set("default", p.get("default"));
+          out.set(k, p);
+        }
+      }
+      return out;
+    }
+  }
+  class WP_REST_Posts_Controller_RT extends WP_REST_Controller_RT {
+    static __php_meta = { n: "WP_REST_Posts_Controller", p: "WP_REST_Controller", i: [], f: 0, file: "", m: {}, pr: {} };
+    post_type = "post";
+    constructor(postType = "post") {
+      super();
+      this.post_type = phpStr(postType || "post");
+      this.namespace = "wp/v2";
+      this.rest_base = this.post_type + "s";
+    }
+  }
+  class WP_REST_Terms_Controller_RT extends WP_REST_Controller_RT {
+    static __php_meta = { n: "WP_REST_Terms_Controller", p: "WP_REST_Controller", i: [], f: 0, file: "", m: {}, pr: {} };
+    taxonomy = "category";
+    constructor(taxonomy = "category") {
+      super();
+      this.taxonomy = phpStr(taxonomy || "category");
+      this.namespace = "wp/v2";
+      this.rest_base = this.taxonomy;
+    }
+  }
   ctx.defineClass("WP_REST_Server", WP_REST_Server_RT);
   ctx.defineClass("WP_REST_Response", WP_REST_Response_RT);
   ctx.defineClass("WP_REST_Request", WP_REST_Request_RT);
+  ctx.defineClass("WP_REST_Controller", WP_REST_Controller_RT);
+  ctx.defineClass("WP_REST_Posts_Controller", WP_REST_Posts_Controller_RT);
+  ctx.defineClass("WP_REST_Terms_Controller", WP_REST_Terms_Controller_RT);
   ctx.defineFn("rest_get_server", () => new WP_REST_Server_RT());
+  ctx.defineFn("rest_get_url_prefix", () => phpStr(ctx.callFn("apply_filters", ["rest_url_prefix", "wp-json"])) || "wp-json");
+  ctx.defineFn("rest_authorization_required_code", () => (ctx.callFn("is_user_logged_in") ? 403 : 401));
+  ctx.defineFn("rest_validate_request_arg", () => true);
+  ctx.defineFn("rest_sanitize_request_arg", (v: any) => v);
+  ctx.defineFn("rest_parse_date", (dateStr: any, forceUtc = false) => {
+    const s = phpStr(dateStr).trim();
+    if (!s) return false;
+    const d = new Date(s.includes("T") || s.endsWith("Z") ? s : s.replace(" ", "T") + (phpBool(forceUtc) ? "Z" : ""));
+    return Number.isNaN(d.getTime()) ? false : Math.floor(d.getTime() / 1000);
+  });
+  ctx.defineFn("mysql_to_rfc3339", (dateStr: any) => {
+    const s = phpStr(dateStr).trim();
+    if (!s || s.startsWith("0000-00-00")) return "";
+    return s.replace(" ", "T");
+  });
+  ctx.defineFn("_prime_post_caches", () => {});
+  ctx.defineFn("update_meta_cache", () => true);
+  ctx.defineFn("update_object_term_cache", () => true);
+  ctx.defineFn("clean_post_cache", (post: any) => {
+    const id = typeof post === "object" && post?.ID ? phpInt(post.ID) : phpInt(post);
+    if (id > 0) ctx.callFn("wp_cache_delete", [id, "posts"]);
+  });
+  ctx.defineFn("clean_term_cache", () => {});
+  ctx.defineFn("clean_user_cache", () => {});
+  ctx.defineFn("clean_object_term_cache", () => {});
+  ctx.defineFn("clean_comment_cache", () => {});
   ctx.defineFn("rest_url", (path = "") => {
     const clean = phpStr(path).replace(/^\/+/, "");
-    return `${bridge.cfg.homeUrl.replace(/\/+$/, "")}/wp-json/${clean}`;
+    const prefix = phpStr(ctx.callFn("rest_get_url_prefix"));
+    return `${bridge.cfg.homeUrl.replace(/\/+$/, "")}/${prefix}/${clean}`;
   });
   ctx.defineFn("rest_ensure_response", (resp: any) =>
     resp instanceof WP_REST_Response_RT || resp instanceof WP_Error ? resp : new WP_REST_Response_RT(resp)

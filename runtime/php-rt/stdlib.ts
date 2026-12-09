@@ -27,9 +27,12 @@ export {
   phpPropGet,
   phpPropIsset,
   phpPropSet,
+  phpPropEnsureArr,
   phpPropUnset,
   phpSet,
+  phpSetPath,
   phpStr,
+  phpVal,
 } from "./coercion.ts";
 export { compilePcre } from "./pcre.ts";
 export { isSerialized, isSerializedString, phpSerialize, phpUnserialize } from "./serialize.ts";

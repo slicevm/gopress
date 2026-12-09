@@ -228,6 +228,66 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   ctx.defineFn("sanitize_key", (s: any) => phpStr(s).toLowerCase().replace(/[^a-z0-9_-]/g, ""));
   ctx.defineFn("sanitize_html_class", (s: any) => phpStr(s).replace(/[^A-Za-z0-9_-]/g, ""));
   ctx.defineFn("sanitize_email", (s: any) => phpStr(s).trim().replace(/[^a-zA-Z0-9.!#$%&'*+/=?^_`{|}~@-]/g, ""));
+  ctx.defineFn("is_email", (email: any) => {
+    const e = phpStr(email).trim();
+    if (e.length < 6 || !e.includes("@")) return false;
+    const parts = e.split("@");
+    if (parts.length !== 2) return false;
+    const [local, domain] = parts;
+    if (!local || !domain || !domain.includes(".") || domain.startsWith(".") || domain.endsWith(".")) return false;
+    if (!/^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+$/.test(local)) return false;
+    if (!/^[a-zA-Z0-9.-]+$/.test(domain)) return false;
+    return ctx.callFn("apply_filters", ["is_email", e, email, null]);
+  });
+  ctx.defineFn("wp_parse_list", (list: any) => {
+    const d = deref(list);
+    if (d instanceof PhpArray) return d.clone();
+    if (Array.isArray(d)) return PhpArray.from(d);
+    const s = phpStr(d).trim();
+    if (!s) return new PhpArray();
+    return PhpArray.from(s.split(/[\s,]+/).filter(Boolean));
+  });
+  ctx.defineFn("wp_parse_id_list", (list: any) => {
+    const items: PhpArray = ctx.callFn("wp_parse_list", [list]);
+    const seen = new Set<number>();
+    const out = new PhpArray();
+    for (const item of items.values()) {
+      const raw = item && typeof item === "object" && "ID" in item ? item.ID : item;
+      const n = Math.abs(phpInt(raw));
+      if (!seen.has(n)) {
+        seen.add(n);
+        out.push(n);
+      }
+    }
+    return out;
+  });
+  ctx.defineFn("wp_parse_slug_list", (list: any) => {
+    const items: PhpArray = ctx.callFn("wp_parse_list", [list]);
+    const seen = new Set<string>();
+    const out = new PhpArray();
+    for (const item of items.values()) {
+      const slug = phpStr(ctx.callFn("sanitize_title", [item]));
+      if (slug && !seen.has(slug)) {
+        seen.add(slug);
+        out.push(slug);
+      }
+    }
+    return out;
+  });
+  ctx.defineFn("wp_kses_normalize_entities", (s: any) =>
+    phpStr(s).replace(/&(?!(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);)/g, "&amp;")
+  );
+  ctx.defineFn("wp_normalize_path", (p: any) => {
+    let s = phpStr(p).replace(/\\/g, "/");
+    s = s.replace(/\/+/g, "/");
+    if (s.length >= 2 && s[1] === ":") s = s[0].toUpperCase() + s.slice(1);
+    return s;
+  });
+  ctx.defineFn("sanitize_mime_type", (s: any) => phpStr(s).replace(/[^-+*.a-zA-Z0-9/]/g, ""));
+  ctx.defineFn("sanitize_hex_color", (c: any) => {
+    const s = phpStr(c).trim();
+    return /^#([A-Fa-f0-9]{3}|[A-Fa-f0-9]{6})$/.test(s) ? s : "";
+  });
   ctx.defineFn("absint", (v: any) => Math.abs(phpInt(v)));
   ctx.defineFn("is_wp_error", (v: any) => deref(v) instanceof WP_Error);
   ctx.defineFn("trailingslashit", (s: any) => phpStr(s).replace(/\/+$/, "") + "/");
