@@ -16,6 +16,8 @@ type ModuleOCap struct {
 	MemoryMB     uint64   `json:"memory_mb"`
 	AllowDBWrite bool     `json:"allow_db_write"`
 	AllowMail    bool     `json:"allow_mail"`
+	Replicas     int      `json:"replicas,omitempty"`
+	MaxReplicas  int      `json:"max_replicas,omitempty"`
 }
 
 // ModuleManifest mirrors the manifest.json stored alongside each module's ts/ and .cas archive.
@@ -67,6 +69,8 @@ type SandboxTelemetry struct {
 	Shortcodes         []string   `json:"shortcodes"`
 	RestNamespaces     []string   `json:"rest_namespaces"`
 	ExportedFunctions  int        `json:"exported_functions"`
+	Replicas           int        `json:"replicas,omitempty"`
+	MaxReplicas        int        `json:"max_replicas,omitempty"`
 	OCap               ModuleOCap `json:"ocap"`
 	Error              string     `json:"error,omitempty"`
 }

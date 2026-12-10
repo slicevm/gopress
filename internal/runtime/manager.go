@@ -59,7 +59,8 @@ type SandboxManager struct {
 	routingVer       atomic.Uint64
 	activeReqs       sync.Map // req_id -> *lifecycle.RequestContext for cross-sandbox correlation
 	mu               sync.RWMutex
-	instances        map[string]*SliceInstance // key: "plugin:<slug>" or "theme:<slug>"
+	instances        map[string]*SliceInstance // key: "plugin:<slug>" or "theme:<slug>" (primary replica)
+	pools            map[string]*SandboxPool   // key: "plugin:<slug>" or "theme:<slug>" (1..N replica pool)
 	byToken          map[string]*SliceInstance // authenticates incoming Host RPC calls per sandbox
 	bySlug           map[string]*SliceInstance // quick lookup by slug
 	activeTheme      string
@@ -127,6 +128,7 @@ func StartSandboxManager(ctx context.Context, eng *lifecycle.Engine, bundleDir, 
 		sliceBin:       sliceBin,
 		auditSec:       auditSecrets,
 		instances:      make(map[string]*SliceInstance),
+		pools:          make(map[string]*SandboxPool),
 		byToken:        make(map[string]*SliceInstance),
 		bySlug:         make(map[string]*SliceInstance),
 		shortcodeOwner: make(map[string]*SliceInstance),
@@ -181,21 +183,42 @@ func StartSandboxManager(ctx context.Context, eng *lifecycle.Engine, bundleDir, 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			rcfg := ResolveReplicaConfig(manifest)
 			inst, err := mgr.spawnAndBoot(ctx, manifest)
-			startMu.Lock()
-			defer startMu.Unlock()
 			if err != nil {
+				startMu.Lock()
 				log.Printf("[gopress:sandbox] WARNING: module %s:%s failed to boot: %v", manifest.Kind, manifest.Slug, err)
 				if firstErr == nil {
 					firstErr = err
 				}
+				startMu.Unlock()
 				return
 			}
-			mgr.registerInstance(inst)
-			log.Printf("[gopress:sandbox] WARM %s:%s ready in %dms (cas=%dKB, fns=%d, shortcodes=%v, fuel=%dM, mem=%dMB)",
-				manifest.Kind, manifest.Slug, inst.bootMs, manifest.CASBytes/1024,
+			pool := mgr.createPool(manifest, rcfg, inst)
+			// Pre-warm any configured static replicas (e.g. GOPRESS_SANDBOX_REPLICAS="woocommerce=2") in parallel
+			if rcfg.MinReplicas > 1 {
+				var repWG sync.WaitGroup
+				for r := 1; r < rcfg.MinReplicas; r++ {
+					repWG.Add(1)
+					go func() {
+						defer repWG.Done()
+						if rep, rErr := mgr.spawnAndBoot(ctx, manifest); rErr == nil {
+							pool.AddReplica(rep)
+						} else {
+							log.Printf("[gopress:pool] WARNING: replica spawn for %s:%s failed: %v", manifest.Kind, manifest.Slug, rErr)
+						}
+					}()
+				}
+				repWG.Wait()
+			}
+			startMu.Lock()
+			mgr.registerInstancePool(inst, pool)
+			reps, maxReps := pool.Counts()
+			log.Printf("[gopress:sandbox] WARM %s:%s ready in %dms (replicas=%d/%d, cas=%dKB, fns=%d, shortcodes=%v, fuel=%dM, mem=%dMB)",
+				manifest.Kind, manifest.Slug, inst.bootMs, reps, maxReps, manifest.CASBytes/1024,
 				len(inst.bootManifest.ExportedFunctions), inst.bootManifest.Shortcodes,
 				manifest.OCap.FuelLimit/1_000_000, manifest.OCap.MemoryMB)
+			startMu.Unlock()
 		}()
 	}
 	wg.Wait()
@@ -299,7 +322,7 @@ func (m *SandboxManager) spawnAndBoot(ctx context.Context, man *ModuleManifest) 
 			Manifest BootManifest `json:"manifest"`
 			Error    string       `json:"error"`
 		}
-		err := inst.call(ctx, map[string]any{
+		err := inst.callDirect(ctx, map[string]any{
 			"op":          "boot",
 			"rpc_url":     m.hostRPCURL,
 			"site_url":    m.engine.Cfg.SiteURL,
@@ -332,13 +355,95 @@ func (m *SandboxManager) unmapToken(tok string) {
 	m.mu.Unlock()
 }
 
-func (m *SandboxManager) registerInstance(inst *SliceInstance) {
+func (m *SandboxManager) createPool(man *ModuleManifest, rcfg ReplicaConfig, primary *SliceInstance) *SandboxPool {
+	return newSandboxPool(
+		man,
+		rcfg,
+		primary,
+		func(ctx context.Context) (*SliceInstance, error) {
+			rep, err := m.spawnAndBoot(ctx, man)
+			if err != nil {
+				return nil, err
+			}
+			m.warmReplica(ctx, rep)
+			return rep, nil
+		},
+		func(inst *SliceInstance) {
+			if inst != nil {
+				m.unmapToken(inst.token)
+			}
+		},
+	)
+}
+
+func (m *SandboxManager) warmReplica(ctx context.Context, rep *SliceInstance) {
+	m.mu.RLock()
+	remoteFns := m.allRemoteFns
+	remoteClasses := m.allRemoteClasses
+	remoteShortcodes := m.allShortcodes
+	var oh []string
+	for _, tag := range m.allRemoteHooks {
+		for _, hr := range m.hooksByTag[tag] {
+			if hr.moduleSlug != rep.Manifest.Slug {
+				oh = append(oh, tag)
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+
+	rep.mu.Lock()
+	rep.otherHooks = oh
+	rep.mu.Unlock()
+
+	optsSnap := m.engine.Options.Snapshot()
+	optsVer := m.engine.Options.Version()
+	curVer := m.routingVer.Load()
+	var out map[string]any
+	if err := rep.callDirect(ctx, map[string]any{
+		"op":                "warm",
+		"rpc_url":           m.hostRPCURL,
+		"site_url":          m.engine.Cfg.SiteURL,
+		"home_url":          m.engine.Cfg.HomeURL,
+		"options":           optsSnap,
+		"options_ver":       optsVer,
+		"routing_ver":       curVer,
+		"remote_fns":        remoteFns,
+		"remote_classes":    remoteClasses,
+		"remote_shortcodes": remoteShortcodes,
+		"remote_hooks":      oh,
+	}, &out); err == nil {
+		rep.lastOptionsVer.Store(optsVer)
+		rep.lastRoutingVer.Store(curVer)
+	}
+}
+
+func (m *SandboxManager) registerInstancePool(inst *SliceInstance, pool *SandboxPool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := inst.Manifest.Kind + ":" + inst.Manifest.Slug
 	m.instances[key] = inst
+	if pool != nil {
+		m.pools[key] = pool
+	}
 	m.bySlug[inst.Manifest.Slug] = inst
 	m.byToken[inst.token] = inst
+}
+
+// ReleaseRequest clears per-request replica affinity across all pools once an HTTP request finishes.
+func (m *SandboxManager) ReleaseRequest(reqID string) {
+	if reqID == "" {
+		return
+	}
+	m.mu.RLock()
+	pools := make([]*SandboxPool, 0, len(m.pools))
+	for _, p := range m.pools {
+		pools = append(pools, p)
+	}
+	m.mu.RUnlock()
+	for _, p := range pools {
+		p.ReleaseRequest(reqID)
+	}
 }
 
 // rebuildRoutingAndPrewarm updates global routing tables, precomputes per-instance otherHooks slices
@@ -481,31 +586,42 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 
 	var wg sync.WaitGroup
 	for _, inst := range allInsts {
-		target := inst
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			target.mu.RLock()
-			oh := target.otherHooks
-			target.mu.RUnlock()
-			var out map[string]any
-			if err := target.call(ctx, map[string]any{
-				"op":                "warm",
-				"rpc_url":           m.hostRPCURL,
-				"site_url":          m.engine.Cfg.SiteURL,
-				"home_url":          m.engine.Cfg.HomeURL,
-				"options":           optsSnap,
-				"options_ver":       optsVer,
-				"routing_ver":       newVer,
-				"remote_fns":        remoteFns,
-				"remote_classes":    remoteClasses,
-				"remote_shortcodes": remoteShortcodes,
-				"remote_hooks":      oh,
-			}, &out); err == nil {
-				target.lastOptionsVer.Store(optsVer)
-				target.lastRoutingVer.Store(newVer)
+		inst.mu.RLock()
+		oh := inst.otherHooks
+		inst.mu.RUnlock()
+		reps := []*SliceInstance{inst}
+		if inst.pool != nil {
+			if pr := inst.pool.Replicas(); len(pr) > 0 {
+				reps = pr
 			}
-		}()
+		}
+		for _, rep := range reps {
+			target := rep
+			target.mu.Lock()
+			target.otherHooks = oh
+			target.mu.Unlock()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var out map[string]any
+				if err := target.callDirect(ctx, map[string]any{
+					"op":                "warm",
+					"rpc_url":           m.hostRPCURL,
+					"site_url":          m.engine.Cfg.SiteURL,
+					"home_url":          m.engine.Cfg.HomeURL,
+					"options":           optsSnap,
+					"options_ver":       optsVer,
+					"routing_ver":       newVer,
+					"remote_fns":        remoteFns,
+					"remote_classes":    remoteClasses,
+					"remote_shortcodes": remoteShortcodes,
+					"remote_hooks":      oh,
+				}, &out); err == nil {
+					target.lastOptionsVer.Store(optsVer)
+					target.lastRoutingVer.Store(newVer)
+				}
+			}()
+		}
 	}
 	wg.Wait()
 }
@@ -522,10 +638,14 @@ func (m *SandboxManager) HotSwapModule(ctx context.Context, moduleDir string) (*
 		return nil, err
 	}
 
+	newPool := m.createPool(man, ResolveReplicaConfig(man), newInst)
+
 	key := man.Kind + ":" + man.Slug
 	m.mu.Lock()
 	oldInst := m.instances[key]
+	oldPool := m.pools[key]
 	m.instances[key] = newInst
+	m.pools[key] = newPool
 	m.bySlug[man.Slug] = newInst
 	m.byToken[newInst.token] = newInst
 	if man.Kind == "theme" {
@@ -535,7 +655,9 @@ func (m *SandboxManager) HotSwapModule(ctx context.Context, moduleDir string) (*
 
 	m.rebuildRoutingAndPrewarm(ctx)
 
-	if oldInst != nil && oldInst != newInst {
+	if oldPool != nil && oldPool != newPool {
+		go oldPool.Close()
+	} else if oldInst != nil && oldInst != newInst {
 		m.unmapToken(oldInst.token)
 		go oldInst.close()
 	}
@@ -549,14 +671,19 @@ func (m *SandboxManager) DeactivateModule(ctx context.Context, kind, slug string
 	key := kind + ":" + slug
 	m.mu.Lock()
 	oldInst := m.instances[key]
+	oldPool := m.pools[key]
 	delete(m.instances, key)
+	delete(m.pools, key)
 	delete(m.bySlug, slug)
 	if oldInst != nil {
 		delete(m.byToken, oldInst.token)
 	}
 	m.mu.Unlock()
 
-	if oldInst != nil {
+	if oldPool != nil {
+		m.rebuildRoutingAndPrewarm(ctx)
+		go oldPool.Close()
+	} else if oldInst != nil {
 		m.rebuildRoutingAndPrewarm(ctx)
 		go oldInst.close()
 	}
@@ -627,15 +754,34 @@ func (m *SandboxManager) Stats() map[string]any {
 // Close shuts down every live SliceVM sandbox process and the shared Host RPC server.
 func (m *SandboxManager) Close() error {
 	m.mu.Lock()
-	insts := make([]*SliceInstance, 0, len(m.instances))
+	pools := make([]*SandboxPool, 0, len(m.pools))
+	pooled := make(map[*SliceInstance]bool)
+	for _, p := range m.pools {
+		pools = append(pools, p)
+		for _, r := range p.Replicas() {
+			pooled[r] = true
+		}
+	}
+	var loose []*SliceInstance
 	for _, inst := range m.instances {
-		insts = append(insts, inst)
+		if !pooled[inst] {
+			loose = append(loose, inst)
+		}
 	}
 	m.instances = make(map[string]*SliceInstance)
+	m.pools = make(map[string]*SandboxPool)
 	m.mu.Unlock()
 
 	var wg sync.WaitGroup
-	for _, inst := range insts {
+	for _, p := range pools {
+		target := p
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			target.Close()
+		}()
+	}
+	for _, inst := range loose {
 		target := inst
 		wg.Add(1)
 		go func() {

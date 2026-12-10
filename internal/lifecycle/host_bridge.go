@@ -198,12 +198,95 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		if err != nil {
 			return wrapResp(nil, err)
 		}
-		return wrapResp(map[string]any{
+		resp := map[string]any{
 			"posts":         wpq.Posts,
 			"found_posts":   wpq.FoundPosts,
 			"max_num_pages": wpq.MaxNumPages,
 			"post_count":    wpq.PostCount,
-		}, nil)
+		}
+		// Canonical WordPress WP_Query batch cache priming: collapse N+1 postmeta & term queries into 2 IN(...) queries!
+		if len(wpq.Posts) > 0 && strArg(p, "fields") == "" {
+			ids := make([]int64, 0, len(wpq.Posts))
+			for _, post := range wpq.Posts {
+				if post.ID > 0 {
+					ids = append(ids, post.ID)
+				}
+			}
+			primeMeta := true
+			if b, ok := p["update_post_meta_cache"].(bool); ok {
+				primeMeta = b
+			}
+			primeTerms := true
+			if b, ok := p["update_post_term_cache"].(bool); ok {
+				primeTerms = b
+			}
+			if primeMeta && len(ids) > 0 {
+				if mc, err2 := e.Repo.GetPostMetaBatch(ctx, ids); err2 == nil {
+					resp["meta_cache"] = mc
+				}
+			}
+			if primeTerms && len(ids) > 0 {
+				if tc, err2 := e.Repo.GetObjectTermsBatch(ctx, ids, nil); err2 == nil {
+					resp["term_cache"] = tc
+				}
+			}
+		}
+		return wrapResp(resp, nil)
+
+	case "prime_post_cache":
+		ids := int64SliceArg(p, "ids")
+		if len(ids) == 0 {
+			return wrapResp(map[string]any{"posts": map[int64]query.Post{}, "meta": map[int64]map[string][]any{}, "terms": map[int64]map[string][]query.Term{}}, nil)
+		}
+		posts, err := e.Repo.GetPostsBatch(ctx, ids)
+		if err != nil {
+			return wrapResp(nil, err)
+		}
+		out := map[string]any{"posts": posts}
+		primeMeta := true
+		if b, ok := p["update_meta"].(bool); ok {
+			primeMeta = b
+		}
+		primeTerms := true
+		if b, ok := p["update_terms"].(bool); ok {
+			primeTerms = b
+		}
+		if primeMeta {
+			if mc, err2 := e.Repo.GetPostMetaBatch(ctx, ids); err2 == nil {
+				out["meta"] = mc
+			}
+		}
+		if primeTerms {
+			if tc, err2 := e.Repo.GetObjectTermsBatch(ctx, ids, nil); err2 == nil {
+				out["terms"] = tc
+			}
+		}
+		return wrapResp(out, nil)
+
+	case "prime_meta_cache":
+		metaType := strArg(p, "meta_type")
+		ids := int64SliceArg(p, "ids")
+		switch metaType {
+		case "term":
+			mc, err := e.Repo.GetTermMetaBatch(ctx, ids)
+			return wrapResp(mc, err)
+		default:
+			mc, err := e.Repo.GetPostMetaBatch(ctx, ids)
+			return wrapResp(mc, err)
+		}
+
+	case "prime_object_term_cache":
+		ids := int64SliceArg(p, "ids")
+		var taxes []string
+		if rawT, ok := p["taxonomies"].([]any); ok {
+			for _, t := range rawT {
+				if s := strings.TrimSpace(fmt.Sprint(t)); s != "" {
+					taxes = append(taxes, s)
+				}
+			}
+		}
+		tc, err := e.Repo.GetObjectTermsBatch(ctx, ids, taxes)
+		return wrapResp(tc, err)
 
 	case "wp_insert_post":
 		var post query.Post
@@ -746,4 +829,33 @@ func int64Arg(m map[string]any, key string) int64 {
 		n, _ := strconv.ParseInt(fmt.Sprint(v), 10, 64)
 		return n
 	}
+}
+
+func int64SliceArg(m map[string]any, key string) []int64 {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil
+	}
+	raw, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]int64, 0, len(raw))
+	for _, item := range raw {
+		var n int64
+		switch x := item.(type) {
+		case int64:
+			n = x
+		case int:
+			n = int64(x)
+		case float64:
+			n = int64(x)
+		default:
+			n, _ = strconv.ParseInt(fmt.Sprint(item), 10, 64)
+		}
+		if n > 0 {
+			out = append(out, n)
+		}
+	}
+	return out
 }

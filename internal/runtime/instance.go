@@ -27,10 +27,13 @@ type SliceInstance struct {
 	cmd        *exec.Cmd
 	httpClient *http.Client
 	lazyStore  *LazyModuleStore
+	pool       *SandboxPool // Owning replica pool (for multi-instance dispatch + per-req_id affinity)
 	slotMu     sync.Mutex
 	slotCond   *sync.Cond
 	slotOwner  string // req_id currently executing inside this sandbox (allows same-request re-entrancy!)
 	slotDepth  int
+	waiters    atomic.Int32
+	lastUsedNs atomic.Int64
 	bootedAt   time.Time
 	bootMs     int64
 
@@ -91,6 +94,13 @@ func (inst *SliceInstance) close() {
 	}
 }
 
+func (inst *SliceInstance) pendingLoad() int {
+	inst.slotMu.Lock()
+	d := inst.slotDepth
+	inst.slotMu.Unlock()
+	return d + int(inst.waiters.Load())
+}
+
 func (inst *SliceInstance) acquireSlot(ctx context.Context, reqID string) func() {
 	if inst.slotCond == nil {
 		return func() {}
@@ -107,18 +117,30 @@ func (inst *SliceInstance) acquireSlot(ctx context.Context, reqID string) func()
 	}()
 
 	inst.slotMu.Lock()
+	waited := false
 	for inst.slotDepth > 0 && (reqID == "" || inst.slotOwner != reqID) {
 		if ctx.Err() != nil {
+			if waited {
+				inst.waiters.Add(-1)
+			}
 			inst.slotMu.Unlock()
 			close(done)
 			return nil
 		}
+		if !waited {
+			inst.waiters.Add(1)
+			waited = true
+		}
 		inst.slotCond.Wait()
+	}
+	if waited {
+		inst.waiters.Add(-1)
 	}
 	if inst.slotDepth == 0 {
 		inst.slotOwner = reqID
 	}
 	inst.slotDepth++
+	inst.lastUsedNs.Store(time.Now().UnixNano())
 	inst.slotMu.Unlock()
 	close(done)
 
@@ -130,11 +152,25 @@ func (inst *SliceInstance) acquireSlot(ctx context.Context, reqID string) func()
 			inst.slotOwner = ""
 			inst.slotCond.Broadcast()
 		}
+		inst.lastUsedNs.Store(time.Now().UnixNano())
 		inst.slotMu.Unlock()
 	}
 }
 
+// call routes through the owning SandboxPool when multi-replica pooling is enabled
+// (maintaining strict per-req_id affinity), or directly into this instance otherwise.
 func (inst *SliceInstance) call(ctx context.Context, payload map[string]any, dst any) error {
+	target := inst
+	if inst.pool != nil {
+		reqID, _ := payload["req_id"].(string)
+		if picked := inst.pool.Pick(reqID); picked != nil {
+			target = picked
+		}
+	}
+	return target.callDirect(ctx, payload, dst)
+}
+
+func (inst *SliceInstance) callDirect(ctx context.Context, payload map[string]any, dst any) error {
 	reqID, _ := payload["req_id"].(string)
 	release := inst.acquireSlot(ctx, reqID)
 	if release == nil {
@@ -202,6 +238,10 @@ func (inst *SliceInstance) telemetry(active bool) SandboxTelemetry {
 	} else if !inst.warmReady {
 		status = "starting"
 	}
+	reps, maxReps := 1, 1
+	if inst.pool != nil {
+		reps, maxReps = inst.pool.Counts()
+	}
 	return SandboxTelemetry{
 		Slug:              inst.Manifest.Slug,
 		Kind:              inst.Manifest.Kind,
@@ -222,6 +262,8 @@ func (inst *SliceInstance) telemetry(active bool) SandboxTelemetry {
 		Shortcodes:        append([]string{}, inst.bootManifest.Shortcodes...),
 		RestNamespaces:    nsList,
 		ExportedFunctions: len(inst.bootManifest.ExportedFunctions),
+		Replicas:          reps,
+		MaxReplicas:       maxReps,
 		OCap:              inst.Manifest.OCap,
 		Error:             inst.lastErr,
 	}

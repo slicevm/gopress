@@ -24,24 +24,24 @@ GoPress replaces WordPress's single-process Zend PHP runtime with a **high-concu
 ## Live Benchmarks & Safety Scorecard
 
 <!-- GOPRESS-BENCH:START -->
-> **Measured Live Benchmarks** (auto-updated `2026-12-09` via `gopress-bench --update-docs` with **7 active plugins including WooCommerce 11.3.1** on shared MariaDB 11.4 — see full [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)). Built-in L1 RAM + Valkey edge cache vs stock PHP 8.4 WordPress, plus pure uncached dynamic execution below:
+> **Measured Live Benchmarks** (auto-updated `2026-12-10` via `gopress-bench --update-docs` with **7 active plugins including WooCommerce 11.3.1** on shared MariaDB 11.4 — see full [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)). Built-in L1 RAM + Valkey edge cache vs stock PHP 8.4 WordPress, plus pure uncached dynamic execution below:
 
 | Route (`c=8, n=100` Built-In Edge Cache) | GoPress (`:8080`) | PHP 8.4 WordPress (`:8081`) | Speedup |
 | :--- | :---: | :---: | :---: |
-| **`/`** (Homepage (Full Stack)) | **8217 RPS** (`p50 0.55 ms`) | 4.6 RPS (`p50 524 ms`) | **1779× faster** |
-| **`/about/`** (About Page (ACF + TSF SEO)) | **3823 RPS** (`p50 1.29 ms`) | 5.2 RPS (`p50 580 ms`) | **731× faster** |
-| **`/contact/`** (Contact Page (CF7 Shortcode)) | **9542 RPS** (`p50 0.53 ms`) | 6.2 RPS (`p50 348 ms`) | **1539× faster** |
-| **`/shop/`** (WooCommerce Shop Catalog) | **6049 RPS** (`p50 0.54 ms`) | 5.0 RPS (`p50 649 ms`) | **1198× faster** |
-| **`/wp-json/wp/v2/posts`** (WP Core REST API (/posts)) | **9645 RPS** (`p50 0.53 ms`) | 5.9 RPS (`p50 375 ms`) | **1643× faster** |
-| **`/wp-json/wc/store/v1/products`** (WooCommerce Store API (/products)) | **10069 RPS** (`p50 0.52 ms`) | 12.4 RPS (`p50 214 ms`) | **809× faster** |
+| **`/`** (Homepage (Full Stack)) | **8684 RPS** (`p50 0.53 ms`) | 4.8 RPS (`p50 655 ms`) | **1791× faster** |
+| **`/about/`** (About Page (ACF + TSF SEO)) | **6543 RPS** (`p50 1.05 ms`) | 7.5 RPS (`p50 341 ms`) | **875× faster** |
+| **`/contact/`** (Contact Page (CF7 Shortcode)) | **8634 RPS** (`p50 1.03 ms`) | 6.7 RPS (`p50 379 ms`) | **1293× faster** |
+| **`/shop/`** (WooCommerce Shop Catalog) | **8536 RPS** (`p50 1.04 ms`) | 5.4 RPS (`p50 530 ms`) | **1578× faster** |
+| **`/wp-json/wp/v2/posts`** (WP Core REST API (/posts)) | **9519 RPS** (`p50 0.54 ms`) | 4.5 RPS (`p50 594 ms`) | **2097× faster** |
+| **`/wp-json/wc/store/v1/products`** (WooCommerce Store API (/products)) | **8301 RPS** (`p50 1.04 ms`) | 4.3 RPS (`p50 972 ms`) | **1944× faster** |
 
 | Pure Uncached Dynamic Route (`nocache=1`) | GoPress P50 | PHP 8.4 WordPress P50 | Dynamic Latency |
 | :--- | :---: | :---: | :---: |
-| **`/`** (Homepage (Uncached SSR)) | **586.2 ms** | 2310.0 ms | **3.94× faster** |
-| **`/shop/`** (WooCommerce Shop (Uncached SSR)) | **1118.5 ms** | 729.8 ms | 0.65× (`1.5×` slower) |
-| **`/wp-json/wc/store/v1/cart`** (WC Store API Cart (Uncached)) | **556.1 ms** | 340.6 ms | 0.61× (`1.6×` slower) |
+| **`/`** (Homepage (Uncached SSR)) | **565.7 ms** | 2331.8 ms | **4.12× faster** |
+| **`/shop/`** (WooCommerce Shop (Uncached SSR)) | **1036.6 ms** | 693.5 ms | 0.67× (`1.5×` slower) |
+| **`/wp-json/wc/store/v1/cart`** (WC Store API Cart (Uncached)) | **578.1 ms** | 366.2 ms | 0.63× (`1.6×` slower) |
 
-- **Memory & Bundle Footprint:** Go Core **`36.4 MB RSS`**, SliceVM Warm Pool (`8` isolated sandboxes) **`547.0 MB RSS`** (**`583.4 MB`** total stack, **`46.4 MB`** `.cas` bundles with SHA-256 on-demand lazy cold modules).
+- **Memory & Bundle Footprint:** Go Core **`34.9 MB RSS`**, SliceVM Warm Pool (`8` isolated sandboxes) **`542.9 MB RSS`** (**`577.8 MB`** total stack, **`46.7 MB`** `.cas` bundles with SHA-256 on-demand lazy cold modules).
 - **Security & Safety Audit:** **9 / 9 PASS** — Per-plugin OCap MicroVMs, Zero POP-Chain `unserialize`, Parameterized SQL, SSRF Guard, Egress DLP, and XML-RPC disabled.
 - **Real-World PHP Transpilation:** **4665 / 4667 clean PHP files (99.96%)** including unmodified **WooCommerce 11.3.1** (3,660 files), **ACF**, **Contact Form 7**, **Redirection**, **The SEO Framework**, and **Akismet**.
 <!-- GOPRESS-BENCH:END -->

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -523,11 +524,28 @@ func serializeValue(buf *bytes.Buffer, v any, depth int) error {
 			}
 		}
 		buf.WriteByte('}')
+	case map[string]string:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		fmt.Fprintf(buf, "a:%d:{", len(keys))
+		for _, k := range keys {
+			v := val[k]
+			fmt.Fprintf(buf, `s:%d:"%s";s:%d:"%s";`, len(k), k, len(v), v)
+		}
+		buf.WriteByte('}')
 	case map[string]any:
-		fmt.Fprintf(buf, "a:%d:{", len(val))
-		for k, item := range val {
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		fmt.Fprintf(buf, "a:%d:{", len(keys))
+		for _, k := range keys {
 			fmt.Fprintf(buf, `s:%d:"%s";`, len(k), k)
-			if err := serializeValue(buf, item, depth+1); err != nil {
+			if err := serializeValue(buf, val[k], depth+1); err != nil {
 				return err
 			}
 		}

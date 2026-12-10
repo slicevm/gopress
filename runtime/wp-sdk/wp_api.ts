@@ -1132,17 +1132,6 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     if (!s || s.startsWith("0000-00-00")) return "";
     return s.replace(" ", "T");
   });
-  ctx.defineFn("_prime_post_caches", () => {});
-  ctx.defineFn("update_meta_cache", () => true);
-  ctx.defineFn("update_object_term_cache", () => true);
-  ctx.defineFn("clean_post_cache", (post: any) => {
-    const id = typeof post === "object" && post?.ID ? phpInt(post.ID) : phpInt(post);
-    if (id > 0) ctx.callFn("wp_cache_delete", [id, "posts"]);
-  });
-  ctx.defineFn("clean_term_cache", () => {});
-  ctx.defineFn("clean_user_cache", () => {});
-  ctx.defineFn("clean_object_term_cache", () => {});
-  ctx.defineFn("clean_comment_cache", () => {});
   ctx.defineFn("rest_url", (path = "") => {
     const clean = phpStr(path).replace(/^\/+/, "");
     const prefix = phpStr(ctx.callFn("rest_get_url_prefix"));

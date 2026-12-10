@@ -432,6 +432,14 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Build live RequestContext so every isolated plugin/theme sandbox sees the real URL, query, POST, headers, cookies, and redirect channel.
 	rc := NewRequestContext(r.Method, r.URL.RequestURI())
 	defer e.WPDB.RollbackTxScope(rc.ID)
+	defer func() {
+		e.mu.RLock()
+		rt := e.Runtime
+		e.mu.RUnlock()
+		if rel, ok := rt.(interface{ ReleaseRequest(string) }); ok {
+			rel.ReleaseRequest(rc.ID)
+		}
+	}()
 	rc.Headers = flattenHeaders(r)
 	rc.Cookies = flattenCookies(r)
 	rc.GetParams = flattenQuery(r)
