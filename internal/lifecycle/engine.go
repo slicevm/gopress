@@ -476,7 +476,10 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Stage 2: Request Init hooks (canonical WordPress order on front, feed, rest, and ajax requests)
-	if match.Kind == "front" || match.Kind == "feed" || match.Kind == "rest" || match.Kind == "ajax" {
+	// Fast-path native Go Admin SPA endpoints (/wp-json/gopress/v1/*) and /wp-admin/* screens
+	// (plugin admin screens run their own full WP_ADMIN lifecycle inside the owning sandbox).
+	skipFrontLifecycle := (match.Kind == "rest" && strings.HasPrefix(match.RestRoute, "/gopress/v1/")) || match.Kind == "admin"
+	if !skipFrontLifecycle && (match.Kind == "front" || match.Kind == "feed" || match.Kind == "rest" || match.Kind == "ajax") {
 		_ = reqHooks.DoAction(ctx, "init")
 		if redir := rc.Redirect(); redir != nil {
 			rc.FlushHeaders(w)
@@ -504,10 +507,12 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	_ = reqHooks.DoAction(ctx, "widgets_init")
-	_ = reqHooks.DoAction(ctx, "wp_loaded")
-	_ = reqHooks.DoAction(ctx, "parse_request", &match)
-	_ = reqHooks.DoAction(ctx, "send_headers")
+	if !skipFrontLifecycle {
+		_ = reqHooks.DoAction(ctx, "widgets_init")
+		_ = reqHooks.DoAction(ctx, "wp_loaded")
+		_ = reqHooks.DoAction(ctx, "parse_request", &match)
+		_ = reqHooks.DoAction(ctx, "send_headers")
+	}
 
 	statusCapture := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 	resolvedTplName := ""
@@ -603,7 +608,9 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Stage 6: Shutdown
-	_ = reqHooks.DoAction(ctx, "shutdown")
+	if !skipFrontLifecycle {
+		_ = reqHooks.DoAction(ctx, "shutdown")
+	}
 
 	qMu.Lock()
 	copiedQ := append([]db.QueryTrace{}, qTraces...)

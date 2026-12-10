@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gopress/gopress/internal/auth"
 	"github.com/gopress/gopress/internal/lifecycle"
 	"github.com/gopress/gopress/internal/rest"
 	"github.com/gopress/gopress/internal/security"
@@ -614,8 +615,19 @@ func (m *SandboxManager) InvokeAdminNotices(ctx context.Context) (string, error)
 	return strings.Join(results, "\n"), nil
 }
 
-func (m *SandboxManager) InvokeAdminPage(ctx context.Context, pageSlug string) (string, error) {
+// DiscoverAdminMenus dynamically discovers all WordPress admin menus & submenus registered
+// across all warm plugin sandboxes via add_menu_page / add_submenu_page / add_*_page.
+// Results are cached per routingVer so repeat /wp-admin/ visits incur zero sandbox RPCs,
+// and are automatically refreshed whenever plugins are activated, deactivated, or uploaded.
+func (m *SandboxManager) DiscoverAdminMenus(ctx context.Context, user *auth.User) ([]lifecycle.AdminMenuItem, error) {
+	curVer := m.routingVer.Load()
 	m.mu.RLock()
+	if curVer > 0 && m.adminMenuCacheVer == curVer && m.adminMenuCache != nil {
+		out := make([]lifecycle.AdminMenuItem, len(m.adminMenuCache))
+		copy(out, m.adminMenuCache)
+		m.mu.RUnlock()
+		return out, nil
+	}
 	var plugins []*SliceInstance
 	for _, inst := range m.instances {
 		if inst.Manifest.Kind == "plugin" {
@@ -623,23 +635,209 @@ func (m *SandboxManager) InvokeAdminPage(ctx context.Context, pageSlug string) (
 		}
 	}
 	m.mu.RUnlock()
+	sort.Slice(plugins, func(i, j int) bool { return plugins[i].Manifest.Slug < plugins[j].Manifest.Slug })
 
-	for _, inst := range plugins {
-		payload := m.basePayloadFor(inst, "invoke_admin_page")
-		payload["is_admin"] = true
-		payload["page_slug"] = pageSlug
-		var out struct {
-			OK   bool   `json:"ok"`
-			HTML string `json:"html"`
-		}
-		if err := inst.call(ctx, payload, &out); err == nil {
-			markOptionsSynced(inst, payload)
-		}
-		if out.OK && strings.TrimSpace(out.HTML) != "" {
-			return out.HTML, nil
+	type pluginResult struct {
+		inst  *SliceInstance
+		items []lifecycle.AdminMenuItem
+	}
+	results := make([]pluginResult, len(plugins))
+	var wg sync.WaitGroup
+	for i, inst := range plugins {
+		idx := i
+		target := inst
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			payload := m.basePayloadFor(target, "discover_admin_menus")
+			payload["is_admin"] = true
+			if user != nil {
+				payload["user"] = user
+			}
+			var out struct {
+				OK         bool                      `json:"ok"`
+				AdminMenus []lifecycle.AdminMenuItem `json:"admin_menus"`
+			}
+			if err := target.call(ctx, payload, &out); err == nil {
+				markOptionsSynced(target, payload)
+			}
+			if out.OK && len(out.AdminMenus) > 0 {
+				for j := range out.AdminMenus {
+					out.AdminMenus[j].ModuleSlug = target.Manifest.Slug
+					out.AdminMenus[j].ModuleName = target.Manifest.Name
+				}
+				results[idx] = pluginResult{inst: target, items: out.AdminMenus}
+			}
+		}()
+	}
+	wg.Wait()
+
+	ownerMap := make(map[string]*SliceInstance)
+	seen := make(map[string]int)
+	var flat []lifecycle.AdminMenuItem
+	for _, res := range results {
+		for _, item := range res.items {
+			if item.Slug == "" {
+				continue
+			}
+			if item.HasCallback || ownerMap[item.Slug] == nil {
+				ownerMap[item.Slug] = res.inst
+			}
+			dedupKey := item.ParentSlug + "\x00" + item.Slug
+			if prevIdx, exists := seen[dedupKey]; exists {
+				if item.HasCallback && !flat[prevIdx].HasCallback {
+					flat[prevIdx] = item
+				}
+				continue
+			}
+			seen[dedupKey] = len(flat)
+			flat = append(flat, item)
 		}
 	}
-	return "", nil
+
+	sort.SliceStable(flat, func(i, j int) bool {
+		if flat[i].ParentSlug == "" && flat[j].ParentSlug != "" {
+			return true
+		}
+		if flat[i].ParentSlug != "" && flat[j].ParentSlug == "" {
+			return false
+		}
+		if flat[i].Position != flat[j].Position {
+			return flat[i].Position < flat[j].Position
+		}
+		return strings.ToLower(flat[i].MenuTitle) < strings.ToLower(flat[j].MenuTitle)
+	})
+
+	m.mu.Lock()
+	m.adminMenuOwner = ownerMap
+	m.adminMenuCache = make([]lifecycle.AdminMenuItem, len(flat))
+	copy(m.adminMenuCache, flat)
+	m.adminMenuCacheVer = curVer
+	m.mu.Unlock()
+
+	return flat, nil
+}
+
+// RenderAdminPage executes a plugin's registered admin page callback with full WordPress
+// admin lifecycle (init -> admin_menu -> admin_init -> load-{hook} -> admin_enqueue_scripts ->
+// admin_head -> admin_notices -> callback -> admin_footer -> shutdown) and full HTTP request context.
+func (m *SandboxManager) RenderAdminPage(ctx context.Context, req lifecycle.AdminPageRequest) (*lifecycle.AdminPageResult, error) {
+	if req.PageSlug == "" {
+		return &lifecycle.AdminPageResult{Found: false}, nil
+	}
+	if req.PageNow == "" {
+		req.PageNow = "admin.php"
+	}
+	if req.Method == "" {
+		req.Method = http.MethodGet
+	}
+
+	// Ensure menu owner map is populated (fast cached lookup after first visit)
+	m.mu.RLock()
+	owner := m.adminMenuOwner[req.PageSlug]
+	hasCache := m.adminMenuCacheVer == m.routingVer.Load() && m.adminMenuCacheVer > 0
+	m.mu.RUnlock()
+	if owner == nil && !hasCache {
+		_, _ = m.DiscoverAdminMenus(ctx, req.User)
+		m.mu.RLock()
+		owner = m.adminMenuOwner[req.PageSlug]
+		m.mu.RUnlock()
+	}
+
+	callOne := func(inst *SliceInstance) (*lifecycle.AdminPageResult, error) {
+		payload := m.basePayloadFor(inst, "invoke_admin_page")
+		cleanup := m.attachRequestContext(ctx, payload)
+		defer cleanup()
+		payload["is_admin"] = true
+		payload["page_slug"] = req.PageSlug
+		payload["pagenow"] = req.PageNow
+		payload["method"] = req.Method
+		payload["url"] = req.URL
+		if req.User != nil {
+			payload["user"] = req.User
+		}
+		if req.GetParams != nil {
+			payload["get"] = req.GetParams
+		}
+		if req.PostParams != nil {
+			payload["post"] = req.PostParams
+		}
+		if req.Cookies != nil {
+			payload["cookies"] = req.Cookies
+		}
+		if req.Headers != nil {
+			payload["headers"] = req.Headers
+		}
+		if req.RawBody != "" {
+			payload["raw_body"] = req.RawBody
+		}
+		var out struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+			lifecycle.AdminPageResult
+		}
+		if err := inst.call(ctx, payload, &out); err != nil {
+			return nil, err
+		}
+		markOptionsSynced(inst, payload)
+		if !out.OK {
+			return nil, fmt.Errorf("admin_page[%s] %s: %s", inst.Manifest.Slug, req.PageSlug, out.Error)
+		}
+		res := out.AdminPageResult
+		res.ModuleSlug = inst.Manifest.Slug
+		return &res, nil
+	}
+
+	if owner != nil {
+		res, err := callOne(owner)
+		if err != nil {
+			return nil, err
+		}
+		if res.Found || res.Redirect != nil || strings.TrimSpace(res.HTML) != "" {
+			return res, nil
+		}
+	}
+
+	// Fallback scan for dynamically registered hidden pages (e.g. parent=null or sub-pages)
+	m.mu.RLock()
+	var plugins []*SliceInstance
+	for _, inst := range m.instances {
+		if inst.Manifest.Kind == "plugin" && inst != owner {
+			plugins = append(plugins, inst)
+		}
+	}
+	m.mu.RUnlock()
+	sort.Slice(plugins, func(i, j int) bool { return plugins[i].Manifest.Slug < plugins[j].Manifest.Slug })
+
+	for _, inst := range plugins {
+		res, err := callOne(inst)
+		if err != nil {
+			continue
+		}
+		if res.Found || res.Redirect != nil || strings.TrimSpace(res.HTML) != "" {
+			m.mu.Lock()
+			m.adminMenuOwner[req.PageSlug] = inst
+			m.mu.Unlock()
+			return res, nil
+		}
+	}
+	return &lifecycle.AdminPageResult{Found: false}, nil
+}
+
+func (m *SandboxManager) InvokeAdminPage(ctx context.Context, pageSlug string) (string, error) {
+	res, err := m.RenderAdminPage(ctx, lifecycle.AdminPageRequest{
+		PageSlug: pageSlug,
+		PageNow:  "admin.php",
+		Method:   http.MethodGet,
+		URL:      "/wp-admin/admin.php?page=" + pageSlug,
+		GetParams: map[string]string{
+			"page": pageSlug,
+		},
+	})
+	if err != nil || res == nil {
+		return "", err
+	}
+	return res.HTML, nil
 }
 
 // InvokeCronHook runs a due WP-Cron hook inside all warm plugin sandboxes with DOING_CRON=true.

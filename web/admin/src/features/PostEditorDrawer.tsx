@@ -19,7 +19,7 @@ export function PostEditorDrawer({
 }: {
   editing: PostItem | null;
   isNew: boolean;
-  postType: 'post' | 'page';
+  postType: string;
   revisions: RevisionItem[];
   saving: boolean;
   onChange: (next: PostItem) => void;

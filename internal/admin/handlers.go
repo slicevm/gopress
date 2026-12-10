@@ -3,7 +3,9 @@ package admin
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +17,7 @@ import (
 	"github.com/gopress/gopress/internal/content"
 	"github.com/gopress/gopress/internal/lifecycle"
 	"github.com/gopress/gopress/internal/query"
+	"github.com/gopress/gopress/internal/security"
 )
 
 // Handler serves the WordPress-compatible /wp-admin/ control panel with CSRF nonce enforcement.
@@ -59,6 +62,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/wp-admin")
 	path = strings.Trim(path, "/")
 
+	siteName := h.engine.Options.GetString(ctx, "blogname", "GoPress")
+
+	// Direct WordPress Settings API POST handler (/wp-admin/options.php)
+	if path == "options.php" {
+		h.handleOptionsPost(ctx, w, r, user, tok)
+		return
+	}
+
+	// Any WordPress plugin admin screen (/wp-admin/admin.php?page=... or parent.php?page=...)
+	if path == "admin.php" || r.URL.Query().Get("page") != "" {
+		h.handlePluginPage(ctx, w, r, user, tok, siteName, path)
+		return
+	}
+
 	// Gather live plugin admin notices (e.g., Hello Dolly lyric via SliceVM admin_notices + admin_head!)
 	notices := ""
 	if h.engine.Runtime != nil {
@@ -69,8 +86,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if msg := r.URL.Query().Get("msg"); msg != "" {
 		notices += fmt.Sprintf(`<div class="notice notice-success"><p>%s</p></div>`, content.EscHTML(msg))
 	}
-
-	siteName := h.engine.Options.GetString(ctx, "blogname", "GoPress")
 
 	switch path {
 	case "", "index.php":
@@ -89,10 +104,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleUsers(ctx, w, r, user, siteName, notices)
 	case "options-general.php":
 		h.handleSettings(ctx, w, r, user, tok, siteName, notices)
-	case "options.php":
-		h.handleOptionsPost(ctx, w, r, user, tok)
-	case "admin.php":
-		h.handlePluginPage(ctx, w, r, user, siteName, notices)
 	default:
 		h.handleDashboard(ctx, w, r, user, tok, siteName, notices)
 	}
@@ -581,15 +592,192 @@ func (h *Handler) handleSettings(ctx context.Context, w http.ResponseWriter, r *
 	writeAdminHTML(w, renderAdminShell(siteName, "General Settings", "settings", user, notices, body))
 }
 
-func (h *Handler) handlePluginPage(ctx context.Context, w http.ResponseWriter, r *http.Request, user *auth.User, siteName, notices string) {
+func preserveEmbeddedQuery(target string, embedded bool, theme string) string {
+	if !embedded || target == "" {
+		return target
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		return target
+	}
+	if u.Host != "" && !strings.HasPrefix(u.Path, "/wp-admin/") {
+		return target
+	}
+	if !strings.HasPrefix(u.Path, "/wp-admin/") {
+		return target
+	}
+	q := u.Query()
+	if q.Get("embedded") == "" {
+		q.Set("embedded", "1")
+	}
+	if theme != "" && q.Get("theme") == "" {
+		q.Set("theme", theme)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func (h *Handler) handlePluginPage(ctx context.Context, w http.ResponseWriter, r *http.Request, user *auth.User, _ string, siteName, pagenow string) {
 	slug := r.URL.Query().Get("page")
-	out := "<p>Plugin screen not found.</p>"
-	if h.engine.Runtime != nil && slug != "" {
-		if rendered, err := h.engine.Runtime.InvokeAdminPage(ctx, slug); err == nil && rendered != "" {
-			out = rendered
+	embedded := r.URL.Query().Get("embedded") == "1"
+	themeParam := r.URL.Query().Get("theme")
+	darkMode := themeParam == "dark"
+	if pagenow == "" {
+		pagenow = "admin.php"
+	}
+
+	getParams := make(map[string]string, len(r.URL.Query()))
+	for k, vals := range r.URL.Query() {
+		if len(vals) > 0 {
+			getParams[k] = vals[0]
 		}
 	}
-	writeAdminHTML(w, renderAdminShell(siteName, slug, "plugins", user, notices, out))
+	postParams := make(map[string]string)
+	var rawBody string
+	if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch {
+		ct := strings.ToLower(r.Header.Get("Content-Type"))
+		if strings.HasPrefix(ct, "multipart/form-data") {
+			_ = r.ParseMultipartForm(16 << 20)
+			for k, vals := range r.PostForm {
+				if len(vals) > 0 {
+					postParams[k] = vals[0]
+				}
+			}
+		} else if strings.HasPrefix(ct, "application/x-www-form-urlencoded") || ct == "" {
+			_ = r.ParseForm()
+			for k, vals := range r.PostForm {
+				if len(vals) > 0 {
+					postParams[k] = vals[0]
+				}
+			}
+		} else if r.Body != nil {
+			b, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+			rawBody = string(b)
+		}
+	}
+	cookies := make(map[string]string)
+	for _, c := range r.Cookies() {
+		cookies[c.Name] = c.Value
+	}
+	headers := make(map[string]string, len(r.Header))
+	for k, vals := range r.Header {
+		if len(vals) > 0 {
+			headers[strings.ToLower(k)] = vals[0]
+		}
+	}
+	if headers["host"] == "" {
+		headers["host"] = r.Host
+	}
+
+	var res *lifecycle.AdminPageResult
+	var renderErr error
+	if h.engine.Runtime != nil && slug != "" {
+		if adminRT, ok := h.engine.Runtime.(lifecycle.AdminRuntimeBridge); ok {
+			res, renderErr = adminRT.RenderAdminPage(ctx, lifecycle.AdminPageRequest{
+				PageSlug:   slug,
+				PageNow:    pagenow,
+				Method:     r.Method,
+				URL:        r.URL.RequestURI(),
+				User:       user,
+				GetParams:  getParams,
+				PostParams: postParams,
+				Cookies:    cookies,
+				Headers:    headers,
+				RawBody:    rawBody,
+			})
+		} else {
+			rendered, err := h.engine.Runtime.InvokeAdminPage(ctx, slug)
+			renderErr = err
+			if rendered != "" {
+				res = &lifecycle.AdminPageResult{Found: true, Title: slug, HTML: rendered}
+			}
+		}
+	}
+
+	if renderErr != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		errHTML := fmt.Sprintf(`<div class="wrap"><h1>Plugin Admin Error</h1><div class="notice notice-error"><p>%s</p></div></div>`, content.EscHTML(renderErr.Error()))
+		if embedded {
+			restNonce := h.engine.Auth.CreateNonce("wp_rest", user.ID, "", time.Now())
+			writeAdminHTML(w, renderEmbeddedPluginScreen(siteName, slug, restNonce, "", errHTML, nil, darkMode))
+		} else {
+			writeAdminHTML(w, renderAdminShell(siteName, slug, "plugins", user, "", errHTML))
+		}
+		return
+	}
+
+	// Enforce plugin-declared capability (defaults to manage_options)
+	capNeeded := "manage_options"
+	if res != nil && res.Capability != "" {
+		capNeeded = res.Capability
+	}
+	if !user.Can(capNeeded) && !user.Can("manage_options") {
+		http.Error(w, "Sorry, you are not allowed to access this page.", http.StatusForbidden)
+		return
+	}
+
+	// Apply sandbox response headers & Set-Cookie headers
+	if res != nil {
+		for k, v := range res.Headers {
+			if k != "" && !strings.EqualFold(k, "Content-Type") {
+				w.Header().Set(k, v)
+			}
+		}
+		for _, hdr := range res.ResponseHeaders {
+			if strings.EqualFold(hdr.Name, "Set-Cookie") {
+				w.Header().Add("Set-Cookie", hdr.Value)
+			} else if hdr.Name != "" && !strings.EqualFold(hdr.Name, "Content-Type") {
+				w.Header().Set(hdr.Name, hdr.Value)
+			}
+		}
+		// Handle plugin redirects (e.g. after POST form save)
+		if res.Redirect != nil && res.Redirect.Location != "" {
+			status := res.Redirect.Status
+			if status < 300 || status >= 400 {
+				status = http.StatusFound
+			}
+			loc := preserveEmbeddedQuery(res.Redirect.Location, embedded, themeParam)
+			h.engine.PurgePageCache()
+			http.Redirect(w, r, loc, status)
+			return
+		}
+	}
+
+	notices := ""
+	if r.URL.Query().Get("settings-updated") == "true" {
+		notices += `<div class="notice notice-success is-dismissible"><p><strong>Settings saved.</strong></p></div>`
+	}
+	if msg := r.URL.Query().Get("msg"); msg != "" {
+		notices += fmt.Sprintf(`<div class="notice notice-success"><p>%s</p></div>`, content.EscHTML(msg))
+	}
+
+	title := slug
+	body := fmt.Sprintf(`<div class="wrap"><h1>%s</h1><div class="notice notice-info"><p>Plugin screen <code>%s</code> was not found or returned empty output.</p></div></div>`, content.EscHTML(slug), content.EscHTML(slug))
+	if res != nil && (res.Found || strings.TrimSpace(res.HTML) != "") {
+		if res.Title != "" {
+			title = res.Title
+		}
+		if res.NoticesHTML != "" {
+			notices += res.NoticesHTML
+		}
+		body = res.HTML
+		if strings.TrimSpace(body) == "" {
+			body = fmt.Sprintf(`<div class="wrap"><h1>%s</h1><p>This plugin admin page registered no visible HTML output.</p></div>`, content.EscHTML(title))
+		}
+	}
+
+	if res != nil && res.StatusCode >= 400 {
+		w.WriteHeader(res.StatusCode)
+	}
+	restNonce := h.engine.Auth.CreateNonce("wp_rest", user.ID, "", time.Now())
+	if embedded {
+		outHTML := security.RedactSecrets(renderEmbeddedPluginScreen(siteName, title, restNonce, notices, body, res, darkMode), h.engine.Cfg.SecretList())
+		writeAdminHTML(w, outHTML)
+		return
+	}
+	fullBody := renderPluginAssetsHead(res, restNonce) + body + renderPluginAssetsFooter(res)
+	outHTML := security.RedactSecrets(renderAdminShell(siteName, title, "plugins", user, notices, fullBody), h.engine.Cfg.SecretList())
+	writeAdminHTML(w, outHTML)
 }
 
 // handleOptionsPost implements WordPress's /wp-admin/options.php Settings API POST handler.
@@ -641,6 +829,8 @@ func (h *Handler) handleOptionsPost(ctx context.Context, w http.ResponseWriter, 
 	if !strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, "//") {
 		ref = "/wp-admin/options-general.php"
 	}
+	fromEmbedded := strings.Contains(ref, "embedded=1") || strings.Contains(r.Referer(), "embedded=1") || r.URL.Query().Get("embedded") == "1"
+	ref = preserveEmbeddedQuery(ref, fromEmbedded, r.URL.Query().Get("theme"))
 	sep := "?"
 	if strings.Contains(ref, "?") {
 		sep = "&"

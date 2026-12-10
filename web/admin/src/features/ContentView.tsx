@@ -9,12 +9,14 @@ import { PostEditorDrawer } from './PostEditorDrawer';
 
 export function ContentView({
   postType,
+  postTypeLabel,
   onToast,
   onRefreshBoot,
   onAskEditorAI,
   onActivePostChange,
 }: {
-  postType: 'post' | 'page';
+  postType: string;
+  postTypeLabel?: string;
   onToast: (tone: 'success' | 'error', text: string) => void;
   onRefreshBoot: () => void;
   onAskEditorAI: (post: PostItem) => void;
@@ -126,7 +128,8 @@ export function ContentView({
     }
   }
 
-  const label = postType === 'page' ? 'Pages' : 'Posts';
+  const label = postTypeLabel || (postType === 'page' ? 'Pages' : postType === 'post' ? 'Posts' : postType);
+  const singularLabel = postType === 'page' ? 'Page' : postType === 'post' ? 'Post' : label;
 
   return (
     <div>
@@ -134,7 +137,7 @@ export function ContentView({
         <div>
           <h1 className="gp-page-title">{label}</h1>
           <p className="gp-page-subtitle">
-            Manage WordPress {label.toLowerCase()}, Gutenberg blocks, ACF custom fields, and revisions.
+            Manage WordPress {label.toLowerCase()} (<code>{postType}</code>), blocks, custom fields, and revisions.
           </p>
         </div>
 
@@ -154,7 +157,7 @@ export function ContentView({
             </button>
           </div>
           <Button variant="primary" icon={<Plus size={15} />} onClick={openNew}>
-            New {postType === 'page' ? 'Page' : 'Post'}
+            New {singularLabel}
           </Button>
         </div>
       </div>

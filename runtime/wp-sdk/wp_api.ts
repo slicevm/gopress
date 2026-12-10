@@ -841,16 +841,29 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("register_post_type", (name: string, args: any = new PhpArray()) => {
     const n = phpStr(name);
     const a = PhpArray.from(deref(args));
+    const showUi = a.has("show_ui") ? phpBool(a.get("show_ui")) : phpBool(a.get("public"));
+    const showInMenuRaw = a.has("show_in_menu") ? a.get("show_in_menu") : showUi;
+    const showInMenu = typeof showInMenuRaw === "string" ? showInMenuRaw : phpBool(showInMenuRaw);
+    const rawLabels = deref(a.get("labels"));
+    const labelsArr = rawLabels instanceof PhpArray ? rawLabels : null;
+    const resolvedLabel =
+      phpStr(labelsArr?.get?.("menu_name") || "") ||
+      phpStr(labelsArr?.get?.("name") || "") ||
+      phpStr(a.get("label") || "") ||
+      n;
     const obj = {
       name: n,
-      label: phpStr(a.get("label") || n),
-      labels: a.get("labels") ?? {},
+      label: resolvedLabel,
+      labels: rawLabels ?? {},
       public: phpBool(a.get("public")),
       publicly_queryable: a.has("publicly_queryable") ? phpBool(a.get("publicly_queryable")) : phpBool(a.get("public")),
+      show_ui: showUi,
+      show_in_menu: showInMenu,
       show_in_rest: phpBool(a.get("show_in_rest")),
       hierarchical: phpBool(a.get("hierarchical")),
       has_archive: a.get("has_archive") ?? false,
       rewrite: a.get("rewrite") ?? false,
+      menu_icon: phpStr(a.get("menu_icon") || ""),
       _builtin: false,
     };
     const ptMap = ctx.getGlobal("wp_post_types");
@@ -859,6 +872,9 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       name: n,
       label: obj.label,
       public: obj.public,
+      show_ui: obj.show_ui,
+      show_in_menu: typeof showInMenu === "string" ? true : Boolean(showInMenu),
+      menu_parent: typeof showInMenu === "string" ? showInMenu : "",
       show_in_rest: obj.show_in_rest,
       hierarchical: obj.hierarchical,
     });
@@ -868,10 +884,17 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     const n = phpStr(name);
     const a = PhpArray.from(deref(args));
     const types = objTypes instanceof PhpArray ? objTypes.values().map(phpStr) : [phpStr(objTypes)];
+    const rawLabels = deref(a.get("labels"));
+    const labelsArr = rawLabels instanceof PhpArray ? rawLabels : null;
+    const resolvedLabel =
+      phpStr(labelsArr?.get?.("menu_name") || "") ||
+      phpStr(labelsArr?.get?.("name") || "") ||
+      phpStr(a.get("label") || "") ||
+      n;
     const obj = {
       name: n,
-      label: phpStr(a.get("label") || n),
-      labels: a.get("labels") ?? {},
+      label: resolvedLabel,
+      labels: rawLabels ?? {},
       object_type: PhpArray.from(types),
       public: a.has("public") ? phpBool(a.get("public")) : true,
       publicly_queryable: a.has("publicly_queryable") ? phpBool(a.get("publicly_queryable")) : true,
@@ -1301,6 +1324,22 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("wp_nonce_url", (actionUrl: string, action = "-1", name = "_wpnonce") => {
     const n = phpStr(ctx.callFn("wp_create_nonce", [action]));
     return ctx.callFn("esc_html", [ctx.callFn("add_query_arg", [phpStr(name), n, phpStr(actionUrl)])]);
+  });
+  ctx.defineFn("wp_referer_field", (display = true) => {
+    const reqUri = phpStr(ctx.callFn("esc_attr", [ctx.getGlobal("_SERVER")?.get?.("REQUEST_URI") || "/"]));
+    const html = `<input type="hidden" name="_wp_http_referer" value="${reqUri}" />`;
+    if (phpBool(display)) ctx.echo(html);
+    return html;
+  });
+  ctx.defineFn("check_admin_referer", (action = "-1", queryArg = "_wpnonce") => {
+    const req = ctx.getGlobal("_REQUEST");
+    const argName = phpStr(queryArg) || "_wpnonce";
+    const nonce = phpStr(req?.get?.(argName) ?? "");
+    const result = ctx.callFn("wp_verify_nonce", [nonce, action]);
+    if (!result) {
+      ctx.callFn("wp_die", ["The link you followed has expired.", "", new PhpArray([["response", 403]])]);
+    }
+    return result;
   });
   ctx.defineFn("check_ajax_referer", (action = "-1", queryArg: any = false, stop = true) => {
     const req = ctx.getGlobal("_REQUEST");

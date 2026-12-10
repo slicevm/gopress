@@ -17,6 +17,44 @@ export interface SliceVMStats {
   [key: string]: unknown;
 }
 
+export interface AdminMenuItem {
+  module_slug: string;
+  module_name: string;
+  parent_slug: string;
+  title: string;
+  menu_title: string;
+  capability: string;
+  slug: string;
+  icon?: string;
+  position: number;
+  hook_suffix?: string;
+  has_callback: boolean;
+}
+
+export interface AdminMenuGroup {
+  slug: string;
+  title: string;
+  menu_title: string;
+  module_slug: string;
+  module_name: string;
+  parent_file: string;
+  icon?: string;
+  position: number;
+  url: string;
+  has_page: boolean;
+  children: AdminMenuItem[];
+}
+
+export interface CustomPostTypeSummary {
+  name: string;
+  label: string;
+  public: boolean;
+  show_ui: boolean;
+  show_in_menu: boolean;
+  menu_parent?: string;
+  count: number;
+}
+
 export interface BootstrapData {
   nonce: string;
   user: UserInfo;
@@ -30,6 +68,9 @@ export interface BootstrapData {
   rest_namespaces: string[];
   dolly_quote: string;
   slicevm?: SliceVMStats;
+  admin_menus?: AdminMenuItem[];
+  menu_groups?: AdminMenuGroup[];
+  custom_post_types?: CustomPostTypeSummary[];
   object_cache?: {
     backend: string;
     entries: number;

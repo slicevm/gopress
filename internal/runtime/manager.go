@@ -74,6 +74,10 @@ type SandboxManager struct {
 	allRemoteClasses []string
 	allRemoteHooks   []string
 	allShortcodes    []string
+
+	adminMenuCacheVer uint64
+	adminMenuCache    []lifecycle.AdminMenuItem
+	adminMenuOwner    map[string]*SliceInstance // menu slug -> owning warm plugin sandbox
 }
 
 // shouldRegisterEngineHook returns true ONLY for top-level WordPress lifecycle, template,
@@ -82,7 +86,7 @@ type SandboxManager struct {
 // pre_get_posts, rewrite_rules_array, plugin-internal hooks, etc.) execute natively in-process
 // inside each sandbox's bridge.hooks without reentrant Host-RPC <-> Sandbox bounces.
 func shouldRegisterEngineHook(tag string) bool {
-	if strings.HasPrefix(tag, "wp_ajax_") {
+	if strings.HasPrefix(tag, "wp_ajax_") || strings.HasPrefix(tag, "activate_") || strings.HasPrefix(tag, "deactivate_") {
 		return true
 	}
 	switch tag {
@@ -137,6 +141,7 @@ func StartSandboxManager(ctx context.Context, eng *lifecycle.Engine, bundleDir, 
 		hookBatchByCB:  make(map[string]hookBatch),
 		hooksByTag:     make(map[string][]hookRoute),
 		fnOwner:        make(map[string]*SliceInstance),
+		adminMenuOwner: make(map[string]*SliceInstance),
 	}
 
 	rpcLn, err := net.Listen("tcp", "127.0.0.1:0")

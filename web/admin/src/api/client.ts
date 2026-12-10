@@ -1,9 +1,12 @@
 import type {
+  AdminMenuGroup,
+  AdminMenuItem,
   AgentChatResponse,
   AgentMode,
   AuditEntry,
   BootstrapData,
   CommentItem,
+  CustomPostTypeSummary,
   MediaItem,
   ModuleSourceView,
   PluginItem,
@@ -143,7 +146,15 @@ export const api = {
     return apiFetch('/plugins/upload', { method: 'POST', body: fd });
   },
 
-  getPluginScreen(page: string): Promise<{ page: string; html: string }> {
+  listPluginMenus(): Promise<{
+    admin_menus: AdminMenuItem[];
+    menu_groups: AdminMenuGroup[];
+    custom_post_types: CustomPostTypeSummary[];
+  }> {
+    return apiFetch('/plugin-menus');
+  },
+
+  getPluginScreen(page: string): Promise<{ page: string; found?: boolean; title?: string; module_slug?: string; html: string }> {
     return apiFetch(`/plugin-screen?page=${encodeURIComponent(page)}`);
   },
 

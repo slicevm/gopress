@@ -1,37 +1,50 @@
 import {
   Code2,
   Cpu,
+  ExternalLink,
   FileCode2,
   Flame,
   HardDrive,
   Lock,
   Plug,
+  Puzzle,
   ShieldCheck,
   Upload,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { ModuleSourceView, SandboxTelemetry } from '../api/types';
+import type { AdminMenuItem, ModuleSourceView, SandboxTelemetry } from '../api/types';
 import { Badge } from '../design-system/primitives/Badge';
 import { Button } from '../design-system/primitives/Button';
 import { Card } from '../design-system/primitives/Card';
 import { Drawer } from '../design-system/primitives/Drawer';
 
 export function PluginsView({
+  adminMenus = [],
+  onOpenPluginScreen,
   onToast,
   onRefreshBoot,
 }: {
+  adminMenus?: AdminMenuItem[];
+  onOpenPluginScreen?: (slug: string) => void;
   onToast: (tone: 'success' | 'error', text: string) => void;
   onRefreshBoot: () => void;
 }) {
   const [sandboxes, setSandboxes] = useState<SandboxTelemetry[]>([]);
   const [report, setReport] = useState<Record<string, unknown> | null>(null);
   const [tab, setTab] = useState<'sandboxes' | 'screen'>('sandboxes');
-  const [screenSlug, setScreenSlug] = useState('wpcf7');
-  const [screenHtml, setScreenHtml] = useState('');
+  const [screenSlug, setScreenSlug] = useState('');
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const zipRef = useRef<HTMLInputElement>(null);
+
+  const callableMenus = adminMenus.filter((m) => m.has_callback);
+
+  useEffect(() => {
+    if (!screenSlug && callableMenus.length > 0) {
+      setScreenSlug(callableMenus[0].slug);
+    }
+  }, [callableMenus, screenSlug]);
 
   // Saved TypeScript Source Code Inspector Drawer
   const [sourceView, setSourceView] = useState<ModuleSourceView | null>(null);
@@ -96,14 +109,8 @@ export function PluginsView({
     }
   }
 
-  async function loadScreen(slug: string) {
+  function loadScreen(slug: string) {
     setScreenSlug(slug);
-    try {
-      const res = await api.getPluginScreen(slug);
-      setScreenHtml(res.html || '<p>No screen output returned.</p>');
-    } catch (err) {
-      onToast('error', (err as Error).message);
-    }
   }
 
   const warmCount = sandboxes.filter((s) => s.warm_ready).length;
@@ -264,6 +271,20 @@ export function PluginsView({
                     </td>
                     <td style={{ textAlign: 'right' }}>
                       <div style={{ display: 'inline-flex', gap: 6 }}>
+                        {(() => {
+                          const primaryMenu = callableMenus.find((m) => m.module_slug === sb.slug);
+                          if (!sb.active || !primaryMenu || !onOpenPluginScreen) return null;
+                          return (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              icon={<Puzzle size={13} />}
+                              onClick={() => onOpenPluginScreen(primaryMenu.slug)}
+                            >
+                              Admin UI
+                            </Button>
+                          );
+                        })()}
                         <Button
                           size="sm"
                           variant="ghost"
@@ -328,33 +349,51 @@ export function PluginsView({
         </div>
       ) : (
         <Card
-          title="Transpiled Legacy Plugin Admin Screen"
-          subtitle="Renders add_menu_page / add_submenu_page callbacks executed inside isolated plugin sandboxes"
+          title="Discovered Plugin Admin Screens"
+          subtitle="Automatically discovered from add_menu_page / add_submenu_page / add_options_page across all warm SliceVM plugin sandboxes"
           actions={
-            <div style={{ display: 'flex', gap: 6 }}>
-              {['wpcf7', 'edit.php?post_type=acf-field-group', 'akismet-key-config'].map((slug) => (
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {callableMenus.map((m) => (
                 <Button
-                  key={slug}
+                  key={`${m.module_slug}:${m.slug}`}
                   size="sm"
-                  variant={screenSlug === slug ? 'primary' : 'secondary'}
-                  onClick={() => loadScreen(slug)}
+                  variant={screenSlug === m.slug ? 'primary' : 'secondary'}
+                  onClick={() => loadScreen(m.slug)}
                 >
-                  {slug}
+                  {m.menu_title}
                 </Button>
               ))}
+              {screenSlug && onOpenPluginScreen && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<ExternalLink size={12} />}
+                  onClick={() => onOpenPluginScreen(screenSlug)}
+                >
+                  Full Workspace
+                </Button>
+              )}
             </div>
           }
         >
-          <div
-            style={{
-              padding: 14,
-              borderRadius: 8,
-              background: 'var(--gp-surface-subtle)',
-              border: '1px solid var(--gp-border)',
-              minHeight: 160,
-            }}
-            dangerouslySetInnerHTML={{ __html: screenHtml }}
-          />
+          {screenSlug ? (
+            <iframe
+              key={screenSlug}
+              src={`/wp-admin/admin.php?page=${encodeURIComponent(screenSlug)}&embedded=1`}
+              title={screenSlug}
+              style={{
+                width: '100%',
+                minHeight: 560,
+                border: '1px solid var(--gp-border)',
+                borderRadius: 8,
+                background: 'var(--gp-surface)',
+              }}
+            />
+          ) : (
+            <div style={{ padding: 24, textAlign: 'center', color: 'var(--gp-text-muted)' }}>
+              No active plugin has registered an admin screen yet. Activate or upload a plugin to discover its screens automatically.
+            </div>
+          )}
         </Card>
       )}
 

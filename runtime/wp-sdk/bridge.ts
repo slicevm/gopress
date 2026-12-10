@@ -48,6 +48,18 @@ export interface RegisteredRestRoute {
   args?: any;
 }
 
+export interface AdminMenuRecord {
+  parentSlug: string;
+  title: string;
+  menuTitle: string;
+  capability: string;
+  slug: string;
+  icon: string;
+  position: number;
+  hookSuffix: string;
+  cb?: any;
+}
+
 export class HostBridge {
   cfg: HostConfig;
   optionCache: Map<string, string> = new Map();
@@ -71,11 +83,12 @@ export class HostBridge {
   enqueuedStyles: Array<{ handle: string; src: string; deps: string[]; ver: string; media: string }> = [];
   enqueuedScripts: Array<{ handle: string; src: string; deps: string[]; ver: string; inFooter: boolean }> = [];
   inlineStyles: Map<string, string[]> = new Map();
+  inlineScripts: Map<string, { before: string[]; after: string[] }> = new Map();
   localizedScripts: Array<{ handle: string; objectName: string; data: any }> = [];
   themeSupports: Map<string, any> = new Map();
   navMenus: Map<string, string> = new Map();
   sidebars: Array<any> = [];
-  adminMenus: Array<{ title: string; menuTitle: string; capability: string; slug: string; cb?: any }> = [];
+  adminMenus: AdminMenuRecord[] = [];
   remoteHookTags: Set<string> = new Set();
   remoteShortcodes: Set<string> = new Set();
   moduleSlug = "site";

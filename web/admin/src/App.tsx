@@ -10,6 +10,7 @@ import { CommentsView } from './features/CommentsView';
 import { ContentView } from './features/ContentView';
 import { DashboardView } from './features/DashboardView';
 import { MediaView } from './features/MediaView';
+import { PluginScreenView } from './features/PluginScreenView';
 import { PluginsView } from './features/PluginsView';
 import { SettingsView, UsersView } from './features/UsersSettingsView';
 
@@ -103,6 +104,32 @@ export function App() {
       group: 'Appearance',
       onSelect: () => setDarkMode((d) => !d),
     },
+    ...(boot?.menu_groups || []).flatMap((grp) => {
+      const items: CommandAction[] = [];
+      if (grp.has_page) {
+        items.push({
+          id: `plugin-${grp.slug}`,
+          label: `${grp.menu_title} (${grp.module_name})`,
+          group: 'Plugin Screens',
+          onSelect: () => setActiveNav(`plugin:${grp.slug}`),
+        });
+      }
+      for (const c of grp.children) {
+        items.push({
+          id: `plugin-${grp.slug}-${c.slug}`,
+          label: `${grp.menu_title} › ${c.menu_title}`,
+          group: 'Plugin Screens',
+          onSelect: () => setActiveNav(`plugin:${c.slug}`),
+        });
+      }
+      return items;
+    }),
+    ...(boot?.custom_post_types || []).map((cpt) => ({
+      id: `cpt-${cpt.name}`,
+      label: `${cpt.label} (${cpt.count})`,
+      group: 'Custom Post Types',
+      onSelect: () => setActiveNav(`cpt:${cpt.name}`),
+    })),
   ];
 
   if (error) {
@@ -164,10 +191,21 @@ export function App() {
             onRefreshBoot={loadBootstrap}
           />
         )}
-        {(activeNav === 'posts' || activeNav === 'pages') && (
+        {(activeNav === 'posts' || activeNav === 'pages' || activeNav.startsWith('cpt:')) && (
           <ContentView
             key={activeNav}
-            postType={activeNav === 'pages' ? 'page' : 'post'}
+            postType={
+              activeNav === 'pages'
+                ? 'page'
+                : activeNav === 'posts'
+                  ? 'post'
+                  : activeNav.slice(4)
+            }
+            postTypeLabel={
+              activeNav.startsWith('cpt:')
+                ? boot.custom_post_types?.find((c) => c.name === activeNav.slice(4))?.label
+                : undefined
+            }
             onToast={pushToast}
             onRefreshBoot={loadBootstrap}
             onActivePostChange={setActivePost}
@@ -181,7 +219,24 @@ export function App() {
         {activeNav === 'media' && <MediaView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
         {activeNav === 'comments' && <CommentsView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
         {activeNav === 'themes' && <AppearanceView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
-        {activeNav === 'plugins' && <PluginsView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
+        {activeNav === 'plugins' && (
+          <PluginsView
+            adminMenus={boot.admin_menus || []}
+            onOpenPluginScreen={(slug) => setActiveNav(`plugin:${slug}`)}
+            onToast={pushToast}
+            onRefreshBoot={loadBootstrap}
+          />
+        )}
+        {activeNav.startsWith('plugin:') && (
+          <PluginScreenView
+            pageSlug={activeNav.slice(7)}
+            menuGroups={boot.menu_groups || []}
+            adminMenus={boot.admin_menus || []}
+            darkMode={darkMode}
+            onSelectScreen={(slug) => setActiveNav(`plugin:${slug}`)}
+            onBackToPlugins={() => setActiveNav('plugins')}
+          />
+        )}
         {activeNav === 'users' && <UsersView onToast={pushToast} />}
         {activeNav === 'settings' && <SettingsView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
       </AppShell>

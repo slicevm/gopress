@@ -1,6 +1,9 @@
 import {
   Activity,
   Bot,
+  Box,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   FileText,
   FolderKanban,
@@ -11,13 +14,14 @@ import {
   Music,
   Palette,
   Plug,
+  Puzzle,
   Search,
   Settings,
   ShieldCheck,
   Sun,
   Users,
 } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { AgentMode, BootstrapData } from '../../api/types';
 import { Badge } from '../primitives/Badge';
 
@@ -30,7 +34,9 @@ export type NavSection =
   | 'themes'
   | 'plugins'
   | 'users'
-  | 'settings';
+  | 'settings'
+  | `plugin:${string}`
+  | `cpt:${string}`;
 
 export function AppShell({
   boot,
@@ -59,14 +65,23 @@ export function AppShell({
   children: ReactNode;
   copilotPane?: ReactNode;
 }) {
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+
   const railActive =
     activeNav === 'dashboard'
       ? 'home'
-      : activeNav === 'posts' || activeNav === 'pages' || activeNav === 'media' || activeNav === 'comments'
+      : activeNav === 'posts' ||
+          activeNav === 'pages' ||
+          activeNav === 'media' ||
+          activeNav === 'comments' ||
+          activeNav.startsWith('cpt:')
         ? 'content'
-        : activeNav === 'themes' || activeNav === 'plugins'
+        : activeNav === 'themes' || activeNav === 'plugins' || activeNav.startsWith('plugin:')
           ? 'design'
           : 'system';
+
+  const menuGroups = boot.menu_groups || [];
+  const customPostTypes = boot.custom_post_types || [];
 
   const initials = (boot.user?.display_name || boot.user?.login || 'A')
     .slice(0, 2)
@@ -194,6 +209,24 @@ export function AppShell({
             <span className="gp-nav-count">{boot.counts.comments}</span>
           </button>
 
+          {customPostTypes.map((cpt) => {
+            const navKey: NavSection = `cpt:${cpt.name}`;
+            return (
+              <button
+                key={cpt.name}
+                className={`gp-nav-item ${activeNav === navKey ? 'active' : ''}`}
+                onClick={() => onNavigate(navKey)}
+                title={`Custom Post Type: ${cpt.name}`}
+              >
+                <Box size={15} />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {cpt.label}
+                </span>
+                <span className="gp-nav-count">{cpt.count}</span>
+              </button>
+            );
+          })}
+
           <div className="gp-sidebar-section">Extend & Sandboxes</div>
           <button
             className={`gp-nav-item ${activeNav === 'themes' ? 'active' : ''}`}
@@ -210,6 +243,79 @@ export function AppShell({
             Plugins
             <span className="gp-nav-count">{boot.active_plugins.length}</span>
           </button>
+
+          {menuGroups.length > 0 && (
+            <>
+              <div className="gp-sidebar-section">Plugin Screens</div>
+              {menuGroups.map((grp) => {
+                const targetSlug = grp.has_page ? grp.slug : grp.children[0]?.slug || grp.slug;
+                const grpActive =
+                  activeNav === `plugin:${grp.slug}` ||
+                  grp.children.some((c) => activeNav === `plugin:${c.slug}`);
+                const hasChildren = grp.children.length > 0;
+                const isOpen = expandedGroups[grp.slug] ?? grpActive;
+                return (
+                  <div key={grp.slug}>
+                    <div style={{ display: 'flex', alignItems: 'center' }}>
+                      <button
+                        className={`gp-nav-item ${activeNav === `plugin:${targetSlug}` ? 'active' : ''}`}
+                        style={{ flex: 1, minWidth: 0 }}
+                        onClick={() => {
+                          onNavigate(`plugin:${targetSlug}`);
+                          if (hasChildren) {
+                            setExpandedGroups((prev) => ({ ...prev, [grp.slug]: true }));
+                          }
+                        }}
+                        title={`${grp.menu_title} (${grp.module_name})`}
+                      >
+                        <Puzzle size={14} style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {grp.menu_title}
+                        </span>
+                      </button>
+                      {hasChildren && (
+                        <button
+                          type="button"
+                          aria-label={`Toggle ${grp.menu_title} submenu`}
+                          onClick={() =>
+                            setExpandedGroups((prev) => ({ ...prev, [grp.slug]: !isOpen }))
+                          }
+                          style={{
+                            background: 'transparent',
+                            border: 'none',
+                            color: '#9ca3af',
+                            cursor: 'pointer',
+                            padding: '4px 6px',
+                            display: 'flex',
+                            alignItems: 'center',
+                          }}
+                        >
+                          {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        </button>
+                      )}
+                    </div>
+                    {hasChildren && isOpen && (
+                      <div style={{ paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 1 }}>
+                        {grp.children.map((child) => (
+                          <button
+                            key={`${grp.slug}:${child.slug}`}
+                            className={`gp-nav-item ${activeNav === `plugin:${child.slug}` ? 'active' : ''}`}
+                            style={{ fontSize: 12, padding: '5px 10px' }}
+                            onClick={() => onNavigate(`plugin:${child.slug}`)}
+                            title={child.title || child.menu_title}
+                          >
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {child.menu_title}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </>
+          )}
 
           <div className="gp-sidebar-section">Administration</div>
           <button

@@ -51,6 +51,7 @@ func (a *API) RegisterREST(srv *rest.Server) {
 	_ = srv.RegisterRoute("gopress/v1", "/users", []string{"GET"}, a.requireAuth("list_users", a.handleListUsers))
 	_ = srv.RegisterRoute("gopress/v1", "/settings", []string{"GET"}, a.requireAuth("manage_options", a.handleGetSettings))
 	_ = srv.RegisterRoute("gopress/v1", "/settings", []string{"POST", "PUT"}, a.requireWrite("manage_options", a.handleSaveSettings))
+	_ = srv.RegisterRoute("gopress/v1", "/plugin-menus", []string{"GET"}, a.requireAuth("read", a.handlePluginMenus))
 	_ = srv.RegisterRoute("gopress/v1", "/plugin-screen", []string{"GET"}, a.requireAuth("manage_options", a.handlePluginScreen))
 	_ = srv.RegisterRoute("gopress/v1", "/traces", []string{"GET"}, a.requireAuth("manage_options", a.handleTraces))
 	_ = srv.RegisterRoute("gopress/v1", "/transpiler-report", []string{"GET"}, a.requireAuth("manage_options", a.handleTranspilerReport))
@@ -158,25 +159,29 @@ func (a *API) handleBootstrap(ctx context.Context, req *rest.Request) (*rest.Res
 	}
 
 	nonce := a.engine.Auth.CreateNonce("wp_rest", req.User.ID, "", time.Now())
+	adminMenus, menuGroups, customPostTypes := a.buildAdminMenusAndCPTs(ctx, req.User)
 
 	return &rest.Response{
 		Status: 200,
 		Data: map[string]any{
-			"nonce":           nonce,
-			"user":            req.User,
-			"site_name":       a.engine.Options.GetString(ctx, "blogname", "GoPress"),
-			"site_desc":       a.engine.Options.GetString(ctx, "blogdescription", ""),
-			"site_url":        a.engine.Cfg.SiteURL,
-			"oracle_url":      a.engine.Cfg.OracleURL,
-			"active_theme":    themeSlug,
-			"active_plugins":  a.engine.ActivePlugins(),
-			"shortcodes":      a.engine.Shortcodes.Tags(),
-			"rest_namespaces": a.engine.REST.Namespaces(),
-			"dolly_quote":     dollyQuote,
-			"slicevm":         rtStats,
-			"object_cache":    a.engine.Cache.Stats(),
-			"page_cache":      a.engine.PageCache.Stats(),
-			"wp_cron":         a.engine.Cron.Stats(),
+			"nonce":             nonce,
+			"user":              req.User,
+			"site_name":         a.engine.Options.GetString(ctx, "blogname", "GoPress"),
+			"site_desc":         a.engine.Options.GetString(ctx, "blogdescription", ""),
+			"site_url":          a.engine.Cfg.SiteURL,
+			"oracle_url":        a.engine.Cfg.OracleURL,
+			"active_theme":      themeSlug,
+			"active_plugins":    a.engine.ActivePlugins(),
+			"shortcodes":        a.engine.Shortcodes.Tags(),
+			"rest_namespaces":   a.engine.REST.Namespaces(),
+			"dolly_quote":       dollyQuote,
+			"slicevm":           rtStats,
+			"object_cache":      a.engine.Cache.Stats(),
+			"page_cache":        a.engine.PageCache.Stats(),
+			"wp_cron":           a.engine.Cron.Stats(),
+			"admin_menus":       adminMenus,
+			"menu_groups":       menuGroups,
+			"custom_post_types": customPostTypes,
 			"counts": map[string]int{
 				"posts":    postsQ.FoundPosts,
 				"pages":    pagesQ.FoundPosts,
@@ -500,15 +505,248 @@ func (a *API) handleSaveSettings(ctx context.Context, req *rest.Request) (*rest.
 	return a.handleGetSettings(ctx, req)
 }
 
-func (a *API) handlePluginScreen(ctx context.Context, req *rest.Request) (*rest.Response, error) {
-	slug := req.Query["page"]
-	html := "<p>Select a plugin screen from the sidebar.</p>"
-	if a.engine.Runtime != nil && slug != "" {
-		if rendered, err := a.engine.Runtime.InvokeAdminPage(ctx, slug); err == nil && rendered != "" {
-			html = rendered
+// AdminMenuGroup represents a top-level plugin admin menu and its nested submenus for the SPA sidebar.
+type AdminMenuGroup struct {
+	Slug       string                    `json:"slug"`
+	Title      string                    `json:"title"`
+	MenuTitle  string                    `json:"menu_title"`
+	ModuleSlug string                    `json:"module_slug"`
+	ModuleName string                    `json:"module_name"`
+	ParentFile string                    `json:"parent_file"`
+	Icon       string                    `json:"icon,omitempty"`
+	Position   float64                   `json:"position"`
+	URL        string                    `json:"url"`
+	HasPage    bool                      `json:"has_page"`
+	Children   []lifecycle.AdminMenuItem `json:"children"`
+}
+
+// CustomPostTypeSummary represents a plugin-registered Custom Post Type for dynamic admin navigation.
+type CustomPostTypeSummary struct {
+	Name       string `json:"name"`
+	Label      string `json:"label"`
+	Public     bool   `json:"public"`
+	ShowUI     bool   `json:"show_ui"`
+	ShowInMenu bool   `json:"show_in_menu"`
+	MenuParent string `json:"menu_parent,omitempty"`
+	Count      int    `json:"count"`
+}
+
+func cleanMenuTitle(s string) string {
+	stripped := strings.TrimSpace(content.StripTags(s))
+	if stripped == "" {
+		return strings.TrimSpace(s)
+	}
+	return stripped
+}
+
+func menuURLFor(item lifecycle.AdminMenuItem) string {
+	if strings.HasPrefix(item.Slug, "edit.php") || strings.HasPrefix(item.Slug, "post-new.php") {
+		return "/wp-admin/" + item.Slug
+	}
+	parent := "admin.php"
+	if strings.HasSuffix(item.ParentSlug, ".php") && !strings.Contains(item.ParentSlug, "?") {
+		parent = item.ParentSlug
+	}
+	return "/wp-admin/" + parent + "?page=" + item.Slug
+}
+
+func (a *API) buildAdminMenusAndCPTs(ctx context.Context, user *auth.User) ([]lifecycle.AdminMenuItem, []AdminMenuGroup, []CustomPostTypeSummary) {
+	var discovered []lifecycle.AdminMenuItem
+	if a.engine.Runtime != nil {
+		if adminRT, ok := a.engine.Runtime.(lifecycle.AdminRuntimeBridge); ok {
+			if items, err := adminRT.DiscoverAdminMenus(ctx, user); err == nil {
+				discovered = items
+			}
 		}
 	}
-	return &rest.Response{Status: 200, Data: map[string]any{"page": slug, "html": html}}, nil
+
+	// Filter by user capability & sanitize HTML badges out of menu labels
+	filtered := make([]lifecycle.AdminMenuItem, 0, len(discovered))
+	for _, it := range discovered {
+		capNeeded := it.Capability
+		if capNeeded == "" {
+			capNeeded = "manage_options"
+		}
+		if user != nil && !user.Can(capNeeded) && !user.Can("manage_options") {
+			continue
+		}
+		it.MenuTitle = cleanMenuTitle(it.MenuTitle)
+		it.Title = cleanMenuTitle(it.Title)
+		if it.MenuTitle == "" {
+			it.MenuTitle = it.Title
+		}
+		if it.MenuTitle == "" {
+			it.MenuTitle = it.Slug
+		}
+		filtered = append(filtered, it)
+	}
+
+	// Build hierarchical top-level menu groups (top-level menus + submenus attached to WP core parents)
+	groupBySlug := make(map[string]*AdminMenuGroup)
+	var groupOrder []string
+
+	// Pass 1: Top-level menus (add_menu_page)
+	for _, it := range filtered {
+		if it.ParentSlug != "" {
+			continue
+		}
+		g := &AdminMenuGroup{
+			Slug:       it.Slug,
+			Title:      it.Title,
+			MenuTitle:  it.MenuTitle,
+			ModuleSlug: it.ModuleSlug,
+			ModuleName: it.ModuleName,
+			ParentFile: "admin.php",
+			Icon:       it.Icon,
+			Position:   it.Position,
+			URL:        menuURLFor(it),
+			HasPage:    it.HasCallback,
+			Children:   []lifecycle.AdminMenuItem{},
+		}
+		groupBySlug[it.Slug] = g
+		groupOrder = append(groupOrder, it.Slug)
+	}
+
+	// Pass 2: Submenus (add_submenu_page, add_options_page, add_management_page, etc.)
+	for _, it := range filtered {
+		if it.ParentSlug == "" {
+			continue
+		}
+		if parent, ok := groupBySlug[it.ParentSlug]; ok {
+			// Skip duplicate self-link if it has the same slug and title as parent
+			if it.Slug == parent.Slug {
+				if it.HasCallback {
+					parent.HasPage = true
+				}
+				continue
+			}
+			parent.Children = append(parent.Children, it)
+			continue
+		}
+		// Submenu attached to a WordPress core parent (e.g., options-general.php, tools.php, edit.php)
+		// Promote it to a clean direct sidebar entry so admins can immediately open it!
+		if !it.HasCallback && !strings.HasPrefix(it.Slug, "edit.php") {
+			continue
+		}
+		if _, dup := groupBySlug[it.Slug]; dup {
+			continue
+		}
+		g := &AdminMenuGroup{
+			Slug:       it.Slug,
+			Title:      it.Title,
+			MenuTitle:  it.MenuTitle,
+			ModuleSlug: it.ModuleSlug,
+			ModuleName: it.ModuleName,
+			ParentFile: it.ParentSlug,
+			Icon:       it.Icon,
+			Position:   it.Position,
+			URL:        menuURLFor(it),
+			HasPage:    it.HasCallback,
+			Children:   []lifecycle.AdminMenuItem{},
+		}
+		groupBySlug[it.Slug] = g
+		groupOrder = append(groupOrder, it.Slug)
+	}
+
+	groups := make([]AdminMenuGroup, 0, len(groupOrder))
+	for _, slug := range groupOrder {
+		g := groupBySlug[slug]
+		if !g.HasPage && len(g.Children) == 0 && !strings.HasPrefix(g.Slug, "edit.php") {
+			continue
+		}
+		groups = append(groups, *g)
+	}
+
+	// Collect plugin-registered Custom Post Types (excluding built-in WordPress core types)
+	builtinPT := map[string]bool{
+		"post": true, "page": true, "attachment": true, "revision": true,
+		"nav_menu_item": true, "custom_css": true, "customize_changeset": true,
+		"oembed_cache": true, "user_request": true, "wp_block": true,
+		"wp_template": true, "wp_template_part": true, "wp_global_styles": true,
+		"wp_navigation": true, "wp_font_family": true, "wp_font_face": true,
+	}
+	var cpts []CustomPostTypeSummary
+	for _, def := range a.engine.Repo.PostTypes() {
+		if builtinPT[def.Name] {
+			continue
+		}
+		if !def.ShowInMenu && !def.ShowUI && !def.Public {
+			continue
+		}
+		q, _ := a.engine.Repo.Execute(ctx, query.QueryArgs{
+			PostType:     []string{def.Name},
+			PostStatus:   []string{"publish", "draft", "pending", "private", "wc-processing", "wc-completed", "wc-on-hold", "wc-pending"},
+			PostsPerPage: 1,
+		}, nil, false)
+		cnt := 0
+		if q != nil {
+			cnt = q.FoundPosts
+		}
+		label := def.Label
+		if label == "" {
+			label = def.Name
+		}
+		cpts = append(cpts, CustomPostTypeSummary{
+			Name:       def.Name,
+			Label:      label,
+			Public:     def.Public,
+			ShowUI:     def.ShowUI,
+			ShowInMenu: def.ShowInMenu,
+			MenuParent: def.MenuParent,
+			Count:      cnt,
+		})
+	}
+	sort.Slice(cpts, func(i, j int) bool { return strings.ToLower(cpts[i].Label) < strings.ToLower(cpts[j].Label) })
+
+	return filtered, groups, cpts
+}
+
+func (a *API) handlePluginMenus(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	menus, groups, cpts := a.buildAdminMenusAndCPTs(ctx, req.User)
+	return &rest.Response{
+		Status: 200,
+		Data: map[string]any{
+			"admin_menus":       menus,
+			"menu_groups":       groups,
+			"custom_post_types": cpts,
+		},
+	}, nil
+}
+
+func (a *API) handlePluginScreen(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	slug := req.Query["page"]
+	if slug == "" {
+		return &rest.Response{Status: 200, Data: map[string]any{"page": "", "found": false, "html": "<p>Select a plugin screen from the sidebar.</p>"}}, nil
+	}
+	if a.engine.Runtime != nil {
+		if adminRT, ok := a.engine.Runtime.(lifecycle.AdminRuntimeBridge); ok {
+			res, err := adminRT.RenderAdminPage(ctx, lifecycle.AdminPageRequest{
+				PageSlug:  slug,
+				PageNow:   "admin.php",
+				Method:    http.MethodGet,
+				URL:       "/wp-admin/admin.php?page=" + slug,
+				User:      req.User,
+				GetParams: req.Query,
+			})
+			if err == nil && res != nil {
+				return &rest.Response{
+					Status: 200,
+					Data: map[string]any{
+						"page":         slug,
+						"found":        res.Found,
+						"module_slug":  res.ModuleSlug,
+						"title":        res.Title,
+						"html":         res.HTML,
+						"notices_html": res.NoticesHTML,
+					},
+				}, nil
+			}
+		}
+		if rendered, err := a.engine.Runtime.InvokeAdminPage(ctx, slug); err == nil && rendered != "" {
+			return &rest.Response{Status: 200, Data: map[string]any{"page": slug, "found": true, "html": rendered}}, nil
+		}
+	}
+	return &rest.Response{Status: 200, Data: map[string]any{"page": slug, "found": false, "html": "<p>Plugin screen not found.</p>"}}, nil
 }
 
 func (a *API) handleTraces(_ context.Context, _ *rest.Request) (*rest.Response, error) {

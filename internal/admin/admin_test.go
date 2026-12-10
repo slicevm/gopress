@@ -7,12 +7,16 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/gopress/gopress/internal/auth"
 	"github.com/gopress/gopress/internal/config"
 	"github.com/gopress/gopress/internal/db"
 	"github.com/gopress/gopress/internal/lifecycle"
+	"github.com/gopress/gopress/internal/media"
+	"github.com/gopress/gopress/internal/query"
+	"github.com/gopress/gopress/internal/rest"
 )
 
 func setupAdminTest(t *testing.T) (*lifecycle.Engine, *Handler, *http.Cookie, *auth.User) {
@@ -155,5 +159,188 @@ func TestOptionsPhpSettingsAPIAndActivationHooks(t *testing.T) {
 	eng.FirePluginActivationHook(ctx, "demo/demo.php", false)
 	if len(fired) != 2 || fired[0] != "activate" || fired[1] != "deactivate" {
 		t.Fatalf("activation hooks mismatch: %v", fired)
+	}
+}
+
+type mockAdminRuntime struct {
+	menus       []lifecycle.AdminMenuItem
+	lastReq     lifecycle.AdminPageRequest
+	renderReply func(req lifecycle.AdminPageRequest) *lifecycle.AdminPageResult
+}
+
+func (m *mockAdminRuntime) InvokeHook(_ context.Context, _, _ string, v any, _ []any) (any, error) {
+	return v, nil
+}
+func (m *mockAdminRuntime) RenderTemplate(_ context.Context, _ lifecycle.TemplateExecRequest) (string, error) {
+	return "", nil
+}
+func (m *mockAdminRuntime) InvokeShortcode(_ context.Context, _ string, _ map[string]string, _ string) (string, error) {
+	return "", nil
+}
+func (m *mockAdminRuntime) InvokeREST(_ context.Context, _ string, _ *rest.Request) (*rest.Response, error) {
+	return nil, nil
+}
+func (m *mockAdminRuntime) InvokeAdminNotices(_ context.Context) (string, error) { return "", nil }
+func (m *mockAdminRuntime) InvokeAdminPage(_ context.Context, _ string) (string, error) {
+	return "", nil
+}
+func (m *mockAdminRuntime) Stats() map[string]any { return map[string]any{"runtime": "mock"} }
+func (m *mockAdminRuntime) DiscoverAdminMenus(_ context.Context, _ *auth.User) ([]lifecycle.AdminMenuItem, error) {
+	return m.menus, nil
+}
+func (m *mockAdminRuntime) RenderAdminPage(_ context.Context, req lifecycle.AdminPageRequest) (*lifecycle.AdminPageResult, error) {
+	m.lastReq = req
+	if m.renderReply != nil {
+		return m.renderReply(req), nil
+	}
+	return &lifecycle.AdminPageResult{Found: false}, nil
+}
+
+func TestDynamicPluginAdminHostMenusAndEmbeddedRedirects(t *testing.T) {
+	eng, _, cookie, u := setupAdminTest(t)
+	ctx := context.Background()
+
+	// Register a plugin Custom Post Type
+	eng.Repo.RegisterPostType(query.PostTypeDef{
+		Name:       "product",
+		Label:      "Products",
+		Public:     true,
+		ShowUI:     true,
+		ShowInMenu: true,
+	})
+
+	mockRT := &mockAdminRuntime{
+		menus: []lifecycle.AdminMenuItem{
+			{
+				ModuleSlug:  "demo-shop",
+				ModuleName:  "Demo Shop",
+				ParentSlug:  "",
+				Title:       "Demo Shop",
+				MenuTitle:   "Demo Shop",
+				Capability:  "manage_options",
+				Slug:        "demo-shop",
+				Position:    50,
+				HasCallback: true,
+			},
+			{
+				ModuleSlug:  "demo-shop",
+				ModuleName:  "Demo Shop",
+				ParentSlug:  "demo-shop",
+				Title:       "Shop Settings",
+				MenuTitle:   "Settings",
+				Capability:  "manage_options",
+				Slug:        "demo-shop-settings",
+				Position:    51,
+				HasCallback: true,
+			},
+			{
+				ModuleSlug:  "demo-seo",
+				ModuleName:  "Demo SEO",
+				ParentSlug:  "options-general.php",
+				Title:       "SEO Options",
+				MenuTitle:   "SEO Options",
+				Capability:  "manage_options",
+				Slug:        "demo-seo",
+				Position:    80,
+				HasCallback: true,
+			},
+		},
+		renderReply: func(req lifecycle.AdminPageRequest) *lifecycle.AdminPageResult {
+			if req.Method == http.MethodPost {
+				return &lifecycle.AdminPageResult{
+					Found:      true,
+					Capability: "manage_options",
+					Redirect: &lifecycle.RedirectInfo{
+						Location: "/wp-admin/admin.php?page=" + req.PageSlug + "&saved=1",
+						Status:   http.StatusFound,
+					},
+				}
+			}
+			return &lifecycle.AdminPageResult{
+				Found:       true,
+				Title:       "Shop Settings",
+				Capability:  "manage_options",
+				HTML:        `<div class="wrap"><h1>Shop Settings</h1><form method="post"><input name="currency" value="USD"/></form></div>`,
+				NoticesHTML: `<div class="notice notice-info"><p>Live plugin notice</p></div>`,
+				Styles:      []lifecycle.EnqueuedAsset{{Handle: "shop-admin", Src: "/wp-content/plugins/demo-shop/admin.css", Ver: "1.0"}},
+				Scripts:     []lifecycle.EnqueuedAsset{{Handle: "shop-js", Src: "/wp-content/plugins/demo-shop/admin.js", InFooter: true}},
+				Localized:   []lifecycle.LocalizedScript{{Handle: "shop-js", ObjectName: "shopCfg", Data: map[string]any{"currency": "USD"}}},
+			}
+		},
+	}
+	eng.SetRuntime(mockRT)
+
+	// 1. Verify /wp-json/gopress/v1/plugin-menus discovers menus + groups + plugin CPTs dynamically
+	mediaSvc := media.NewService(eng.Repo, t.TempDir(), "http://localhost:8080")
+	apiCtrl := NewAPI(eng, mediaSvc)
+	resp, err := apiCtrl.handlePluginMenus(ctx, &rest.Request{User: u})
+	if err != nil || resp.Status != 200 {
+		t.Fatalf("handlePluginMenus failed: status=%d err=%v", resp.Status, err)
+	}
+	data := resp.Data.(map[string]any)
+	groups := data["menu_groups"].([]AdminMenuGroup)
+	if len(groups) != 2 {
+		t.Fatalf("expected 2 top-level menu groups (demo-shop + promoted options-general submenu demo-seo), got %d", len(groups))
+	}
+	if groups[0].Slug != "demo-shop" || len(groups[0].Children) != 1 || groups[0].Children[0].Slug != "demo-shop-settings" {
+		t.Fatalf("unexpected group hierarchy: %+v", groups[0])
+	}
+	cpts := data["custom_post_types"].([]CustomPostTypeSummary)
+	if len(cpts) != 1 || cpts[0].Name != "product" {
+		t.Fatalf("expected product CPT in menu payload, got %+v", cpts)
+	}
+
+	// 2. Verify SPAHandler delegates /wp-admin/admin.php?page=...&embedded=1 and renders full WP assets + localized JS
+	spa := NewSPAHandler(eng, fstest.MapFS{"index.html": {Data: []byte("<html>SPA</html>")}})
+	reqGet := httptest.NewRequest(http.MethodGet, "/wp-admin/admin.php?page=demo-shop-settings&tab=payments&embedded=1", nil)
+	reqGet.AddCookie(cookie)
+	wGet := httptest.NewRecorder()
+	spa.ServeHTTP(wGet, reqGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("expected 200 on embedded plugin screen, got %d", wGet.Code)
+	}
+	body := wGet.Body.String()
+	for _, want := range []string{
+		"Shop Settings",
+		"Live plugin notice",
+		"/wp-content/plugins/demo-shop/admin.css?ver=1.0",
+		"/wp-content/plugins/demo-shop/admin.js",
+		`var shopCfg = {"currency":"USD"};`,
+		"window.wpApiSettings=",
+		"gopress-embedded-screen",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected embedded plugin screen to contain %q", want)
+		}
+	}
+	if mockRT.lastReq.GetParams["tab"] != "payments" || mockRT.lastReq.User == nil || mockRT.lastReq.User.ID != u.ID {
+		t.Fatalf("expected full GET params & user passed into RenderAdminPage, got %+v", mockRT.lastReq)
+	}
+
+	// 3. Verify POST to /wp-admin/admin.php?page=...&embedded=1 forwards form body & preserves embedded=1 on redirect
+	form := url.Values{"currency": {"EUR"}}
+	reqPost := httptest.NewRequest(http.MethodPost, "/wp-admin/admin.php?page=demo-shop-settings&embedded=1&theme=dark", strings.NewReader(form.Encode()))
+	reqPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqPost.AddCookie(cookie)
+	wPost := httptest.NewRecorder()
+	spa.ServeHTTP(wPost, reqPost)
+	if wPost.Code != http.StatusFound {
+		t.Fatalf("expected 302 redirect after plugin POST, got %d", wPost.Code)
+	}
+	loc := wPost.Header().Get("Location")
+	if !strings.Contains(loc, "saved=1") || !strings.Contains(loc, "embedded=1") || !strings.Contains(loc, "theme=dark") {
+		t.Fatalf("expected redirect to preserve saved=1, embedded=1, theme=dark; got %q", loc)
+	}
+	if mockRT.lastReq.PostParams["currency"] != "EUR" {
+		t.Fatalf("expected POST body currency=EUR, got %+v", mockRT.lastReq.PostParams)
+	}
+
+	// 4. Verify options-general.php?page=demo-seo is also routed to plugin host (not SPA fallback!)
+	reqOpt := httptest.NewRequest(http.MethodGet, "/wp-admin/options-general.php?page=demo-seo&embedded=1", nil)
+	reqOpt.AddCookie(cookie)
+	wOpt := httptest.NewRecorder()
+	spa.ServeHTTP(wOpt, reqOpt)
+	if wOpt.Code != http.StatusOK || !strings.Contains(wOpt.Body.String(), "Shop Settings") || mockRT.lastReq.PageNow != "options-general.php" {
+		t.Fatalf("expected options-general.php?page=demo-seo to route to plugin screen with pagenow=options-general.php, got status=%d pagenow=%q", wOpt.Code, mockRT.lastReq.PageNow)
 	}
 }

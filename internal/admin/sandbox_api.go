@@ -147,9 +147,17 @@ func (s *SandboxController) handleLiveToggle(ctx context.Context, req *rest.Requ
 				return &rest.Response{Status: 500, Data: map[string]any{"error": err.Error()}}, nil
 			}
 			tel = t
+			if entryFile != "" {
+				s.api.engine.FirePluginActivationHook(ctx, entryFile, true)
+			}
 		} else {
+			if entryFile != "" {
+				s.api.engine.FirePluginActivationHook(ctx, entryFile, false)
+			}
 			s.mgr.DeactivateModule(ctx, "plugin", slug)
 		}
+	} else if entryFile != "" {
+		s.api.engine.FirePluginActivationHook(ctx, entryFile, active)
 	}
 	s.api.engine.PurgePageCache()
 
@@ -233,6 +241,9 @@ func (s *SandboxController) ServePluginZipUpload(w http.ResponseWriter, r *http.
 			return
 		}
 		tel = t
+	}
+	if man.EntryFile != "" {
+		s.api.engine.FirePluginActivationHook(r.Context(), man.EntryFile, true)
 	}
 	s.api.engine.PurgePageCache()
 
