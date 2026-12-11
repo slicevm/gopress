@@ -55,6 +55,24 @@ export interface CustomPostTypeSummary {
   count: number;
 }
 
+export interface AdminNavNode {
+  id: string;
+  slug: string;
+  label: string;
+  title?: string;
+  kind: 'core' | 'cpt' | 'plugin' | string;
+  section: 'core' | 'extensions' | 'system' | string;
+  position: number;
+  icon?: string;
+  module_slug?: string;
+  module_name?: string;
+  parent_file?: string;
+  url?: string;
+  badge_count?: number;
+  has_page: boolean;
+  children?: AdminNavNode[];
+}
+
 export interface BootstrapData {
   nonce: string;
   user: UserInfo;
@@ -71,6 +89,7 @@ export interface BootstrapData {
   admin_menus?: AdminMenuItem[];
   menu_groups?: AdminMenuGroup[];
   custom_post_types?: CustomPostTypeSummary[];
+  admin_nav?: AdminNavNode[];
   object_cache?: {
     backend: string;
     entries: number;

@@ -200,13 +200,22 @@ func TestDynamicPluginAdminHostMenusAndEmbeddedRedirects(t *testing.T) {
 	eng, _, cookie, u := setupAdminTest(t)
 	ctx := context.Background()
 
-	// Register a plugin Custom Post Type
+	// Register a plugin Custom Post Type + a submenu CPT attached to a plugin parent
 	eng.Repo.RegisterPostType(query.PostTypeDef{
-		Name:       "product",
-		Label:      "Products",
-		Public:     true,
+		Name:         "product",
+		Label:        "Products",
+		Public:       true,
+		ShowUI:       true,
+		ShowInMenu:   true,
+		MenuPosition: 56,
+	})
+	eng.Repo.RegisterPostType(query.PostTypeDef{
+		Name:       "shop_order",
+		Label:      "Orders",
+		Public:     false,
 		ShowUI:     true,
 		ShowInMenu: true,
+		MenuParent: "demo-shop",
 	})
 
 	mockRT := &mockAdminRuntime{
@@ -216,7 +225,7 @@ func TestDynamicPluginAdminHostMenusAndEmbeddedRedirects(t *testing.T) {
 				ModuleName:  "Demo Shop",
 				ParentSlug:  "",
 				Title:       "Demo Shop",
-				MenuTitle:   "Demo Shop",
+				MenuTitle:   `Demo Shop <span class="update-plugins count-2"><span class="plugin-count">2</span></span>`,
 				Capability:  "manage_options",
 				Slug:        "demo-shop",
 				Position:    50,
@@ -244,6 +253,17 @@ func TestDynamicPluginAdminHostMenusAndEmbeddedRedirects(t *testing.T) {
 				Position:    80,
 				HasCallback: true,
 			},
+			{
+				ModuleSlug:  "demo-redir",
+				ModuleName:  "Demo Redirects",
+				ParentSlug:  "tools.php",
+				Title:       "Redirects",
+				MenuTitle:   "Redirects",
+				Capability:  "manage_options",
+				Slug:        "demo-redir",
+				Position:    76,
+				HasCallback: true,
+			},
 		},
 		renderReply: func(req lifecycle.AdminPageRequest) *lifecycle.AdminPageResult {
 			if req.Method == http.MethodPost {
@@ -263,14 +283,14 @@ func TestDynamicPluginAdminHostMenusAndEmbeddedRedirects(t *testing.T) {
 				HTML:        `<div class="wrap"><h1>Shop Settings</h1><form method="post"><input name="currency" value="USD"/></form></div>`,
 				NoticesHTML: `<div class="notice notice-info"><p>Live plugin notice</p></div>`,
 				Styles:      []lifecycle.EnqueuedAsset{{Handle: "shop-admin", Src: "/wp-content/plugins/demo-shop/admin.css", Ver: "1.0"}},
-				Scripts:     []lifecycle.EnqueuedAsset{{Handle: "shop-js", Src: "/wp-content/plugins/demo-shop/admin.js", InFooter: true}},
+				Scripts:     []lifecycle.EnqueuedAsset{{Handle: "shop-js", Src: "/wp-content/plugins/demo-shop/admin.js", Deps: []string{"jquery"}, InFooter: true}},
 				Localized:   []lifecycle.LocalizedScript{{Handle: "shop-js", ObjectName: "shopCfg", Data: map[string]any{"currency": "USD"}}},
 			}
 		},
 	}
 	eng.SetRuntime(mockRT)
 
-	// 1. Verify /wp-json/gopress/v1/plugin-menus discovers menus + groups + plugin CPTs dynamically
+	// 1. Verify /wp-json/gopress/v1/plugin-menus discovers menus + WP-canonical admin_nav tree!
 	mediaSvc := media.NewService(eng.Repo, t.TempDir(), "http://localhost:8080")
 	apiCtrl := NewAPI(eng, mediaSvc)
 	resp, err := apiCtrl.handlePluginMenus(ctx, &rest.Request{User: u})
@@ -278,19 +298,36 @@ func TestDynamicPluginAdminHostMenusAndEmbeddedRedirects(t *testing.T) {
 		t.Fatalf("handlePluginMenus failed: status=%d err=%v", resp.Status, err)
 	}
 	data := resp.Data.(map[string]any)
-	groups := data["menu_groups"].([]AdminMenuGroup)
-	if len(groups) != 2 {
-		t.Fatalf("expected 2 top-level menu groups (demo-shop + promoted options-general submenu demo-seo), got %d", len(groups))
+	adminNav := data["admin_nav"].([]lifecycle.AdminNavNode)
+	navBySlug := make(map[string]lifecycle.AdminNavNode)
+	for _, n := range adminNav {
+		navBySlug[n.Slug] = n
 	}
-	if groups[0].Slug != "demo-shop" || len(groups[0].Children) != 1 || groups[0].Children[0].Slug != "demo-shop-settings" {
-		t.Fatalf("unexpected group hierarchy: %+v", groups[0])
+	// Demo Shop should have clean label (badge stripped to BadgeCount=2), plus attached Orders CPT and Settings child
+	shopNode, ok := navBySlug["demo-shop"]
+	if !ok || shopNode.Label != "Demo Shop" || shopNode.BadgeCount != 2 || len(shopNode.Children) != 2 {
+		t.Fatalf("unexpected WP-canonical demo-shop nav node: %+v", shopNode)
 	}
-	cpts := data["custom_post_types"].([]CustomPostTypeSummary)
-	if len(cpts) != 1 || cpts[0].Name != "product" {
-		t.Fatalf("expected product CPT in menu payload, got %+v", cpts)
+	// options-general.php (Settings) must nest General & AI + demo-seo
+	settingsNode := navBySlug["options-general.php"]
+	if len(settingsNode.Children) != 2 || settingsNode.Children[1].Slug != "demo-seo" {
+		t.Fatalf("expected demo-seo attached under Settings (options-general.php), got %+v", settingsNode.Children)
+	}
+	// tools.php (Tools) must nest Available Tools + demo-redir
+	toolsNode := navBySlug["tools.php"]
+	if len(toolsNode.Children) != 2 || toolsNode.Children[1].Slug != "demo-redir" {
+		t.Fatalf("expected demo-redir attached under Tools (tools.php), got %+v", toolsNode.Children)
+	}
+	// Top-level Products CPT must appear cleanly in extensions section
+	if _, hasProducts := navBySlug["edit.php?post_type=product"]; !hasProducts {
+		t.Fatalf("expected top-level Products CPT in admin_nav")
+	}
+	// Submenu CPT Orders must NOT be duplicated at top level
+	if _, dupOrders := navBySlug["edit.php?post_type=shop_order"]; dupOrders {
+		t.Fatalf("shop_order has MenuParent=demo-shop and must not appear at top level")
 	}
 
-	// 2. Verify SPAHandler delegates /wp-admin/admin.php?page=...&embedded=1 and renders full WP assets + localized JS
+	// 2. Verify SPAHandler delegates /wp-admin/admin.php?page=...&embedded=1 and emits jQuery dep + WP assets
 	spa := NewSPAHandler(eng, fstest.MapFS{"index.html": {Data: []byte("<html>SPA</html>")}})
 	reqGet := httptest.NewRequest(http.MethodGet, "/wp-admin/admin.php?page=demo-shop-settings&tab=payments&embedded=1", nil)
 	reqGet.AddCookie(cookie)
@@ -303,6 +340,7 @@ func TestDynamicPluginAdminHostMenusAndEmbeddedRedirects(t *testing.T) {
 	for _, want := range []string{
 		"Shop Settings",
 		"Live plugin notice",
+		"/wp-includes/js/jquery/jquery.min.js",
 		"/wp-content/plugins/demo-shop/admin.css?ver=1.0",
 		"/wp-content/plugins/demo-shop/admin.js",
 		`var shopCfg = {"currency":"USD"};`,

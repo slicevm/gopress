@@ -306,11 +306,13 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
 
   const computeHookSuffix = (slug: string, parentSlug: string): string => {
     const cleanSlug = slug.replace(/\.php$/i, "").replace(/[^a-zA-Z0-9_\-]/g, "-");
-    if (!parentSlug) return `toplevel_page_${cleanSlug}`;
+    // WordPress core rule: top-level menus and self-referencing first submenus share toplevel_page_{slug}
+    if (!parentSlug || slug === parentSlug) return `toplevel_page_${cleanSlug}`;
     const corePrefix = coreParentPrefixes[parentSlug];
     if (corePrefix) return `${corePrefix}_page_${cleanSlug}`;
     const parentMenu = bridge.adminMenus.find((m) => !m.parentSlug && m.slug === parentSlug);
-    const parentBase = (parentMenu ? parentMenu.menuTitle : parentSlug)
+    const strippedParentTitle = (parentMenu ? parentMenu.menuTitle : parentSlug).replace(/<[^>]*>/g, " ").trim();
+    const parentBase = strippedParentTitle
       .toLowerCase()
       .replace(/[^a-z0-9_\-]+/g, "-")
       .replace(/^-+|-+$/g, "") || "admin";
@@ -328,7 +330,12 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
       submenu = new PhpArray();
       ctx.setGlobal("submenu", submenu);
     }
-    return { menu, submenu };
+    let pageHooks = ctx.getGlobal("admin_page_hooks");
+    if (!(pageHooks instanceof PhpArray)) {
+      pageHooks = new PhpArray();
+      ctx.setGlobal("admin_page_hooks", pageHooks);
+    }
+    return { menu, submenu, pageHooks };
   };
 
   const pushMenu = (
@@ -369,16 +376,18 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
       bridge.adminMenus.push(record);
     }
 
-    const { menu, submenu } = ensureMenuGlobals();
+    const { menu, submenu, pageHooks } = ensureMenuGlobals();
     if (!p) {
-      menu.push(new PhpArray([mt, capability, s, pt, "menu-top", hookSuffix, icon]));
+      menu.push(PhpArray.from([mt, capability, s, pt, "menu-top", hookSuffix, icon]));
+      const cleanBase = mt.replace(/<[^>]*>/g, " ").trim().toLowerCase().replace(/[^a-z0-9_\-]+/g, "-").replace(/^-+|-+$/g, "");
+      if (cleanBase) pageHooks.set(s, cleanBase);
     } else {
       let sub = submenu.get(p);
       if (!(sub instanceof PhpArray)) {
         sub = new PhpArray();
         submenu.set(p, sub);
       }
-      sub.push(new PhpArray([mt, capability, s, pt]));
+      sub.push(PhpArray.from([mt, capability, s, pt]));
     }
     return hookSuffix;
   };
@@ -424,18 +433,20 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
   );
   ctx.defineFn("remove_menu_page", (slug: any) => {
     const s = phpStr(slug);
+    bridge.removedMenus.add(s);
     const idx = bridge.adminMenus.findIndex((m) => !m.parentSlug && m.slug === s);
     if (idx < 0) return false;
     const [removed] = bridge.adminMenus.splice(idx, 1);
-    return new PhpArray([removed.menuTitle, removed.capability, removed.slug, removed.title]);
+    return PhpArray.from([removed.menuTitle, removed.capability, removed.slug, removed.title]);
   });
   ctx.defineFn("remove_submenu_page", (parentSlug: any, slug: any) => {
     const p = phpStr(parentSlug);
     const s = phpStr(slug);
+    bridge.removedSubmenus.add(`${p}\x00${s}`);
     const idx = bridge.adminMenus.findIndex((m) => m.parentSlug === p && m.slug === s);
     if (idx < 0) return false;
     const [removed] = bridge.adminMenus.splice(idx, 1);
-    return new PhpArray([removed.menuTitle, removed.capability, removed.slug, removed.title]);
+    return PhpArray.from([removed.menuTitle, removed.capability, removed.slug, removed.title]);
   });
   ctx.defineFn("get_plugin_page_hookname", (pluginPage: any, parentPage: any = "") =>
     computeHookSuffix(phpStr(pluginPage), phpStr(parentPage))
@@ -573,7 +584,7 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     _pagination_args: PhpArray = new PhpArray();
     screen: any = null;
     _column_headers: any = null;
-    compat_fields: PhpArray = new PhpArray(["_args", "_pagination_args", "screen", "_actions", "_pagination"]);
+    compat_fields: PhpArray = PhpArray.from(["_args", "_pagination_args", "screen", "_actions", "_pagination"]);
     compat_methods: PhpArray = new PhpArray();
 
     constructor(args: any = new PhpArray()) {
@@ -714,7 +725,7 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
           if (phpStr(k) !== "cb") { primary = phpStr(k); break; }
         }
       }
-      this._column_headers = new PhpArray([cols, hidden, sortable, primary]);
+      this._column_headers = PhpArray.from([cols, hidden, sortable, primary]);
       return this._column_headers;
     }
     get_column_count(): number {
@@ -742,7 +753,7 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     }
     get_table_classes(): PhpArray {
       const plural = phpStr(this._args.get("plural") || "");
-      return new PhpArray(["widefat", "fixed", "striped", "table-view-list", plural].filter(Boolean));
+      return PhpArray.from(["widefat", "fixed", "striped", "table-view-list", plural].filter(Boolean));
     }
     column_default(item: any, colName: any): string {
       const k = phpStr(colName);

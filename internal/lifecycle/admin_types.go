@@ -83,6 +83,27 @@ type AdminPageResult struct {
 	Exited          bool                         `json:"exited,omitempty"`
 }
 
+// AdminNavNode represents a unified, WordPress-canonical admin sidebar navigation item
+// combining core WordPress screens, plugin add_menu_page/add_submenu_page entries, and CPTs
+// in exact WordPress position and parent-attachment order.
+type AdminNavNode struct {
+	ID         string         `json:"id"`                    // SPA route target: "dashboard", "posts", "cpt:product", "plugin:wc-settings", etc.
+	Slug       string         `json:"slug"`                  // WordPress menu slug: "index.php", "edit.php", "woocommerce", "options-general.php"
+	Label      string         `json:"label"`                 // Sanitized display label (HTML & count spans stripped)
+	Title      string         `json:"title,omitempty"`       // Full page title
+	Kind       string         `json:"kind"`                  // "core", "cpt", "plugin"
+	Section    string         `json:"section"`               // "core", "extensions", "system"
+	Position   float64        `json:"position"`              // Canonical WP menu position
+	Icon       string         `json:"icon,omitempty"`        // Dashicon slug, data:image/svg+xml, or core icon token
+	ModuleSlug string         `json:"module_slug,omitempty"` // Owning plugin sandbox slug (when plugin-provided)
+	ModuleName string         `json:"module_name,omitempty"`
+	ParentFile string         `json:"parent_file,omitempty"`
+	URL        string         `json:"url,omitempty"`
+	BadgeCount int            `json:"badge_count,omitempty"`
+	HasPage    bool           `json:"has_page"`
+	Children   []AdminNavNode `json:"children,omitempty"`
+}
+
 // AdminRuntimeBridge is an optional extension of RuntimeBridge implemented by SandboxManager
 // for full dynamic plugin admin menu discovery and full-lifecycle admin page hosting.
 type AdminRuntimeBridge interface {

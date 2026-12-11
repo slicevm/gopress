@@ -151,13 +151,73 @@ func appendAssetVersion(src, ver string) string {
 	return u.String()
 }
 
+type coreScriptDef struct {
+	Src  string
+	Deps []string
+}
+
+// coreWPScripts maps standard WordPress Core script handles to their /wp-includes/js/ paths
+// so plugins declaring `deps: ['jquery', 'wp-util', 'underscore', ...]` resolve cleanly.
+var coreWPScripts = map[string]coreScriptDef{
+	"jquery-core":        {Src: "/wp-includes/js/jquery/jquery.min.js"},
+	"jquery-migrate":     {Src: "/wp-includes/js/jquery/jquery-migrate.min.js", Deps: []string{"jquery-core"}},
+	"jquery":             {Deps: []string{"jquery-core", "jquery-migrate"}},
+	"underscore":         {Src: "/wp-includes/js/underscore.min.js"},
+	"backbone":           {Src: "/wp-includes/js/backbone.min.js", Deps: []string{"underscore", "jquery"}},
+	"wp-util":            {Src: "/wp-includes/js/wp-util.min.js", Deps: []string{"underscore", "jquery"}},
+	"wp-hooks":           {Src: "/wp-includes/js/dist/hooks.min.js"},
+	"wp-i18n":            {Src: "/wp-includes/js/dist/i18n.min.js", Deps: []string{"wp-hooks"}},
+	"wp-dom-ready":       {Src: "/wp-includes/js/dist/dom-ready.min.js"},
+	"wp-url":             {Src: "/wp-includes/js/dist/url.min.js"},
+	"wp-api-fetch":       {Src: "/wp-includes/js/dist/api-fetch.min.js", Deps: []string{"wp-hooks", "wp-i18n", "wp-url"}},
+	"jquery-ui-core":     {Src: "/wp-includes/js/jquery/ui/core.min.js", Deps: []string{"jquery"}},
+	"jquery-ui-mouse":    {Src: "/wp-includes/js/jquery/ui/mouse.min.js", Deps: []string{"jquery-ui-core"}},
+	"jquery-ui-sortable": {Src: "/wp-includes/js/jquery/ui/sortable.min.js", Deps: []string{"jquery-ui-core", "jquery-ui-mouse"}},
+	"jquery-ui-datepicker": {Src: "/wp-includes/js/jquery/ui/datepicker.min.js", Deps: []string{"jquery-ui-core"}},
+}
+
+func emitCoreScriptDeps(b *strings.Builder, scripts []lifecycle.EnqueuedAsset) {
+	emitted := make(map[string]bool)
+	visiting := make(map[string]bool)
+	var emit func(handle string)
+	emit = func(handle string) {
+		if emitted[handle] || visiting[handle] {
+			return
+		}
+		def, ok := coreWPScripts[handle]
+		if !ok {
+			return
+		}
+		visiting[handle] = true
+		for _, dep := range def.Deps {
+			emit(dep)
+		}
+		visiting[handle] = false
+		emitted[handle] = true
+		if def.Src != "" {
+			fmt.Fprintf(b, `<script src="%s" id="%s-js"></script>`+"\n", content.EscAttr(def.Src), content.EscAttr(handle))
+		}
+	}
+	for _, sc := range scripts {
+		if _, isCore := coreWPScripts[sc.Handle]; isCore && sc.Src == "" {
+			emit(sc.Handle)
+		}
+		for _, dep := range sc.Deps {
+			emit(dep)
+		}
+	}
+}
+
 func renderPluginAssetsHead(res *lifecycle.AdminPageResult, restNonce string) string {
 	var b strings.Builder
-	// Expose standard WordPress admin JS globals (ajaxurl, wpApiSettings, wp.i18n) for interactive plugin UIs
+	// Expose standard WordPress admin JS globals (ajaxurl, wpApiSettings, wp.i18n, wp.hooks) for interactive plugin UIs
 	fmt.Fprintf(&b, `<script>window.ajaxurl="/wp-admin/admin-ajax.php";window.wpApiSettings={root:"/wp-json/",nonce:%q,versionString:"wp/v2/"};window.wp=window.wp||{};window.wp.i18n=window.wp.i18n||{__:function(t){return t;},_x:function(t){return t;},_n:function(s,p,n){return n===1?s:p;},_nx:function(s,p,n){return n===1?s:p;},sprintf:function(f){var a=Array.prototype.slice.call(arguments,1),i=0;return String(f).replace(/%%[sd]/g,function(){return i<a.length?a[i++]:"";});},setLocaleData:function(){}};</script>`+"\n", restNonce)
 	if res == nil {
 		return b.String()
 	}
+	// Resolve and load WordPress Core script dependencies (jQuery, underscore, wp-util, wp-i18n, wp-api-fetch, etc.)
+	// before any plugin scripts execute.
+	emitCoreScriptDeps(&b, res.Scripts)
 	for _, st := range res.Styles {
 		if st.Src != "" {
 			media := st.Media

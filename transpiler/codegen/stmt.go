@@ -557,7 +557,12 @@ func (e *Emitter) emitAssignStmt(lhs astbridge.Node, rhsCode string) {
 			return
 		}
 		// Dynamic variable-variable assignment: $$key = $val
-		e.line("$ctx.setGlobal(phpStr(%s), %s);", e.emitExpr(asNode(lhs["name"])), rhsCode)
+		if sc := e.curScope(); !sc.isTopLevel {
+			sc.hasExtract = true
+			e.line("__ext[phpStr(%s)] = %s;", e.emitExpr(asNode(lhs["name"])), rhsCode)
+		} else {
+			e.line("$ctx.setGlobal(phpStr(%s), %s);", e.emitExpr(asNode(lhs["name"])), rhsCode)
+		}
 		return
 	case "Expr_ArrayDimFetch":
 		e.line("%s;", e.emitArrayDimAssign(lhs, rhsCode))

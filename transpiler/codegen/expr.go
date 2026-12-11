@@ -112,6 +112,11 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 			return phpVarIdent(name)
 		}
 		// Dynamic variable-variable $$x
+		if sc := e.curScope(); !sc.isTopLevel {
+			sc.hasExtract = true
+			nameExpr := e.emitExpr(asNode(n["name"]))
+			return fmt.Sprintf("((__k => (__k in __ext ? __ext[__k] : $ctx.getGlobal(__k)))(phpStr(%s)))", nameExpr)
+		}
 		return fmt.Sprintf("$ctx.getGlobal(phpStr(%s))", e.emitExpr(asNode(n["name"])))
 
 	// --- Arrays & Access ---
@@ -563,6 +568,10 @@ func (e *Emitter) emitAssignExpr(lhs astbridge.Node, rhsCode string) string {
 		}
 		// Dynamic variable-variable assignment: $$key = $val
 		nameExpr := e.emitExpr(asNode(lhs["name"]))
+		if sc := e.curScope(); !sc.isTopLevel {
+			sc.hasExtract = true
+			return fmt.Sprintf("(__ext[phpStr(%s)] = %s)", nameExpr, rhsCode)
+		}
 		return fmt.Sprintf("($ctx.setGlobal(phpStr(%s), %s), $ctx.getGlobal(phpStr(%s)))", nameExpr, rhsCode, nameExpr)
 	case "Expr_ArrayDimFetch":
 		return e.emitArrayDimAssign(lhs, rhsCode)

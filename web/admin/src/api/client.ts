@@ -1,6 +1,7 @@
 import type {
   AdminMenuGroup,
   AdminMenuItem,
+  AdminNavNode,
   AgentChatResponse,
   AgentMode,
   AuditEntry,
@@ -150,6 +151,7 @@ export const api = {
     admin_menus: AdminMenuItem[];
     menu_groups: AdminMenuGroup[];
     custom_post_types: CustomPostTypeSummary[];
+    admin_nav: AdminNavNode[];
   }> {
     return apiFetch('/plugin-menus');
   },

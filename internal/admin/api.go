@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -159,7 +160,14 @@ func (a *API) handleBootstrap(ctx context.Context, req *rest.Request) (*rest.Res
 	}
 
 	nonce := a.engine.Auth.CreateNonce("wp_rest", req.User.ID, "", time.Now())
-	adminMenus, menuGroups, customPostTypes := a.buildAdminMenusAndCPTs(ctx, req.User)
+	countsMap := map[string]int{
+		"posts":    postsQ.FoundPosts,
+		"pages":    pagesQ.FoundPosts,
+		"comments": len(comments),
+		"media":    len(mediaItems),
+	}
+	activePlugs := a.engine.ActivePlugins()
+	adminMenus, menuGroups, customPostTypes, adminNav := a.buildAdminMenusAndCPTs(ctx, req.User, countsMap, len(activePlugs))
 
 	return &rest.Response{
 		Status: 200,
@@ -171,7 +179,7 @@ func (a *API) handleBootstrap(ctx context.Context, req *rest.Request) (*rest.Res
 			"site_url":          a.engine.Cfg.SiteURL,
 			"oracle_url":        a.engine.Cfg.OracleURL,
 			"active_theme":      themeSlug,
-			"active_plugins":    a.engine.ActivePlugins(),
+			"active_plugins":    activePlugs,
 			"shortcodes":        a.engine.Shortcodes.Tags(),
 			"rest_namespaces":   a.engine.REST.Namespaces(),
 			"dolly_quote":       dollyQuote,
@@ -182,13 +190,9 @@ func (a *API) handleBootstrap(ctx context.Context, req *rest.Request) (*rest.Res
 			"admin_menus":       adminMenus,
 			"menu_groups":       menuGroups,
 			"custom_post_types": customPostTypes,
-			"counts": map[string]int{
-				"posts":    postsQ.FoundPosts,
-				"pages":    pagesQ.FoundPosts,
-				"comments": len(comments),
-				"media":    len(mediaItems),
-			},
-			"ai_configured": os.Getenv("OPENAI_API_KEY") != "" || a.engine.Options.GetString(ctx, "gopress_ai_api_key", "") != "",
+			"admin_nav":         adminNav,
+			"counts":            countsMap,
+			"ai_configured":     os.Getenv("OPENAI_API_KEY") != "" || a.engine.Options.GetString(ctx, "gopress_ai_api_key", "") != "",
 		},
 	}, nil
 }
@@ -522,21 +526,42 @@ type AdminMenuGroup struct {
 
 // CustomPostTypeSummary represents a plugin-registered Custom Post Type for dynamic admin navigation.
 type CustomPostTypeSummary struct {
-	Name       string `json:"name"`
-	Label      string `json:"label"`
-	Public     bool   `json:"public"`
-	ShowUI     bool   `json:"show_ui"`
-	ShowInMenu bool   `json:"show_in_menu"`
-	MenuParent string `json:"menu_parent,omitempty"`
-	Count      int    `json:"count"`
+	Name         string  `json:"name"`
+	Label        string  `json:"label"`
+	Public       bool    `json:"public"`
+	ShowUI       bool    `json:"show_ui"`
+	ShowInMenu   bool    `json:"show_in_menu"`
+	MenuParent   string  `json:"menu_parent,omitempty"`
+	MenuIcon     string  `json:"menu_icon,omitempty"`
+	MenuPosition float64 `json:"menu_position,omitempty"`
+	Count        int     `json:"count"`
+}
+
+var wpMenuBadgeRe = regexp.MustCompile(`(?is)<span[^>]*class="[^"]*(?:update-plugins|awaiting-mod|plugin-count|count-\d+)[^"]*"[^>]*>.*?</span>`)
+var wpBadgeNumRe = regexp.MustCompile(`\d+`)
+
+// cleanMenuTitleAndBadge strips WordPress HTML badge spans (e.g. <span class="update-plugins count-0"><span class="plugin-count">0</span></span>)
+// out of menu titles and extracts any positive numeric badge count cleanly.
+func cleanMenuTitleAndBadge(raw string) (string, int) {
+	badge := 0
+	if loc := wpMenuBadgeRe.FindString(raw); loc != "" {
+		if m := wpBadgeNumRe.FindString(content.StripTags(loc)); m != "" {
+			if n, err := strconv.Atoi(m); err == nil && n > 0 {
+				badge = n
+			}
+		}
+		raw = wpMenuBadgeRe.ReplaceAllString(raw, " ")
+	}
+	cleaned := strings.Join(strings.Fields(content.StripTags(raw)), " ")
+	if cleaned == "" {
+		cleaned = strings.TrimSpace(raw)
+	}
+	return cleaned, badge
 }
 
 func cleanMenuTitle(s string) string {
-	stripped := strings.TrimSpace(content.StripTags(s))
-	if stripped == "" {
-		return strings.TrimSpace(s)
-	}
-	return stripped
+	c, _ := cleanMenuTitleAndBadge(s)
+	return c
 }
 
 func menuURLFor(item lifecycle.AdminMenuItem) string {
@@ -550,7 +575,28 @@ func menuURLFor(item lifecycle.AdminMenuItem) string {
 	return "/wp-admin/" + parent + "?page=" + item.Slug
 }
 
-func (a *API) buildAdminMenusAndCPTs(ctx context.Context, user *auth.User) ([]lifecycle.AdminMenuItem, []AdminMenuGroup, []CustomPostTypeSummary) {
+func navTargetIDForMenuSlug(slug string) string {
+	if strings.HasPrefix(slug, "edit.php?post_type=") {
+		pt := strings.TrimPrefix(slug, "edit.php?post_type=")
+		if idx := strings.IndexByte(pt, '&'); idx >= 0 {
+			pt = pt[:idx]
+		}
+		if pt == "page" {
+			return "pages"
+		}
+		if pt != "" {
+			return "cpt:" + pt
+		}
+	}
+	return "plugin:" + slug
+}
+
+func (a *API) buildAdminMenusAndCPTs(
+	ctx context.Context,
+	user *auth.User,
+	counts map[string]int,
+	activePluginsCount int,
+) ([]lifecycle.AdminMenuItem, []AdminMenuGroup, []CustomPostTypeSummary, []lifecycle.AdminNavNode) {
 	var discovered []lifecycle.AdminMenuItem
 	if a.engine.Runtime != nil {
 		if adminRT, ok := a.engine.Runtime.(lifecycle.AdminRuntimeBridge); ok {
@@ -562,6 +608,7 @@ func (a *API) buildAdminMenusAndCPTs(ctx context.Context, user *auth.User) ([]li
 
 	// Filter by user capability & sanitize HTML badges out of menu labels
 	filtered := make([]lifecycle.AdminMenuItem, 0, len(discovered))
+	badgeByKey := make(map[string]int)
 	for _, it := range discovered {
 		capNeeded := it.Capability
 		if capNeeded == "" {
@@ -570,7 +617,8 @@ func (a *API) buildAdminMenusAndCPTs(ctx context.Context, user *auth.User) ([]li
 		if user != nil && !user.Can(capNeeded) && !user.Can("manage_options") {
 			continue
 		}
-		it.MenuTitle = cleanMenuTitle(it.MenuTitle)
+		cleanLabel, badge := cleanMenuTitleAndBadge(it.MenuTitle)
+		it.MenuTitle = cleanLabel
 		it.Title = cleanMenuTitle(it.Title)
 		if it.MenuTitle == "" {
 			it.MenuTitle = it.Title
@@ -578,14 +626,15 @@ func (a *API) buildAdminMenusAndCPTs(ctx context.Context, user *auth.User) ([]li
 		if it.MenuTitle == "" {
 			it.MenuTitle = it.Slug
 		}
+		if badge > 0 {
+			badgeByKey[it.ParentSlug+"\x00"+it.Slug] = badge
+		}
 		filtered = append(filtered, it)
 	}
 
-	// Build hierarchical top-level menu groups (top-level menus + submenus attached to WP core parents)
+	// Build hierarchical menu_groups (preserved for backward-compatible callers)
 	groupBySlug := make(map[string]*AdminMenuGroup)
 	var groupOrder []string
-
-	// Pass 1: Top-level menus (add_menu_page)
 	for _, it := range filtered {
 		if it.ParentSlug != "" {
 			continue
@@ -606,14 +655,11 @@ func (a *API) buildAdminMenusAndCPTs(ctx context.Context, user *auth.User) ([]li
 		groupBySlug[it.Slug] = g
 		groupOrder = append(groupOrder, it.Slug)
 	}
-
-	// Pass 2: Submenus (add_submenu_page, add_options_page, add_management_page, etc.)
 	for _, it := range filtered {
 		if it.ParentSlug == "" {
 			continue
 		}
 		if parent, ok := groupBySlug[it.ParentSlug]; ok {
-			// Skip duplicate self-link if it has the same slug and title as parent
 			if it.Slug == parent.Slug {
 				if it.HasCallback {
 					parent.HasPage = true
@@ -623,8 +669,6 @@ func (a *API) buildAdminMenusAndCPTs(ctx context.Context, user *auth.User) ([]li
 			parent.Children = append(parent.Children, it)
 			continue
 		}
-		// Submenu attached to a WordPress core parent (e.g., options-general.php, tools.php, edit.php)
-		// Promote it to a clean direct sidebar entry so admins can immediately open it!
 		if !it.HasCallback && !strings.HasPrefix(it.Slug, "edit.php") {
 			continue
 		}
@@ -647,7 +691,6 @@ func (a *API) buildAdminMenusAndCPTs(ctx context.Context, user *auth.User) ([]li
 		groupBySlug[it.Slug] = g
 		groupOrder = append(groupOrder, it.Slug)
 	}
-
 	groups := make([]AdminMenuGroup, 0, len(groupOrder))
 	for _, slug := range groupOrder {
 		g := groupBySlug[slug]
@@ -687,28 +730,311 @@ func (a *API) buildAdminMenusAndCPTs(ctx context.Context, user *auth.User) ([]li
 			label = def.Name
 		}
 		cpts = append(cpts, CustomPostTypeSummary{
-			Name:       def.Name,
-			Label:      label,
-			Public:     def.Public,
-			ShowUI:     def.ShowUI,
-			ShowInMenu: def.ShowInMenu,
-			MenuParent: def.MenuParent,
-			Count:      cnt,
+			Name:         def.Name,
+			Label:        label,
+			Public:       def.Public,
+			ShowUI:       def.ShowUI,
+			ShowInMenu:   def.ShowInMenu,
+			MenuParent:   def.MenuParent,
+			MenuIcon:     def.MenuIcon,
+			MenuPosition: def.MenuPosition,
+			Count:        cnt,
 		})
 	}
 	sort.Slice(cpts, func(i, j int) bool { return strings.ToLower(cpts[i].Label) < strings.ToLower(cpts[j].Label) })
 
-	return filtered, groups, cpts
+	// Build unified WordPress-canonical AdminNavNode tree (exact WP core slots + parent_slug + show_in_menu + position)
+	adminNav := buildWordPressAdminNav(counts, activePluginsCount, filtered, badgeByKey, cpts)
+	return filtered, groups, cpts, adminNav
+}
+
+// buildWordPressAdminNav assembles the complete sidebar navigation tree following WordPress Core's
+// wp-admin/menu.php architecture: core menus at canonical positions (2..80), plugin top-level menus
+// and CPTs at their declared positions, and submenus attached to their exact parent_slug (including
+// core parents like options-general.php -> Settings, tools.php -> Tools, edit.php?post_type=product -> Products).
+func buildWordPressAdminNav(
+	counts map[string]int,
+	activePluginsCount int,
+	menus []lifecycle.AdminMenuItem,
+	badgeByKey map[string]int,
+	cpts []CustomPostTypeSummary,
+) []lifecycle.AdminNavNode {
+	nodeBySlug := make(map[string]*lifecycle.AdminNavNode)
+	var nodes []*lifecycle.AdminNavNode
+	addNode := func(n *lifecycle.AdminNavNode) {
+		nodeBySlug[n.Slug] = n
+		nodes = append(nodes, n)
+	}
+
+	// 1. Canonical WordPress Core Menu Slots
+	addNode(&lifecycle.AdminNavNode{ID: "dashboard", Slug: "index.php", Label: "Dashboard", Kind: "core", Section: "core", Position: 2, Icon: "dashicons-dashboard", HasPage: true})
+	addNode(&lifecycle.AdminNavNode{ID: "posts", Slug: "edit.php", Label: "Posts", Kind: "core", Section: "core", Position: 5, Icon: "dashicons-admin-post", BadgeCount: counts["posts"], HasPage: true})
+	addNode(&lifecycle.AdminNavNode{ID: "media", Slug: "upload.php", Label: "Media", Kind: "core", Section: "core", Position: 10, Icon: "dashicons-admin-media", BadgeCount: counts["media"], HasPage: true})
+	addNode(&lifecycle.AdminNavNode{ID: "pages", Slug: "edit.php?post_type=page", Label: "Pages", Kind: "core", Section: "core", Position: 20, Icon: "dashicons-admin-page", BadgeCount: counts["pages"], HasPage: true})
+	addNode(&lifecycle.AdminNavNode{ID: "comments", Slug: "edit-comments.php", Label: "Comments", Kind: "core", Section: "core", Position: 25, Icon: "dashicons-admin-comments", BadgeCount: counts["comments"], HasPage: true})
+
+	addNode(&lifecycle.AdminNavNode{ID: "themes", Slug: "themes.php", Label: "Appearance", Kind: "core", Section: "system", Position: 60, Icon: "dashicons-admin-appearance", HasPage: true})
+	addNode(&lifecycle.AdminNavNode{ID: "plugins", Slug: "plugins.php", Label: "Plugins", Kind: "core", Section: "system", Position: 65, Icon: "dashicons-admin-plugins", BadgeCount: activePluginsCount, HasPage: true})
+	addNode(&lifecycle.AdminNavNode{ID: "users", Slug: "users.php", Label: "Users", Kind: "core", Section: "system", Position: 70, Icon: "dashicons-admin-users", HasPage: true})
+	addNode(&lifecycle.AdminNavNode{ID: "tools", Slug: "tools.php", Label: "Tools", Kind: "core", Section: "system", Position: 75, Icon: "dashicons-admin-tools", HasPage: true})
+	addNode(&lifecycle.AdminNavNode{ID: "settings", Slug: "options-general.php", Label: "Settings", Kind: "core", Section: "system", Position: 80, Icon: "dashicons-admin-settings", HasPage: true})
+
+	// 2. Top-level plugin menus (add_menu_page)
+	for _, it := range menus {
+		if it.ParentSlug != "" {
+			continue
+		}
+		pos := it.Position
+		if pos <= 0 {
+			pos = 58
+		}
+		targetID := navTargetIDForMenuSlug(it.Slug)
+		n := &lifecycle.AdminNavNode{
+			ID:         targetID,
+			Slug:       it.Slug,
+			Label:      it.MenuTitle,
+			Title:      it.Title,
+			Kind:       "plugin",
+			Section:    "extensions",
+			Position:   pos,
+			Icon:       it.Icon,
+			ModuleSlug: it.ModuleSlug,
+			ModuleName: it.ModuleName,
+			ParentFile: "admin.php",
+			URL:        menuURLFor(it),
+			BadgeCount: badgeByKey["\x00"+it.Slug],
+			HasPage:    it.HasCallback || strings.HasPrefix(it.Slug, "edit.php"),
+		}
+		// If a plugin registers a top-level menu whose slug is already a CPT edit.php slug (e.g. ACF),
+		// keep the plugin's custom menu label & icon!
+		nodeBySlug[n.Slug] = n
+		nodes = append(nodes, n)
+	}
+
+	// 3. Top-level Custom Post Types (register_post_type with show_in_menu = true and no parent menu)
+	for _, cpt := range cpts {
+		if !cpt.ShowInMenu || cpt.MenuParent != "" {
+			continue
+		}
+		cptSlug := "edit.php?post_type=" + cpt.Name
+		if existing, ok := nodeBySlug[cptSlug]; ok {
+			if existing.BadgeCount == 0 && cpt.Count > 0 {
+				existing.BadgeCount = cpt.Count
+			}
+			continue
+		}
+		pos := cpt.MenuPosition
+		if pos <= 0 {
+			pos = 56
+		}
+		addNode(&lifecycle.AdminNavNode{
+			ID:         "cpt:" + cpt.Name,
+			Slug:       cptSlug,
+			Label:      cpt.Label,
+			Title:      cpt.Label,
+			Kind:       "cpt",
+			Section:    "extensions",
+			Position:   pos,
+			Icon:       cpt.MenuIcon,
+			ParentFile: cptSlug,
+			URL:        "/wp-admin/" + cptSlug,
+			BadgeCount: cpt.Count,
+			HasPage:    true,
+		})
+	}
+
+	// 4. Attach submenu CPTs (register_post_type with show_in_menu = "<parent_slug>", e.g. shop_order -> woocommerce)
+	for _, cpt := range cpts {
+		if !cpt.ShowInMenu || cpt.MenuParent == "" {
+			continue
+		}
+		parent := nodeBySlug[cpt.MenuParent]
+		if parent == nil {
+			continue
+		}
+		cptSlug := "edit.php?post_type=" + cpt.Name
+		parent.Children = append(parent.Children, lifecycle.AdminNavNode{
+			ID:         "cpt:" + cpt.Name,
+			Slug:       cptSlug,
+			Label:      cpt.Label,
+			Title:      cpt.Label,
+			Kind:       "cpt",
+			Section:    parent.Section,
+			Position:   cpt.MenuPosition,
+			Icon:       cpt.MenuIcon,
+			ParentFile: cpt.MenuParent,
+			URL:        "/wp-admin/" + cptSlug,
+			BadgeCount: cpt.Count,
+			HasPage:    true,
+		})
+	}
+
+	// 5. Attach plugin submenus (add_submenu_page, add_options_page, add_management_page, etc.)
+	coreFirstChildLabel := map[string]string{
+		"index.php":           "Home",
+		"edit.php":            "All Posts",
+		"upload.php":          "Library",
+		"edit.php?post_type=page": "All Pages",
+		"edit-comments.php":   "All Comments",
+		"themes.php":          "Themes",
+		"plugins.php":         "Installed Plugins",
+		"users.php":           "All Users",
+		"tools.php":           "Available Tools",
+		"options-general.php": "General & AI",
+	}
+	ensureBuiltInFirstChild := func(parent *lifecycle.AdminNavNode) {
+		if len(parent.Children) > 0 {
+			return
+		}
+		if parent.Kind == "core" {
+			lbl := coreFirstChildLabel[parent.Slug]
+			if lbl == "" {
+				lbl = parent.Label
+			}
+			parent.Children = append(parent.Children, lifecycle.AdminNavNode{
+				ID:       parent.ID,
+				Slug:     parent.Slug,
+				Label:    lbl,
+				Kind:     "core",
+				Section:  parent.Section,
+				Position: 0,
+				HasPage:  true,
+			})
+		} else if parent.Kind == "cpt" {
+			parent.Children = append(parent.Children, lifecycle.AdminNavNode{
+				ID:         parent.ID,
+				Slug:       parent.Slug,
+				Label:      "All " + parent.Label,
+				Kind:       "cpt",
+				Section:    parent.Section,
+				Position:   0,
+				BadgeCount: parent.BadgeCount,
+				HasPage:    true,
+			})
+		}
+	}
+
+	for _, it := range menus {
+		if it.ParentSlug == "" {
+			continue
+		}
+		// WordPress hidden/unattached utility pages (e.g. parent_slug = "options.php" or nonexistent)
+		// stay accessible by URL / Cmd+K without cluttering the sidebar.
+		parent := nodeBySlug[it.ParentSlug]
+		if parent == nil {
+			continue
+		}
+		// Self-referencing first submenu (e.g. Contact -> Dashboard with same slug wpcf7-dashboard):
+		// WordPress renames the first submenu item rather than duplicating it.
+		if it.Slug == parent.Slug {
+			if it.HasCallback {
+				parent.HasPage = true
+			}
+			// Insert as the first child if its label differs from parent's label (e.g. "Dashboard" under "Contact")
+			if !strings.EqualFold(it.MenuTitle, parent.Label) {
+				already := false
+				for _, c := range parent.Children {
+					if c.Slug == it.Slug {
+						already = true
+						break
+					}
+				}
+				if !already {
+					child := lifecycle.AdminNavNode{
+						ID:         navTargetIDForMenuSlug(it.Slug),
+						Slug:       it.Slug,
+						Label:      it.MenuTitle,
+						Title:      it.Title,
+						Kind:       "plugin",
+						Section:    parent.Section,
+						Position:   -1,
+						ModuleSlug: it.ModuleSlug,
+						ModuleName: it.ModuleName,
+						ParentFile: it.ParentSlug,
+						URL:        menuURLFor(it),
+						BadgeCount: badgeByKey[it.ParentSlug+"\x00"+it.Slug],
+						HasPage:    it.HasCallback,
+					}
+					parent.Children = append([]lifecycle.AdminNavNode{child}, parent.Children...)
+				}
+			}
+			continue
+		}
+
+		// Skip duplicate child slug under the same parent
+		dup := false
+		for _, c := range parent.Children {
+			if c.Slug == it.Slug {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+
+		ensureBuiltInFirstChild(parent)
+		parent.Children = append(parent.Children, lifecycle.AdminNavNode{
+			ID:         navTargetIDForMenuSlug(it.Slug),
+			Slug:       it.Slug,
+			Label:      it.MenuTitle,
+			Title:      it.Title,
+			Kind:       "plugin",
+			Section:    parent.Section,
+			Position:   it.Position,
+			ModuleSlug: it.ModuleSlug,
+			ModuleName: it.ModuleName,
+			ParentFile: it.ParentSlug,
+			URL:        menuURLFor(it),
+			BadgeCount: badgeByKey[it.ParentSlug+"\x00"+it.Slug],
+			HasPage:    it.HasCallback || strings.HasPrefix(it.Slug, "edit.php"),
+		})
+	}
+
+	// 6. Drop empty plugin parent nodes that have neither a callback nor any children, and sort cleanly
+	sectionRank := map[string]int{"core": 0, "extensions": 1, "system": 2}
+	out := make([]lifecycle.AdminNavNode, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Kind == "plugin" && !n.HasPage && len(n.Children) == 0 {
+			continue
+		}
+		// If a plugin parent has no direct callback of its own (e.g. WooCommerce), point its default click to its first child
+		if !n.HasPage && len(n.Children) > 0 {
+			n.ID = n.Children[0].ID
+		}
+		out = append(out, *n)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if sectionRank[out[i].Section] != sectionRank[out[j].Section] {
+			return sectionRank[out[i].Section] < sectionRank[out[j].Section]
+		}
+		if out[i].Position != out[j].Position {
+			return out[i].Position < out[j].Position
+		}
+		return strings.ToLower(out[i].Label) < strings.ToLower(out[j].Label)
+	})
+	return out
 }
 
 func (a *API) handlePluginMenus(ctx context.Context, req *rest.Request) (*rest.Response, error) {
-	menus, groups, cpts := a.buildAdminMenusAndCPTs(ctx, req.User)
+	postsQ, _ := a.engine.Repo.Execute(ctx, query.QueryArgs{PostType: []string{"post"}, PostStatus: []string{"publish", "draft", "pending"}, PostsPerPage: 1}, nil, false)
+	pagesQ, _ := a.engine.Repo.Execute(ctx, query.QueryArgs{PostType: []string{"page"}, PostStatus: []string{"publish", "draft"}, PostsPerPage: 1}, nil, false)
+	comments, _ := a.engine.Repo.GetComments(ctx, 0, false)
+	mediaItems, _ := a.mediaSvc.List(ctx, 100)
+	countsMap := map[string]int{
+		"posts":    postsQ.FoundPosts,
+		"pages":    pagesQ.FoundPosts,
+		"comments": len(comments),
+		"media":    len(mediaItems),
+	}
+	menus, groups, cpts, adminNav := a.buildAdminMenusAndCPTs(ctx, req.User, countsMap, len(a.engine.ActivePlugins()))
 	return &rest.Response{
 		Status: 200,
 		Data: map[string]any{
 			"admin_menus":       menus,
 			"menu_groups":       groups,
 			"custom_post_types": cpts,
+			"admin_nav":         adminNav,
 		},
 	}, nil
 }

@@ -92,6 +92,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   interface HeapSnapshot {
     globalValues: Array<[string, any]>;
     globalKeys: Set<string>;
+    bootClassNames: Set<string>;
     staticProps: Array<[any, string, any]>;
     objPropMap: Map<any, Array<[string, any]>>;
     objKeyMap: Map<any, Set<string>>;
@@ -174,6 +175,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     const snap: HeapSnapshot = {
       globalValues: [],
       globalKeys: new Set(targetCtx.globals.keys()),
+      bootClassNames: new Set(targetCtx.classes.keys()),
       staticProps: [],
       objPropMap: new Map(),
       objKeyMap: new Map(),
@@ -288,6 +290,26 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     for (let i = 0; i < snap.staticProps.length; i++) {
       const [cls, k, val] = snap.staticProps[i];
       if (cls[k] !== val) cls[k] = val;
+    }
+    // 5b. Reset static properties on any PHP class lazy-loaded AFTER boot (e.g. WC_Admin_Settings::$settings)
+    if (targetCtx.classes.size !== snap.bootClassNames.size) {
+      for (const [clsKey, cls] of targetCtx.classes.entries()) {
+        if (snap.bootClassNames.has(clsKey)) continue;
+        const initStatics: Array<[string, any, string]> | undefined = cls?.__gp_init_statics;
+        if (!Array.isArray(initStatics)) continue;
+        for (let i = 0; i < initStatics.length; i++) {
+          const [k, orig, kind] = initStatics[i];
+          if (kind === "phparray") {
+            const fresh = new PhpArray();
+            fresh.restoreRaw(orig.entries, orig.nextInt);
+            cls[k] = fresh;
+          } else if (kind === "array") {
+            cls[k] = orig.slice();
+          } else if (cls[k] !== orig) {
+            cls[k] = orig;
+          }
+        }
+      }
     }
     // 6. Restore hooks, callbacks, REST routes & did_action counts
     targetBridge.hooks.clear();
@@ -801,6 +823,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     env.bridge.inlineStyles.clear();
     env.bridge.inlineScripts.clear();
     env.bridge.adminMenus = [];
+    env.bridge.removedMenus.clear();
+    env.bridge.removedSubmenus.clear();
 
     if (payload.rpc_url) env.bridge.cfg.rpcUrl = payload.rpc_url;
     if (payload.site_url) env.bridge.cfg.siteUrl = payload.site_url;
@@ -1201,7 +1225,29 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             } catch (e) {
               if (!(e instanceof PhpExitSignal)) throw e;
             }
-            const menus = aBridge.adminMenus.map((m) => ({
+            const visibleMenus = aBridge.adminMenus.filter((m) => {
+              if (!m.parentSlug && aBridge.removedMenus.has(m.slug)) return false;
+              if (m.parentSlug && aBridge.removedSubmenus.has(`${m.parentSlug}\x00${m.slug}`)) return false;
+              return true;
+            });
+            // Honor WordPress custom_menu_order / menu_order filters if registered
+            try {
+              if (aCtx.callFn("apply_filters", ["custom_menu_order", false])) {
+                const topSlugs = visibleMenus.filter((m) => !m.parentSlug).map((m) => m.slug);
+                const ordered = aCtx.callFn("apply_filters", ["menu_order", PhpArray.from(topSlugs)]);
+                if (ordered instanceof PhpArray && ordered.length > 0) {
+                  const orderIdx = new Map<string, number>();
+                  let idx = 0;
+                  for (const s of ordered.values()) orderIdx.set(phpStr(s), idx++);
+                  for (const m of visibleMenus) {
+                    if (!m.parentSlug && orderIdx.has(m.slug)) {
+                      m.position = 26 + (orderIdx.get(m.slug)! * 0.5);
+                    }
+                  }
+                }
+              }
+            } catch {}
+            const menus = visibleMenus.map((m) => ({
               parent_slug: m.parentSlug,
               title: m.title,
               menu_title: m.menuTitle,

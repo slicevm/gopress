@@ -1,5 +1,6 @@
 import {
   Activity,
+  BarChart3,
   Bot,
   Box,
   ChevronDown,
@@ -9,6 +10,7 @@ import {
   FolderKanban,
   Image,
   LayoutDashboard,
+  Mail,
   MessageSquare,
   Moon,
   Music,
@@ -17,12 +19,17 @@ import {
   Puzzle,
   Search,
   Settings,
+  Shield,
   ShieldCheck,
+  ShoppingBag,
+  ShoppingCart,
   Sun,
+  Tag,
   Users,
+  Wrench,
 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
-import type { AgentMode, BootstrapData } from '../../api/types';
+import type { AdminNavNode, AgentMode, BootstrapData } from '../../api/types';
 import { Badge } from '../primitives/Badge';
 
 export type NavSection =
@@ -34,9 +41,92 @@ export type NavSection =
   | 'themes'
   | 'plugins'
   | 'users'
+  | 'tools'
   | 'settings'
   | `plugin:${string}`
   | `cpt:${string}`;
+
+function renderNavIcon(icon?: string, kind?: string) {
+  if (icon && icon.startsWith('data:image/svg+xml')) {
+    return (
+      <img
+        src={icon}
+        alt=""
+        width={15}
+        height={15}
+        style={{
+          width: 15,
+          height: 15,
+          flexShrink: 0,
+          objectFit: 'contain',
+          opacity: 0.9,
+          filter: 'brightness(1.2)',
+        }}
+      />
+    );
+  }
+  switch (icon) {
+    case 'dashicons-dashboard':
+      return <LayoutDashboard size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-admin-post':
+      return <FileText size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-admin-media':
+      return <Image size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-admin-page':
+      return <FolderKanban size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-admin-comments':
+      return <MessageSquare size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-admin-appearance':
+      return <Palette size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-admin-plugins':
+      return <Plug size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-admin-users':
+      return <Users size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-admin-tools':
+      return <Wrench size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-admin-settings':
+    case 'dashicons-admin-generic':
+      return <Settings size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-email':
+    case 'dashicons-email-alt':
+      return <Mail size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-cart':
+      return <ShoppingCart size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-archive':
+    case 'dashicons-products':
+    case 'dashicons-store':
+      return <ShoppingBag size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-tag':
+    case 'dashicons-tickets-alt':
+      return <Tag size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-chart-bar':
+    case 'dashicons-chart-area':
+      return <BarChart3 size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-shield':
+    case 'dashicons-shield-alt':
+      return <Shield size={15} style={{ flexShrink: 0 }} />;
+    case 'dashicons-search':
+      return <Search size={15} style={{ flexShrink: 0 }} />;
+    default:
+      if (kind === 'cpt') return <Box size={15} style={{ flexShrink: 0 }} />;
+      return <Puzzle size={15} style={{ flexShrink: 0 }} />;
+  }
+}
+
+function buildFallbackNav(boot: BootstrapData): AdminNavNode[] {
+  return [
+    { id: 'dashboard', slug: 'index.php', label: 'Dashboard', kind: 'core', section: 'core', position: 2, icon: 'dashicons-dashboard', has_page: true },
+    { id: 'posts', slug: 'edit.php', label: 'Posts', kind: 'core', section: 'core', position: 5, icon: 'dashicons-admin-post', badge_count: boot.counts.posts, has_page: true },
+    { id: 'media', slug: 'upload.php', label: 'Media', kind: 'core', section: 'core', position: 10, icon: 'dashicons-admin-media', badge_count: boot.counts.media, has_page: true },
+    { id: 'pages', slug: 'edit.php?post_type=page', label: 'Pages', kind: 'core', section: 'core', position: 20, icon: 'dashicons-admin-page', badge_count: boot.counts.pages, has_page: true },
+    { id: 'comments', slug: 'edit-comments.php', label: 'Comments', kind: 'core', section: 'core', position: 25, icon: 'dashicons-admin-comments', badge_count: boot.counts.comments, has_page: true },
+    { id: 'themes', slug: 'themes.php', label: 'Appearance', kind: 'core', section: 'system', position: 60, icon: 'dashicons-admin-appearance', has_page: true },
+    { id: 'plugins', slug: 'plugins.php', label: 'Plugins', kind: 'core', section: 'system', position: 65, icon: 'dashicons-admin-plugins', badge_count: boot.active_plugins.length, has_page: true },
+    { id: 'users', slug: 'users.php', label: 'Users', kind: 'core', section: 'system', position: 70, icon: 'dashicons-admin-users', has_page: true },
+    { id: 'tools', slug: 'tools.php', label: 'Tools', kind: 'core', section: 'system', position: 75, icon: 'dashicons-admin-tools', has_page: true },
+    { id: 'settings', slug: 'options-general.php', label: 'Settings', kind: 'core', section: 'system', position: 80, icon: 'dashicons-admin-settings', has_page: true },
+  ];
+}
 
 export function AppShell({
   boot,
@@ -65,7 +155,12 @@ export function AppShell({
   children: ReactNode;
   copilotPane?: ReactNode;
 }) {
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+
+  const navNodes = boot.admin_nav && boot.admin_nav.length > 0 ? boot.admin_nav : buildFallbackNav(boot);
+  const coreNodes = navNodes.filter((n) => n.section === 'core');
+  const extNodes = navNodes.filter((n) => n.section === 'extensions');
+  const sysNodes = navNodes.filter((n) => n.section === 'system');
 
   const railActive =
     activeNav === 'dashboard'
@@ -80,16 +175,99 @@ export function AppShell({
           ? 'design'
           : 'system';
 
-  const menuGroups = boot.menu_groups || [];
-  const customPostTypes = boot.custom_post_types || [];
-
   const initials = (boot.user?.display_name || boot.user?.login || 'A')
     .slice(0, 2)
     .toUpperCase();
 
+  function renderNavGroup(nodes: AdminNavNode[]) {
+    return nodes.map((node) => {
+      const children = node.children || [];
+      const hasChildren = children.length > 0;
+      const isDirectActive = activeNav === node.id;
+      const hasActiveChild = children.some((c) => activeNav === c.id);
+      const isOpen = expanded[node.slug] ?? (isDirectActive || hasActiveChild);
+
+      return (
+        <div key={node.slug}>
+          <div style={{ display: 'flex', alignItems: 'center' }}>
+            <button
+              className={`gp-nav-item ${isDirectActive || (!isOpen && hasActiveChild) ? 'active' : ''}`}
+              style={{ flex: 1, minWidth: 0 }}
+              onClick={() => {
+                onNavigate(node.id as NavSection);
+                if (hasChildren) {
+                  setExpanded((prev) => ({ ...prev, [node.slug]: true }));
+                }
+              }}
+              title={node.module_name ? `${node.label} (${node.module_name})` : node.label}
+            >
+              {renderNavIcon(node.icon, node.kind)}
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {node.label}
+              </span>
+              {typeof node.badge_count === 'number' && node.badge_count > 0 && (
+                <span className="gp-nav-count">{node.badge_count}</span>
+              )}
+            </button>
+            {hasChildren && (
+              <button
+                type="button"
+                aria-label={`Toggle ${node.label} submenu`}
+                onClick={() => setExpanded((prev) => ({ ...prev, [node.slug]: !isOpen }))}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: '#9ca3af',
+                  cursor: 'pointer',
+                  padding: '4px 6px',
+                  display: 'flex',
+                  alignItems: 'center',
+                }}
+              >
+                {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              </button>
+            )}
+          </div>
+
+          {hasChildren && isOpen && (
+            <div
+              style={{
+                paddingLeft: 20,
+                marginLeft: 10,
+                borderLeft: '1px solid rgba(255,255,255,0.08)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 1,
+                marginTop: 2,
+                marginBottom: 4,
+              }}
+            >
+              {children.map((child) => (
+                <button
+                  key={`${node.slug}:${child.slug}`}
+                  className={`gp-nav-item ${activeNav === child.id ? 'active' : ''}`}
+                  style={{ fontSize: 12.25, padding: '5px 10px' }}
+                  onClick={() => onNavigate(child.id as NavSection)}
+                  title={child.title || child.label}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {child.label}
+                  </span>
+                  {typeof child.badge_count === 'number' && child.badge_count > 0 && (
+                    <span className="gp-nav-count">{child.badge_count}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    });
+  }
+
   return (
     <div className="gp-shell">
-      {/* Rail 1: Slack-style Global Workspace Icon Rail */}
+      {/* Rail 1: Global Workspace Icon Rail */}
       <nav className="gp-rail" aria-label="Workspace Rail">
         <div className="gp-rail-logo" title="GoPress 2026">
           GP
@@ -118,7 +296,7 @@ export function AppShell({
         </button>
         <button
           className={`gp-rail-btn ${railActive === 'system' ? 'active' : ''}`}
-          title="Users & Settings"
+          title="Users, Tools & Settings"
           onClick={() => onNavigate('settings')}
         >
           <Settings size={19} />
@@ -144,7 +322,7 @@ export function AppShell({
         </div>
       </nav>
 
-      {/* Rail 2: Slack-style Contextual Workspace Sidebar */}
+      {/* Rail 2: WordPress-Canonical Contextual Sidebar */}
       <aside className="gp-sidebar">
         <div className="gp-sidebar-header">
           <div style={{ minWidth: 0 }}>
@@ -166,172 +344,18 @@ export function AppShell({
         </div>
 
         <div className="gp-sidebar-nav">
-          <div className="gp-sidebar-section">Workspace</div>
-          <button
-            className={`gp-nav-item ${activeNav === 'dashboard' ? 'active' : ''}`}
-            onClick={() => onNavigate('dashboard')}
-          >
-            <LayoutDashboard size={15} />
-            Dashboard
-          </button>
-
           <div className="gp-sidebar-section">Content</div>
-          <button
-            className={`gp-nav-item ${activeNav === 'posts' ? 'active' : ''}`}
-            onClick={() => onNavigate('posts')}
-          >
-            <FileText size={15} />
-            Posts
-            <span className="gp-nav-count">{boot.counts.posts}</span>
-          </button>
-          <button
-            className={`gp-nav-item ${activeNav === 'pages' ? 'active' : ''}`}
-            onClick={() => onNavigate('pages')}
-          >
-            <FolderKanban size={15} />
-            Pages
-            <span className="gp-nav-count">{boot.counts.pages}</span>
-          </button>
-          <button
-            className={`gp-nav-item ${activeNav === 'media' ? 'active' : ''}`}
-            onClick={() => onNavigate('media')}
-          >
-            <Image size={15} />
-            Media Library
-            <span className="gp-nav-count">{boot.counts.media}</span>
-          </button>
-          <button
-            className={`gp-nav-item ${activeNav === 'comments' ? 'active' : ''}`}
-            onClick={() => onNavigate('comments')}
-          >
-            <MessageSquare size={15} />
-            Comments
-            <span className="gp-nav-count">{boot.counts.comments}</span>
-          </button>
+          {renderNavGroup(coreNodes)}
 
-          {customPostTypes.map((cpt) => {
-            const navKey: NavSection = `cpt:${cpt.name}`;
-            return (
-              <button
-                key={cpt.name}
-                className={`gp-nav-item ${activeNav === navKey ? 'active' : ''}`}
-                onClick={() => onNavigate(navKey)}
-                title={`Custom Post Type: ${cpt.name}`}
-              >
-                <Box size={15} />
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {cpt.label}
-                </span>
-                <span className="gp-nav-count">{cpt.count}</span>
-              </button>
-            );
-          })}
-
-          <div className="gp-sidebar-section">Extend & Sandboxes</div>
-          <button
-            className={`gp-nav-item ${activeNav === 'themes' ? 'active' : ''}`}
-            onClick={() => onNavigate('themes')}
-          >
-            <Palette size={15} />
-            Themes
-          </button>
-          <button
-            className={`gp-nav-item ${activeNav === 'plugins' ? 'active' : ''}`}
-            onClick={() => onNavigate('plugins')}
-          >
-            <Plug size={15} />
-            Plugins
-            <span className="gp-nav-count">{boot.active_plugins.length}</span>
-          </button>
-
-          {menuGroups.length > 0 && (
+          {extNodes.length > 0 && (
             <>
-              <div className="gp-sidebar-section">Plugin Screens</div>
-              {menuGroups.map((grp) => {
-                const targetSlug = grp.has_page ? grp.slug : grp.children[0]?.slug || grp.slug;
-                const grpActive =
-                  activeNav === `plugin:${grp.slug}` ||
-                  grp.children.some((c) => activeNav === `plugin:${c.slug}`);
-                const hasChildren = grp.children.length > 0;
-                const isOpen = expandedGroups[grp.slug] ?? grpActive;
-                return (
-                  <div key={grp.slug}>
-                    <div style={{ display: 'flex', alignItems: 'center' }}>
-                      <button
-                        className={`gp-nav-item ${activeNav === `plugin:${targetSlug}` ? 'active' : ''}`}
-                        style={{ flex: 1, minWidth: 0 }}
-                        onClick={() => {
-                          onNavigate(`plugin:${targetSlug}`);
-                          if (hasChildren) {
-                            setExpandedGroups((prev) => ({ ...prev, [grp.slug]: true }));
-                          }
-                        }}
-                        title={`${grp.menu_title} (${grp.module_name})`}
-                      >
-                        <Puzzle size={14} style={{ flexShrink: 0 }} />
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {grp.menu_title}
-                        </span>
-                      </button>
-                      {hasChildren && (
-                        <button
-                          type="button"
-                          aria-label={`Toggle ${grp.menu_title} submenu`}
-                          onClick={() =>
-                            setExpandedGroups((prev) => ({ ...prev, [grp.slug]: !isOpen }))
-                          }
-                          style={{
-                            background: 'transparent',
-                            border: 'none',
-                            color: '#9ca3af',
-                            cursor: 'pointer',
-                            padding: '4px 6px',
-                            display: 'flex',
-                            alignItems: 'center',
-                          }}
-                        >
-                          {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                        </button>
-                      )}
-                    </div>
-                    {hasChildren && isOpen && (
-                      <div style={{ paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 1 }}>
-                        {grp.children.map((child) => (
-                          <button
-                            key={`${grp.slug}:${child.slug}`}
-                            className={`gp-nav-item ${activeNav === `plugin:${child.slug}` ? 'active' : ''}`}
-                            style={{ fontSize: 12, padding: '5px 10px' }}
-                            onClick={() => onNavigate(`plugin:${child.slug}`)}
-                            title={child.title || child.menu_title}
-                          >
-                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {child.menu_title}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+              <div className="gp-sidebar-section">Site & Store</div>
+              {renderNavGroup(extNodes)}
             </>
           )}
 
           <div className="gp-sidebar-section">Administration</div>
-          <button
-            className={`gp-nav-item ${activeNav === 'users' ? 'active' : ''}`}
-            onClick={() => onNavigate('users')}
-          >
-            <Users size={15} />
-            Users
-          </button>
-          <button
-            className={`gp-nav-item ${activeNav === 'settings' ? 'active' : ''}`}
-            onClick={() => onNavigate('settings')}
-          >
-            <Settings size={15} />
-            Settings & AI
-          </button>
+          {renderNavGroup(sysNodes)}
         </div>
 
         <div className="gp-sidebar-footer">
@@ -361,7 +385,7 @@ export function AppShell({
         </div>
       </aside>
 
-      {/* Main Asana-style Workspace Canvas */}
+      {/* Main Workspace Canvas */}
       <div className="gp-main">
         <header className="gp-topbar">
           <button className="gp-search-trigger" onClick={onOpenPalette}>
@@ -370,7 +394,6 @@ export function AppShell({
             <span className="gp-kbd">⌘K</span>
           </button>
 
-          {/* Ambient Hello Dolly Lyric Pill (live from SliceVM transpiled hello.php!) */}
           {boot.dolly_quote && (
             <div className="gp-dolly-pill" title={`Hello Dolly (SliceVM): ${boot.dolly_quote}`}>
               <Music size={12} style={{ flexShrink: 0 }} />
@@ -385,7 +408,6 @@ export function AppShell({
               <ShieldCheck size={12} /> Zero-Trust
             </Badge>
 
-            {/* Quick AI Mode Launcher Pill */}
             <div className="gp-seg" title="3-Mode Built-In AI Agent">
               {(['importer', 'editor', 'admin'] as AgentMode[]).map((m) => (
                 <button
@@ -424,7 +446,6 @@ export function AppShell({
         <main className="gp-content">{children}</main>
       </div>
 
-      {/* Docked Slack-style AI Copilot Right Pane */}
       {copilotOpen && copilotPane}
     </div>
   );

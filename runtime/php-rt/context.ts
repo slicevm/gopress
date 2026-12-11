@@ -975,6 +975,26 @@ export class PhpContext {
   }
 
   defineClass(name: string, cls: any): void {
+    if (typeof cls === "function" && !cls.__gp_init_statics) {
+      const skip = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref", "__gp_tracked", "__gp_init_statics"]);
+      const initList: Array<[string, any, string]> = [];
+      for (const k of Object.getOwnPropertyNames(cls)) {
+        if (skip.has(k)) continue;
+        const desc = Object.getOwnPropertyDescriptor(cls, k);
+        if (!desc || !desc.writable || desc.get || desc.set || typeof desc.value === "function") continue;
+        if (desc.value instanceof PhpArray) {
+          const raw = desc.value.snapshotRaw();
+          initList.push([k, raw, "phparray"]);
+        } else if (Array.isArray(desc.value)) {
+          initList.push([k, desc.value.slice(), "array"]);
+        } else {
+          initList.push([k, desc.value, "val"]);
+        }
+      }
+      try {
+        Object.defineProperty(cls, "__gp_init_statics", { value: initList, enumerable: false, configurable: true });
+      } catch {}
+    }
     this.classes.set(name.replace(/^\\+/, "").toLowerCase(), cls);
   }
 

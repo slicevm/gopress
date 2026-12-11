@@ -851,6 +851,8 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       phpStr(labelsArr?.get?.("name") || "") ||
       phpStr(a.get("label") || "") ||
       n;
+    const rawMenuPos = a.get("menu_position");
+    const menuPosition = rawMenuPos !== null && rawMenuPos !== undefined && rawMenuPos !== "" ? Number(rawMenuPos) : 0;
     const obj = {
       name: n,
       label: resolvedLabel,
@@ -864,6 +866,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       has_archive: a.get("has_archive") ?? false,
       rewrite: a.get("rewrite") ?? false,
       menu_icon: phpStr(a.get("menu_icon") || ""),
+      menu_position: Number.isFinite(menuPosition) ? menuPosition : 0,
       _builtin: false,
     };
     const ptMap = ctx.getGlobal("wp_post_types");
@@ -875,6 +878,8 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       show_ui: obj.show_ui,
       show_in_menu: typeof showInMenu === "string" ? true : Boolean(showInMenu),
       menu_parent: typeof showInMenu === "string" ? showInMenu : "",
+      menu_icon: obj.menu_icon,
+      menu_position: obj.menu_position,
       show_in_rest: obj.show_in_rest,
       hierarchical: obj.hierarchical,
     });

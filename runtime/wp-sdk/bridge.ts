@@ -89,6 +89,8 @@ export class HostBridge {
   navMenus: Map<string, string> = new Map();
   sidebars: Array<any> = [];
   adminMenus: AdminMenuRecord[] = [];
+  removedMenus: Set<string> = new Set();
+  removedSubmenus: Set<string> = new Set();
   remoteHookTags: Set<string> = new Set();
   remoteShortcodes: Set<string> = new Set();
   moduleSlug = "site";

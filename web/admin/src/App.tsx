@@ -12,6 +12,7 @@ import { DashboardView } from './features/DashboardView';
 import { MediaView } from './features/MediaView';
 import { PluginScreenView } from './features/PluginScreenView';
 import { PluginsView } from './features/PluginsView';
+import { ToolsView } from './features/ToolsView';
 import { SettingsView, UsersView } from './features/UsersSettingsView';
 
 export function App() {
@@ -70,6 +71,7 @@ export function App() {
     { id: 'comments', label: 'Comments & Akismet Moderation', group: 'Content', onSelect: () => setActiveNav('comments') },
     { id: 'themes', label: 'Themes & Child Themes', group: 'Extend', onSelect: () => setActiveNav('themes') },
     { id: 'plugins', label: 'Plugins & SliceVM X-Ray', group: 'Extend', onSelect: () => setActiveNav('plugins') },
+    { id: 'tools', label: 'Tools & WordPress Importer', group: 'System', onSelect: () => setActiveNav('tools') },
     { id: 'settings', label: 'Settings & OpenRouter / OpenAI Key', group: 'System', onSelect: () => setActiveNav('settings') },
     {
       id: 'ai-import',
@@ -104,32 +106,27 @@ export function App() {
       group: 'Appearance',
       onSelect: () => setDarkMode((d) => !d),
     },
-    ...(boot?.menu_groups || []).flatMap((grp) => {
+    ...(boot?.admin_nav || []).flatMap((node) => {
       const items: CommandAction[] = [];
-      if (grp.has_page) {
+      if (node.kind !== 'core') {
         items.push({
-          id: `plugin-${grp.slug}`,
-          label: `${grp.menu_title} (${grp.module_name})`,
-          group: 'Plugin Screens',
-          onSelect: () => setActiveNav(`plugin:${grp.slug}`),
+          id: `nav-${node.slug}`,
+          label: node.module_name ? `${node.label} (${node.module_name})` : node.label,
+          group: node.kind === 'cpt' ? 'Custom Post Types' : 'Plugin Screens',
+          onSelect: () => setActiveNav(node.id as NavSection),
         });
       }
-      for (const c of grp.children) {
+      for (const c of node.children || []) {
+        if (c.kind === 'core') continue;
         items.push({
-          id: `plugin-${grp.slug}-${c.slug}`,
-          label: `${grp.menu_title} › ${c.menu_title}`,
-          group: 'Plugin Screens',
-          onSelect: () => setActiveNav(`plugin:${c.slug}`),
+          id: `nav-${node.slug}-${c.slug}`,
+          label: `${node.label} › ${c.label}`,
+          group: c.kind === 'cpt' ? 'Custom Post Types' : 'Plugin Screens',
+          onSelect: () => setActiveNav(c.id as NavSection),
         });
       }
       return items;
     }),
-    ...(boot?.custom_post_types || []).map((cpt) => ({
-      id: `cpt-${cpt.name}`,
-      label: `${cpt.label} (${cpt.count})`,
-      group: 'Custom Post Types',
-      onSelect: () => setActiveNav(`cpt:${cpt.name}`),
-    })),
   ];
 
   if (error) {
@@ -238,6 +235,18 @@ export function App() {
           />
         )}
         {activeNav === 'users' && <UsersView onToast={pushToast} />}
+        {activeNav === 'tools' && (
+          <ToolsView
+            toolsNode={boot.admin_nav?.find((n) => n.slug === 'tools.php')}
+            onNavigate={setActiveNav}
+            onLaunchImporter={() => {
+              setAgentMode('importer');
+              setCopilotOpen(true);
+            }}
+            onToast={pushToast}
+            onRefreshBoot={loadBootstrap}
+          />
+        )}
         {activeNav === 'settings' && <SettingsView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
       </AppShell>
 
