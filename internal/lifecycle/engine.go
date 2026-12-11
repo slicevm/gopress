@@ -682,13 +682,26 @@ func (e *Engine) renderFrontend(
 		}
 	}
 
-	// 2. If Block Theme HTML template resolved, render blocks natively
-	if resolved.Kind == "block" && resolved.AbsPath != "" {
-		raw, err := os.ReadFile(resolved.AbsPath)
-		if err == nil {
-			body, err := e.Blocks.DoBlocks(ctx, string(raw))
+	// 2. If Block Theme HTML template resolved (or wp_template Site Editor DB override exists), render blocks natively
+	if resolved.Kind == "block" {
+		var tplMarkup string
+		// Check wp_template DB overrides first (Site Editor customizations take precedence over theme files)
+		for _, cand := range resolved.Candidates {
+			candSlug := strings.TrimSuffix(strings.TrimPrefix(cand, "templates/"), ".html")
+			if p, err := e.Repo.GetPostByPath(ctx, candSlug, "wp_template"); err == nil && p != nil && strings.TrimSpace(p.PostContent) != "" {
+				tplMarkup = p.PostContent
+				break
+			}
+		}
+		if tplMarkup == "" && resolved.AbsPath != "" {
+			if raw, err := os.ReadFile(resolved.AbsPath); err == nil {
+				tplMarkup = string(raw)
+			}
+		}
+		if tplMarkup != "" {
+			body, err := e.Blocks.DoBlocks(ctx, tplMarkup)
 			if err == nil {
-				return e.wrapHTMLDocument(ctx, wpq, body, reqHooks, reqAssets), nil
+				return e.wrapHTMLDocument(ctx, wpq, `<div class="wp-site-blocks">`+body+`</div>`, reqHooks, reqAssets), nil
 			}
 		}
 	}
@@ -734,9 +747,17 @@ func (e *Engine) wrapHTMLDocument(ctx context.Context, wpq *query.WPQuery, body 
 	}
 
 	var headExtra strings.Builder
-	if _, tDir := e.ActiveTheme(); tDir != "" {
-		if tj, err := template.LoadThemeJSON(tDir); err == nil {
-			if css := tj.GenerateGlobalStylesCSS(); css != "" {
+	e.mu.RLock()
+	tSlug, tDir, pDir := e.activeTheme, e.themeDir, e.parentThemeDir
+	e.mu.RUnlock()
+	if tDir != "" || pDir != "" {
+		var userStylesJSON string
+		if gs, err := e.Repo.GetPostByPath(ctx, "wp-global-styles-"+tSlug, "wp_global_styles"); err == nil && gs != nil {
+			userStylesJSON = gs.PostContent
+		}
+		if tj, err := template.LoadThemeJSONMerged(tDir, pDir, userStylesJSON); err == nil {
+			themeURL := strings.TrimRight(e.Cfg.SiteURL, "/") + "/wp-content/themes/" + tSlug
+			if css := tj.GenerateGlobalStylesCSS(themeURL); css != "" {
 				headExtra.WriteString("<style id=\"global-styles-inline-css\">\n")
 				headExtra.WriteString(css)
 				headExtra.WriteString("</style>\n")
@@ -748,11 +769,25 @@ func (e *Engine) wrapHTMLDocument(ctx context.Context, wpq *query.WPQuery, body 
 	if filteredHead, err := reqHooks.ApplyFilters(ctx, "gopress_wp_head_buffer", ""); err == nil && filteredHead != nil {
 		headExtra.WriteString(fmt.Sprint(filteredHead))
 	}
-	_ = reqHooks.DoAction(ctx, "wp_head")
+	if rc := RequestContextFrom(ctx); rc != nil {
+		rc.CaptureOutput = true
+		_ = reqHooks.DoAction(ctx, "wp_head")
+		headExtra.WriteString(rc.TakeOutput())
+		rc.CaptureOutput = false
+	} else {
+		_ = reqHooks.DoAction(ctx, "wp_head")
+	}
 
 	var footExtra strings.Builder
 	footExtra.WriteString(reqAssets.RenderScripts(true))
-	_ = reqHooks.DoAction(ctx, "wp_footer")
+	if rc := RequestContextFrom(ctx); rc != nil {
+		rc.CaptureOutput = true
+		_ = reqHooks.DoAction(ctx, "wp_footer")
+		footExtra.WriteString(rc.TakeOutput())
+		rc.CaptureOutput = false
+	} else {
+		_ = reqHooks.DoAction(ctx, "wp_footer")
+	}
 
 	return fmt.Sprintf(`<!doctype html>
 <html lang="en-US">
@@ -762,7 +797,7 @@ func (e *Engine) wrapHTMLDocument(ctx context.Context, wpq *query.WPQuery, body 
 <title>%s</title>
 %s
 </head>
-<body class="gopress">
+<body class="gopress wp-embed-responsive">
 %s
 %s
 </body>

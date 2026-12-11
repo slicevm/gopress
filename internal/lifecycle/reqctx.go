@@ -205,6 +205,18 @@ func (rc *RequestContext) CapturedOutput() string {
 	return rc.capturedOutput.String()
 }
 
+// TakeOutput drains and resets captured hook output cleanly.
+func (rc *RequestContext) TakeOutput() string {
+	if rc == nil {
+		return ""
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	out := rc.capturedOutput.String()
+	rc.capturedOutput.Reset()
+	return out
+}
+
 type reqCtxKey struct{}
 
 // WithRequestContext attaches a RequestContext to a Go context.

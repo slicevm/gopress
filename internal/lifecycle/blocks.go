@@ -11,13 +11,26 @@ import (
 	"github.com/gopress/gopress/internal/query"
 	"github.com/gopress/gopress/internal/rewrite"
 	"github.com/gopress/gopress/internal/security"
+	"github.com/gopress/gopress/internal/template"
 )
 
 type blockPostCtxKey struct{}
+type blockQueryCtxKey struct{}
+type blockCommentCtxKey struct{}
 
 // WithBlockPost binds a specific Post to ctx for nested Gutenberg blocks (e.g. inside core/post-template).
 func WithBlockPost(ctx context.Context, p *query.Post) context.Context {
 	return context.WithValue(ctx, blockPostCtxKey{}, p)
+}
+
+// WithBlockQuery binds an active WPQuery result to ctx for core/query-pagination and core/query-no-results.
+func WithBlockQuery(ctx context.Context, q *query.WPQuery) context.Context {
+	return context.WithValue(ctx, blockQueryCtxKey{}, q)
+}
+
+// WithBlockComment binds a Comment to ctx for nested core/comment-template blocks.
+func WithBlockComment(ctx context.Context, c *query.Comment) context.Context {
+	return context.WithValue(ctx, blockCommentCtxKey{}, c)
 }
 
 func (e *Engine) currentBlockPost(ctx context.Context) *query.Post {
@@ -30,6 +43,23 @@ func (e *Engine) currentBlockPost(ctx context.Context) *query.Post {
 				return cur
 			}
 		}
+	}
+	return nil
+}
+
+func (e *Engine) currentBlockQuery(ctx context.Context) *query.WPQuery {
+	if q, ok := ctx.Value(blockQueryCtxKey{}).(*query.WPQuery); ok && q != nil {
+		return q
+	}
+	if rc := RequestContextFrom(ctx); rc != nil {
+		return rc.Query()
+	}
+	return nil
+}
+
+func (e *Engine) currentBlockComment(ctx context.Context) *query.Comment {
+	if c, ok := ctx.Value(blockCommentCtxKey{}).(*query.Comment); ok && c != nil {
+		return c
 	}
 	return nil
 }
@@ -88,10 +118,66 @@ func attrBool(attrs map[string]any, key string, def bool) bool {
 	return def
 }
 
+func blockSupportClasses(base string, attrs map[string]any) string {
+	cls := []string{base}
+	if extra := attrStr(attrs, "className", ""); extra != "" {
+		cls = append(cls, extra)
+	}
+	if align := attrStr(attrs, "align", ""); align != "" {
+		cls = append(cls, "align"+align)
+	}
+	if bg := attrStr(attrs, "backgroundColor", ""); bg != "" {
+		cls = append(cls, "has-background", "has-"+bg+"-background-color")
+	}
+	if tc := attrStr(attrs, "textColor", ""); tc != "" {
+		cls = append(cls, "has-text-color", "has-"+tc+"-color")
+	}
+	if fs := attrStr(attrs, "fontSize", ""); fs != "" {
+		cls = append(cls, "has-"+fs+"-font-size")
+	}
+	if layout, ok := attrs["layout"].(map[string]any); ok {
+		if lt := attrStr(layout, "type", ""); lt != "" {
+			cls = append(cls, "is-layout-"+lt)
+		}
+	}
+	return strings.Join(cls, " ")
+}
+
+func (e *Engine) renderInnerBlocks(ctx context.Context, blocks []content.Block) string {
+	var b strings.Builder
+	for _, child := range blocks {
+		if h, err := e.Blocks.RenderBlock(ctx, child); err == nil {
+			b.WriteString(h)
+		}
+	}
+	return b.String()
+}
+
 // registerCoreBlocks registers WordPress Core Gutenberg & Full Site Editing (FSE) blocks.
 func (e *Engine) registerCoreBlocks() {
 	e.Blocks.Register("core/shortcode", func(ctx context.Context, _ map[string]any, inner string, _ content.Block) (string, error) {
 		return e.Shortcodes.DoShortcode(ctx, inner)
+	})
+
+	// FSE Block Patterns (<!-- wp:pattern {"slug":"theme/pattern-slug"} /-->)
+	e.Blocks.Register("core/pattern", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		slug := attrStr(attrs, "slug", "")
+		if slug == "" {
+			return "", nil
+		}
+		e.mu.RLock()
+		themeSlug := e.activeTheme
+		themeDir := e.themeDir
+		parentDir := e.parentThemeDir
+		e.mu.RUnlock()
+		patterns := template.LoadThemePatterns(themeDir, parentDir)
+		pat, ok := patterns[slug]
+		if !ok {
+			return "", nil
+		}
+		themeURL := strings.TrimRight(e.Cfg.SiteURL, "/") + "/wp-content/themes/" + themeSlug
+		evaluated := template.EvaluatePatternMarkup(pat.RawBody, themeURL, e.Cfg.HomeURL)
+		return e.Blocks.DoBlocks(ctx, evaluated)
 	})
 
 	e.Blocks.Register("core/site-title", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
@@ -107,12 +193,38 @@ func (e *Engine) registerCoreBlocks() {
 		if attrBool(attrs, "isLink", true) {
 			inner = fmt.Sprintf(`<a href="%s" rel="home">%s</a>`, content.EscURL(e.Cfg.HomeURL+"/"), name)
 		}
-		return fmt.Sprintf(`<%s class="wp-block-site-title">%s</%s>`, tag, inner, tag), nil
+		return fmt.Sprintf(`<%s class="%s">%s</%s>`, tag, content.EscAttr(blockSupportClasses("wp-block-site-title", attrs)), inner, tag), nil
 	})
 
-	e.Blocks.Register("core/site-tagline", func(ctx context.Context, _ map[string]any, _ string, _ content.Block) (string, error) {
+	e.Blocks.Register("core/site-tagline", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
 		desc := content.EscHTML(e.Options.GetString(ctx, "blogdescription", ""))
-		return fmt.Sprintf(`<p class="wp-block-site-tagline">%s</p>`, desc), nil
+		return fmt.Sprintf(`<p class="%s">%s</p>`, content.EscAttr(blockSupportClasses("wp-block-site-tagline", attrs)), desc), nil
+	})
+
+	e.Blocks.Register("core/site-logo", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		logoIDRaw := e.Options.GetString(ctx, "site_logo", "")
+		if logoIDRaw == "" {
+			return "", nil
+		}
+		var logoID int64
+		_, _ = fmt.Sscan(logoIDRaw, &logoID)
+		if logoID <= 0 {
+			return "", nil
+		}
+		att, err := e.Repo.GetPost(ctx, logoID)
+		if err != nil || att == nil {
+			return "", nil
+		}
+		attURL := att.GUID
+		if f, err := e.Repo.GetPostMeta(ctx, logoID, "_wp_attached_file", true); err == nil && f != nil && fmt.Sprint(f) != "" {
+			attURL = strings.TrimRight(e.Cfg.SiteURL, "/") + "/wp-content/uploads/" + strings.TrimLeft(fmt.Sprint(f), "/")
+		}
+		width := attrInt(attrs, "width", 120)
+		img := fmt.Sprintf(`<img src="%s" alt="%s" width="%d" class="custom-logo" />`, content.EscURL(attURL), content.EscAttr(att.PostTitle), width)
+		if attrBool(attrs, "isLink", true) {
+			img = fmt.Sprintf(`<a href="%s" class="custom-logo-link" rel="home">%s</a>`, content.EscURL(e.Cfg.HomeURL+"/"), img)
+		}
+		return fmt.Sprintf(`<div class="%s">%s</div>`, content.EscAttr(blockSupportClasses("wp-block-site-logo", attrs)), img), nil
 	})
 
 	e.Blocks.Register("core/post-title", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
@@ -129,10 +241,10 @@ func (e *Engine) registerCoreBlocks() {
 		if attrBool(attrs, "isLink", false) {
 			title = fmt.Sprintf(`<a href="%s">%s</a>`, content.EscURL(e.postPermalinkForBlock(ctx, *p)), title)
 		}
-		return fmt.Sprintf(`<%s class="wp-block-post-title">%s</%s>`, tag, title, tag), nil
+		return fmt.Sprintf(`<%s class="%s">%s</%s>`, tag, content.EscAttr(blockSupportClasses("wp-block-post-title", attrs)), title, tag), nil
 	})
 
-	e.Blocks.Register("core/post-content", func(ctx context.Context, _ map[string]any, _ string, _ content.Block) (string, error) {
+	e.Blocks.Register("core/post-content", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
 		p := e.currentBlockPost(ctx)
 		if p == nil {
 			return "", nil
@@ -143,7 +255,7 @@ func (e *Engine) registerCoreBlocks() {
 		}
 		rendered = content.WPAutop(rendered)
 		rendered, _ = e.Shortcodes.DoShortcode(ctx, rendered)
-		return fmt.Sprintf(`<div class="entry-content wp-block-post-content">%s</div>`, rendered), nil
+		return fmt.Sprintf(`<div class="%s">%s</div>`, content.EscAttr(blockSupportClasses("entry-content wp-block-post-content", attrs)), rendered), nil
 	})
 
 	e.Blocks.Register("core/post-excerpt", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
@@ -165,7 +277,8 @@ func (e *Engine) registerCoreBlocks() {
 			more = fmt.Sprintf(` <a class="wp-block-post-excerpt__more-link" href="%s">%s</a>`,
 				content.EscURL(e.postPermalinkForBlock(ctx, *p)), content.EscHTML(mt))
 		}
-		return fmt.Sprintf(`<div class="wp-block-post-excerpt"><p class="wp-block-post-excerpt__excerpt">%s%s</p></div>`, content.EscHTML(ex), more), nil
+		return fmt.Sprintf(`<div class="%s"><p class="wp-block-post-excerpt__excerpt">%s%s</p></div>`,
+			content.EscAttr(blockSupportClasses("wp-block-post-excerpt", attrs)), content.EscHTML(ex), more), nil
 	})
 
 	e.Blocks.Register("core/post-date", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
@@ -181,7 +294,137 @@ func (e *Engine) registerCoreBlocks() {
 		if attrBool(attrs, "isLink", false) {
 			inner = fmt.Sprintf(`<a href="%s">%s</a>`, content.EscURL(e.postPermalinkForBlock(ctx, *p)), inner)
 		}
-		return fmt.Sprintf(`<div class="wp-block-post-date">%s</div>`, inner), nil
+		return fmt.Sprintf(`<div class="%s">%s</div>`, content.EscAttr(blockSupportClasses("wp-block-post-date", attrs)), inner), nil
+	})
+
+	e.Blocks.Register("core/post-terms", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		p := e.currentBlockPost(ctx)
+		if p == nil {
+			return "", nil
+		}
+		tax := attrStr(attrs, "term", "category")
+		terms, err := e.Repo.GetObjectTerms(ctx, p.ID, tax)
+		if err != nil || len(terms) == 0 {
+			return "", nil
+		}
+		sep := attrStr(attrs, "separator", ", ")
+		prefix := attrStr(attrs, "prefix", "")
+		suffix := attrStr(attrs, "suffix", "")
+		basePath := "/category/"
+		if tax == "post_tag" {
+			basePath = "/tag/"
+		} else if tax != "category" {
+			basePath = "/" + tax + "/"
+		}
+		var links []string
+		for _, t := range terms {
+			u := strings.TrimRight(e.Cfg.HomeURL, "/") + basePath + t.Slug + "/"
+			links = append(links, fmt.Sprintf(`<a href="%s" rel="tag">%s</a>`, content.EscURL(u), content.EscHTML(t.Name)))
+		}
+		return fmt.Sprintf(`<div class="%s">%s%s%s</div>`,
+			content.EscAttr(blockSupportClasses("taxonomy-"+tax+" wp-block-post-terms", attrs)),
+			prefix, strings.Join(links, sep), suffix), nil
+	})
+
+	e.Blocks.Register("core/post-author-name", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		p := e.currentBlockPost(ctx)
+		if p == nil {
+			return "", nil
+		}
+		name := "Author"
+		if u, err := e.Auth.GetUserByID(ctx, p.PostAuthor); err == nil && u != nil && u.DisplayName != "" {
+			name = u.DisplayName
+		}
+		inner := content.EscHTML(name)
+		if attrBool(attrs, "isLink", false) {
+			inner = fmt.Sprintf(`<a href="%s/author/%d/" class="wp-block-post-author-name__link">%s</a>`,
+				content.EscURL(strings.TrimRight(e.Cfg.HomeURL, "/")), p.PostAuthor, inner)
+		}
+		return fmt.Sprintf(`<div class="%s">%s</div>`, content.EscAttr(blockSupportClasses("wp-block-post-author-name", attrs)), inner), nil
+	})
+
+	e.Blocks.Register("core/post-author", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		p := e.currentBlockPost(ctx)
+		if p == nil {
+			return "", nil
+		}
+		name := "Author"
+		if u, err := e.Auth.GetUserByID(ctx, p.PostAuthor); err == nil && u != nil && u.DisplayName != "" {
+			name = u.DisplayName
+		}
+		byline := attrStr(attrs, "byline", "")
+		byHTML := ""
+		if byline != "" {
+			byHTML = fmt.Sprintf(`<p class="wp-block-post-author__byline">%s</p>`, content.EscHTML(byline))
+		}
+		return fmt.Sprintf(`<div class="%s"><div class="wp-block-post-author__content">%s<p class="wp-block-post-author__name">%s</p></div></div>`,
+			content.EscAttr(blockSupportClasses("wp-block-post-author", attrs)), byHTML, content.EscHTML(name)), nil
+	})
+
+	e.Blocks.Register("core/avatar", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		size := attrInt(attrs, "size", 48)
+		return fmt.Sprintf(`<div class="%s"><span class="avatar avatar-%d" style="display:inline-flex;align-items:center;justify-content:center;width:%dpx;height:%dpx;border-radius:50%%;background:#e2e8f0;color:#334155;font-weight:600;font-size:%dpx;">A</span></div>`,
+			content.EscAttr(blockSupportClasses("wp-block-avatar", attrs)), size, size, size, max(12, size/2)), nil
+	})
+
+	e.Blocks.Register("core/read-more", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		p := e.currentBlockPost(ctx)
+		if p == nil {
+			return "", nil
+		}
+		label := attrStr(attrs, "content", "Read more")
+		return fmt.Sprintf(`<a class="%s" href="%s">%s</a>`,
+			content.EscAttr(blockSupportClasses("wp-block-read-more", attrs)),
+			content.EscURL(e.postPermalinkForBlock(ctx, *p)), content.EscHTML(label)), nil
+	})
+
+	e.Blocks.Register("core/post-navigation-link", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		p := e.currentBlockPost(ctx)
+		if p == nil {
+			return "", nil
+		}
+		navType := attrStr(attrs, "type", "next")
+		wpq, err := e.Repo.Execute(ctx, query.QueryArgs{
+			PostType:     []string{p.PostType},
+			PostStatus:   []string{"publish"},
+			PostsPerPage: 50,
+			OrderBy:      "date",
+			Order:        "DESC",
+		}, nil, false)
+		if err != nil || wpq == nil || len(wpq.Posts) < 2 {
+			return "", nil
+		}
+		idx := -1
+		for i := range wpq.Posts {
+			if wpq.Posts[i].ID == p.ID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return "", nil
+		}
+		var target *query.Post
+		if navType == "previous" && idx+1 < len(wpq.Posts) {
+			target = &wpq.Posts[idx+1]
+		} else if navType != "previous" && idx-1 >= 0 {
+			target = &wpq.Posts[idx-1]
+		}
+		if target == nil {
+			return "", nil
+		}
+		label := attrStr(attrs, "label", "")
+		if label == "" || attrBool(attrs, "showTitle", false) {
+			if label != "" {
+				label = label + ": " + target.PostTitle
+			} else {
+				label = target.PostTitle
+			}
+		}
+		cls := "post-navigation-link-" + navType + " wp-block-post-navigation-link"
+		return fmt.Sprintf(`<div class="%s"><a href="%s" rel="%s">%s</a></div>`,
+			content.EscAttr(blockSupportClasses(cls, attrs)),
+			content.EscURL(e.postPermalinkForBlock(ctx, *target)), content.EscAttr(navType), content.EscHTML(label)), nil
 	})
 
 	e.Blocks.Register("core/post-featured-image", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
@@ -210,11 +453,11 @@ func (e *Engine) registerCoreBlocks() {
 		if attrBool(attrs, "isLink", false) {
 			img = fmt.Sprintf(`<a href="%s">%s</a>`, content.EscURL(e.postPermalinkForBlock(ctx, *p)), img)
 		}
-		return fmt.Sprintf(`<figure class="wp-block-post-featured-image">%s</figure>`, img), nil
+		return fmt.Sprintf(`<figure class="%s">%s</figure>`, content.EscAttr(blockSupportClasses("wp-block-post-featured-image", attrs)), img), nil
 	})
 
 	e.Blocks.Register("core/query", func(ctx context.Context, attrs map[string]any, _ string, blk content.Block) (string, error) {
-		qa := query.QueryArgs{PostType: []string{"post"}, PostStatus: []string{"publish"}, PostsPerPage: 10}
+		qa := query.QueryArgs{PostType: []string{"post"}, PostStatus: []string{"publish"}, PostsPerPage: 10, Paged: 1}
 		if qMap, ok := attrs["query"].(map[string]any); ok {
 			if pp := attrInt(qMap, "perPage", 0); pp > 0 {
 				qa.PostsPerPage = pp
@@ -229,39 +472,40 @@ func (e *Engine) registerCoreBlocks() {
 				qa.Order = ord
 			}
 		}
-		var posts []query.Post
+		var activeQ *query.WPQuery
 		if qMap, ok := attrs["query"].(map[string]any); ok && attrBool(qMap, "inherit", false) {
 			if rc := RequestContextFrom(ctx); rc != nil {
-				if q := rc.Query(); q != nil {
-					posts = q.Posts
-				}
-			}
-		} else {
-			if wpq, err := e.Repo.Execute(ctx, qa, nil, false); err == nil {
-				posts = wpq.Posts
+				activeQ = rc.Query()
 			}
 		}
+		if activeQ == nil {
+			if wpq, err := e.Repo.Execute(ctx, qa, nil, false); err == nil {
+				activeQ = wpq
+			}
+		}
+		var posts []query.Post
+		if activeQ != nil {
+			posts = activeQ.Posts
+		}
+		qCtx := WithBlockQuery(ctx, activeQ)
 		var out strings.Builder
-		out.WriteString(`<div class="wp-block-query">`)
+		fmt.Fprintf(&out, `<div class="%s">`, content.EscAttr(blockSupportClasses("wp-block-query", attrs)))
 		for _, child := range blk.InnerBlocks {
 			if child.BlockName == "core/post-template" {
-				out.WriteString(`<ul class="wp-block-post-template">`)
+				if len(posts) == 0 {
+					continue
+				}
+				fmt.Fprintf(&out, `<ul class="%s">`, content.EscAttr(blockSupportClasses("wp-block-post-template", child.Attrs)))
 				for i := range posts {
 					p := posts[i]
-					pCtx := WithBlockPost(ctx, &p)
+					pCtx := WithBlockPost(qCtx, &p)
 					out.WriteString(fmt.Sprintf(`<li class="wp-block-post post-%d">`, p.ID))
-					for _, tplChild := range child.InnerBlocks {
-						h, err := e.Blocks.RenderBlock(pCtx, tplChild)
-						if err == nil {
-							out.WriteString(h)
-						}
-					}
+					out.WriteString(e.renderInnerBlocks(pCtx, child.InnerBlocks))
 					out.WriteString(`</li>`)
 				}
 				out.WriteString(`</ul>`)
 			} else {
-				h, err := e.Blocks.RenderBlock(ctx, child)
-				if err == nil {
+				if h, err := e.Blocks.RenderBlock(qCtx, child); err == nil {
 					out.WriteString(h)
 				}
 			}
@@ -270,24 +514,214 @@ func (e *Engine) registerCoreBlocks() {
 		return out.String(), nil
 	})
 
+	e.Blocks.Register("core/query-no-results", func(ctx context.Context, _ map[string]any, inner string, blk content.Block) (string, error) {
+		q := e.currentBlockQuery(ctx)
+		if q != nil && len(q.Posts) > 0 {
+			return "", nil
+		}
+		if len(blk.InnerBlocks) > 0 {
+			return e.renderInnerBlocks(ctx, blk.InnerBlocks), nil
+		}
+		return inner, nil
+	})
+
+	e.Blocks.Register("core/query-title", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		q := e.currentBlockQuery(ctx)
+		lvl := attrInt(attrs, "level", 1)
+		tag := fmt.Sprintf("h%d", min(6, max(1, lvl)))
+		title := ""
+		if q != nil {
+			switch {
+			case q.IsSearch:
+				title = "Search results: " + q.Args.Search
+			case q.IsCategory:
+				title = "Category: " + q.Args.CategoryName
+			case q.IsTag:
+				title = "Tag: " + q.Args.Tag
+			case q.IsArchive:
+				title = "Archives"
+			}
+		}
+		if title == "" {
+			return "", nil
+		}
+		return fmt.Sprintf(`<%s class="%s">%s</%s>`, tag, content.EscAttr(blockSupportClasses("wp-block-query-title", attrs)), content.EscHTML(title), tag), nil
+	})
+
+	e.Blocks.Register("core/query-pagination", func(ctx context.Context, attrs map[string]any, inner string, blk content.Block) (string, error) {
+		q := e.currentBlockQuery(ctx)
+		if q == nil || q.MaxNumPages <= 1 {
+			return "", nil
+		}
+		body := inner
+		if len(blk.InnerBlocks) > 0 {
+			body = e.renderInnerBlocks(ctx, blk.InnerBlocks)
+		}
+		return fmt.Sprintf(`<nav class="%s" aria-label="Pagination">%s</nav>`, content.EscAttr(blockSupportClasses("wp-block-query-pagination", attrs)), body), nil
+	})
+
+	e.Blocks.Register("core/query-pagination-previous", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		q := e.currentBlockQuery(ctx)
+		cur := 1
+		if q != nil && q.Args.Paged > 1 {
+			cur = q.Args.Paged
+		}
+		if cur <= 1 {
+			return "", nil
+		}
+		label := attrStr(attrs, "label", "Previous Page")
+		return fmt.Sprintf(`<a href="?paged=%d" class="wp-block-query-pagination-previous">%s</a>`, cur-1, content.EscHTML(label)), nil
+	})
+
+	e.Blocks.Register("core/query-pagination-next", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		q := e.currentBlockQuery(ctx)
+		if q == nil || q.MaxNumPages <= 1 {
+			return "", nil
+		}
+		cur := max(1, q.Args.Paged)
+		if cur >= q.MaxNumPages {
+			return "", nil
+		}
+		label := attrStr(attrs, "label", "Next Page")
+		return fmt.Sprintf(`<a href="?paged=%d" class="wp-block-query-pagination-next">%s</a>`, cur+1, content.EscHTML(label)), nil
+	})
+
+	e.Blocks.Register("core/query-pagination-numbers", func(ctx context.Context, _ map[string]any, _ string, _ content.Block) (string, error) {
+		q := e.currentBlockQuery(ctx)
+		if q == nil || q.MaxNumPages <= 1 {
+			return "", nil
+		}
+		cur := max(1, q.Args.Paged)
+		var b strings.Builder
+		b.WriteString(`<div class="wp-block-query-pagination-numbers">`)
+		for i := 1; i <= q.MaxNumPages; i++ {
+			if i == cur {
+				fmt.Fprintf(&b, `<span aria-current="page" class="page-numbers current">%d</span>`, i)
+			} else {
+				fmt.Fprintf(&b, `<a class="page-numbers" href="?paged=%d">%d</a>`, i, i)
+			}
+		}
+		b.WriteString(`</div>`)
+		return b.String(), nil
+	})
+
+	// FSE Comments Blocks
+	e.Blocks.Register("core/comments", func(ctx context.Context, attrs map[string]any, inner string, blk content.Block) (string, error) {
+		body := inner
+		if len(blk.InnerBlocks) > 0 {
+			body = e.renderInnerBlocks(ctx, blk.InnerBlocks)
+		}
+		return fmt.Sprintf(`<div id="comments" class="%s">%s</div>`, content.EscAttr(blockSupportClasses("wp-block-comments", attrs)), body), nil
+	})
+
+	e.Blocks.Register("core/comments-title", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		p := e.currentBlockPost(ctx)
+		if p == nil {
+			return "", nil
+		}
+		comments, _ := e.Repo.GetComments(ctx, p.ID, true)
+		lvl := attrInt(attrs, "level", 2)
+		tag := fmt.Sprintf("h%d", min(6, max(1, lvl)))
+		label := "Comments"
+		if len(comments) == 1 {
+			label = fmt.Sprintf("One response to %q", p.PostTitle)
+		} else if len(comments) > 1 {
+			label = fmt.Sprintf("%d responses to %q", len(comments), p.PostTitle)
+		}
+		return fmt.Sprintf(`<%s class="%s">%s</%s>`, tag, content.EscAttr(blockSupportClasses("wp-block-comments-title", attrs)), content.EscHTML(label), tag), nil
+	})
+
+	e.Blocks.Register("core/comment-template", func(ctx context.Context, _ map[string]any, _ string, blk content.Block) (string, error) {
+		p := e.currentBlockPost(ctx)
+		if p == nil {
+			return "", nil
+		}
+		comments, err := e.Repo.GetComments(ctx, p.ID, true)
+		if err != nil || len(comments) == 0 {
+			return "", nil
+		}
+		var b strings.Builder
+		b.WriteString(`<ol class="wp-block-comment-template">`)
+		for i := range comments {
+			c := comments[i]
+			cCtx := WithBlockComment(ctx, &c)
+			fmt.Fprintf(&b, `<li id="comment-%d" class="comment">`, c.CommentID)
+			b.WriteString(e.renderInnerBlocks(cCtx, blk.InnerBlocks))
+			b.WriteString(`</li>`)
+		}
+		b.WriteString(`</ol>`)
+		return b.String(), nil
+	})
+
+	e.Blocks.Register("core/comment-author-name", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		c := e.currentBlockComment(ctx)
+		if c == nil {
+			return "", nil
+		}
+		return fmt.Sprintf(`<div class="%s">%s</div>`, content.EscAttr(blockSupportClasses("wp-block-comment-author-name", attrs)), content.EscHTML(c.CommentAuthor)), nil
+	})
+
+	e.Blocks.Register("core/comment-date", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		c := e.currentBlockComment(ctx)
+		if c == nil {
+			return "", nil
+		}
+		return fmt.Sprintf(`<div class="%s"><time datetime="%s">%s</time></div>`,
+			content.EscAttr(blockSupportClasses("wp-block-comment-date", attrs)), content.EscHTML(c.CommentDate), content.EscHTML(c.CommentDate)), nil
+	})
+
+	e.Blocks.Register("core/comment-content", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		c := e.currentBlockComment(ctx)
+		if c == nil {
+			return "", nil
+		}
+		return fmt.Sprintf(`<div class="%s">%s</div>`, content.EscAttr(blockSupportClasses("wp-block-comment-content", attrs)), content.WPAutop(content.EscHTML(c.CommentContent))), nil
+	})
+
+	e.Blocks.Register("core/post-comments-form", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		p := e.currentBlockPost(ctx)
+		if p == nil || p.CommentStatus == "closed" {
+			return "", nil
+		}
+		return fmt.Sprintf(`<div class="%s"><div id="respond" class="comment-respond"><h3 class="comment-reply-title">Leave a Reply</h3><form action="%s/wp-comments-post.php" method="post" class="comment-form"><input type="hidden" name="comment_post_ID" value="%d" /><p><label for="author">Name</label><input id="author" name="author" type="text" required /></p><p><label for="email">Email</label><input id="email" name="email" type="email" required /></p><p><label for="comment">Comment</label><textarea id="comment" name="comment" rows="5" required></textarea></p><p><button type="submit" class="wp-block-button__link wp-element-button">Post Comment</button></p></form></div></div>`,
+			content.EscAttr(blockSupportClasses("wp-block-post-comments-form", attrs)), content.EscURL(strings.TrimRight(e.Cfg.HomeURL, "/")), p.ID), nil
+	})
+
+	// DB-First Template Parts (wp_template_part CPT -> child parts/<slug>.html -> parent parts/<slug>.html)
 	e.Blocks.Register("core/template-part", func(ctx context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
 		slug := attrStr(attrs, "slug", "")
 		if slug == "" {
 			return "", nil
 		}
-		_, themeDir := e.ActiveTheme()
-		if themeDir == "" {
+		var rawStr string
+		// 1. Check Site Editor DB override (wp_template_part)
+		if p, err := e.Repo.GetPostByPath(ctx, slug, "wp_template_part"); err == nil && p != nil && strings.TrimSpace(p.PostContent) != "" {
+			rawStr = p.PostContent
+		}
+		// 2. Fallback to child theme parts/<slug>.html, then parent theme parts/<slug>.html
+		if rawStr == "" {
+			e.mu.RLock()
+			themeDir := e.themeDir
+			parentDir := e.parentThemeDir
+			e.mu.RUnlock()
+			for _, dir := range []string{themeDir, parentDir} {
+				if dir == "" {
+					continue
+				}
+				partPath, err := security.SafeJoin(dir, filepath.Join("parts", slug+".html"))
+				if err != nil {
+					continue
+				}
+				if raw, err := os.ReadFile(partPath); err == nil {
+					rawStr = string(raw)
+					break
+				}
+			}
+		}
+		if rawStr == "" {
 			return "", nil
 		}
-		partPath, err := security.SafeJoin(themeDir, filepath.Join("parts", slug+".html"))
-		if err != nil {
-			return "", nil
-		}
-		raw, err := os.ReadFile(partPath)
-		if err != nil {
-			return "", nil
-		}
-		rendered, err := e.Blocks.DoBlocks(ctx, string(raw))
+		rendered, err := e.Blocks.DoBlocks(ctx, rawStr)
 		if err != nil {
 			return "", err
 		}
@@ -295,19 +729,23 @@ func (e *Engine) registerCoreBlocks() {
 		if tag != "header" && tag != "footer" && tag != "main" && tag != "aside" && tag != "section" {
 			tag = "div"
 		}
-		return fmt.Sprintf(`<%s class="wp-block-template-part">%s</%s>`, tag, rendered, tag), nil
+		return fmt.Sprintf(`<%s class="%s">%s</%s>`, tag, content.EscAttr(blockSupportClasses("wp-block-template-part", attrs)), rendered, tag), nil
 	})
 
-	e.Blocks.Register("core/navigation", func(ctx context.Context, _ map[string]any, inner string, _ content.Block) (string, error) {
+	e.Blocks.Register("core/navigation", func(ctx context.Context, attrs map[string]any, inner string, blk content.Block) (string, error) {
+		if len(blk.InnerBlocks) > 0 {
+			return fmt.Sprintf(`<nav class="%s"><ul class="wp-block-navigation__container">%s</ul></nav>`,
+				content.EscAttr(blockSupportClasses("wp-block-navigation", attrs)), e.renderInnerBlocks(ctx, blk.InnerBlocks)), nil
+		}
 		if strings.TrimSpace(inner) != "" {
-			return fmt.Sprintf(`<nav class="wp-block-navigation">%s</nav>`, inner), nil
+			return fmt.Sprintf(`<nav class="%s">%s</nav>`, content.EscAttr(blockSupportClasses("wp-block-navigation", attrs)), inner), nil
 		}
 		wpq, err := e.Repo.Execute(ctx, query.QueryArgs{PostType: []string{"page"}, PostStatus: []string{"publish"}, PostsPerPage: 10, OrderBy: "menu_order", Order: "ASC"}, nil, false)
 		if err != nil {
 			return `<nav class="wp-block-navigation"></nav>`, nil
 		}
 		var b strings.Builder
-		b.WriteString(`<nav class="wp-block-navigation"><ul class="wp-block-navigation__container">`)
+		fmt.Fprintf(&b, `<nav class="%s"><ul class="wp-block-navigation__container">`, content.EscAttr(blockSupportClasses("wp-block-navigation", attrs)))
 		for _, pg := range wpq.Posts {
 			b.WriteString(fmt.Sprintf(`<li class="wp-block-navigation-item"><a href="%s">%s</a></li>`,
 				content.EscURL(e.postPermalinkForBlock(ctx, pg)), content.EscHTML(pg.PostTitle)))
@@ -316,35 +754,60 @@ func (e *Engine) registerCoreBlocks() {
 		return b.String(), nil
 	})
 
+	e.Blocks.Register("core/navigation-link", func(_ context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
+		label := attrStr(attrs, "label", "")
+		url := attrStr(attrs, "url", "#")
+		if label == "" {
+			return "", nil
+		}
+		return fmt.Sprintf(`<li class="wp-block-navigation-item"><a class="wp-block-navigation-item__content" href="%s">%s</a></li>`, content.EscURL(url), content.EscHTML(label)), nil
+	})
+
+	e.Blocks.Register("core/page-list", func(ctx context.Context, _ map[string]any, _ string, _ content.Block) (string, error) {
+		wpq, err := e.Repo.Execute(ctx, query.QueryArgs{PostType: []string{"page"}, PostStatus: []string{"publish"}, PostsPerPage: 20, OrderBy: "menu_order", Order: "ASC"}, nil, false)
+		if err != nil {
+			return "", nil
+		}
+		var b strings.Builder
+		for _, pg := range wpq.Posts {
+			fmt.Fprintf(&b, `<li class="wp-block-pages-list__item wp-block-navigation-item"><a class="wp-block-pages-list__item__link" href="%s">%s</a></li>`,
+				content.EscURL(e.postPermalinkForBlock(ctx, pg)), content.EscHTML(pg.PostTitle))
+		}
+		return b.String(), nil
+	})
+
 	e.Blocks.Register("core/search", func(_ context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
 		label := content.EscHTML(attrStr(attrs, "label", "Search"))
 		btn := content.EscHTML(attrStr(attrs, "buttonText", "Search"))
-		return fmt.Sprintf(`<form role="search" method="get" action="%s/" class="wp-block-search"><label class="wp-block-search__label">%s</label><input type="search" class="wp-block-search__input" name="s" /><button type="submit" class="wp-block-search__button">%s</button></form>`,
-			content.EscURL(e.Cfg.HomeURL), label, btn), nil
+		return fmt.Sprintf(`<form role="search" method="get" action="%s/" class="%s"><label class="wp-block-search__label">%s</label><input type="search" class="wp-block-search__input" name="s" /><button type="submit" class="wp-block-search__button">%s</button></form>`,
+			content.EscURL(e.Cfg.HomeURL), content.EscAttr(blockSupportClasses("wp-block-search", attrs)), label, btn), nil
 	})
 
 	for _, wrapDef := range []struct{ block, cls, defTag string }{
 		{"core/group", "wp-block-group", "div"},
 		{"core/columns", "wp-block-columns", "div"},
 		{"core/column", "wp-block-column", "div"},
+		{"core/buttons", "wp-block-buttons", "div"},
 	} {
 		wd := wrapDef
 		e.Blocks.Register(wd.block, func(_ context.Context, attrs map[string]any, inner string, _ content.Block) (string, error) {
 			if strings.Contains(inner, wd.cls) {
+				// Enhance existing static wrapper with FSE layout class if missing (e.g. is-layout-constrained / is-layout-flex)
+				if layout, ok := attrs["layout"].(map[string]any); ok {
+					if lt := attrStr(layout, "type", ""); lt != "" {
+						lCls := "is-layout-" + lt
+						if !strings.Contains(inner, lCls) {
+							inner = strings.Replace(inner, wd.cls, wd.cls+" "+lCls, 1)
+						}
+					}
+				}
 				return inner, nil
 			}
 			tag := attrStr(attrs, "tagName", wd.defTag)
 			if tag != "div" && tag != "section" && tag != "main" && tag != "header" && tag != "footer" && tag != "article" && tag != "aside" {
 				tag = wd.defTag
 			}
-			cls := wd.cls
-			if extra := attrStr(attrs, "className", ""); extra != "" {
-				cls += " " + extra
-			}
-			if align := attrStr(attrs, "align", ""); align != "" {
-				cls += " align" + align
-			}
-			return fmt.Sprintf(`<%s class="%s">%s</%s>`, tag, content.EscHTML(cls), inner, tag), nil
+			return fmt.Sprintf(`<%s class="%s">%s</%s>`, tag, content.EscAttr(blockSupportClasses(wd.cls, attrs)), inner, tag), nil
 		})
 	}
 }
