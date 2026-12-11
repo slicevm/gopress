@@ -422,6 +422,15 @@ textarea {
   box-shadow: var(--gp-shadow-xs);
 }
 
+[data-theme='dark'] .gp-seg-btn.active {
+  border: 1px solid var(--gp-border-strong);
+  background: #232937;
+}
+
+[data-theme='dark'] button:disabled {
+  opacity: 0.62 !important;
+}
+
 /* Page Header */
 .gp-page-header {
   display: flex;

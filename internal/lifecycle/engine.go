@@ -401,8 +401,12 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	ctx := r.Context()
 
-	// Static assets (/wp-content/*, /wp-includes/*) — strictly jailed & never serve .php source!
-	if strings.HasPrefix(r.URL.Path, "/wp-content/") || strings.HasPrefix(r.URL.Path, "/wp-includes/") {
+	// Static assets (/wp-content/*, /wp-includes/*, /wp-admin/{js,css,images}/*) — strictly jailed & never serve .php source!
+	if strings.HasPrefix(r.URL.Path, "/wp-content/") ||
+		strings.HasPrefix(r.URL.Path, "/wp-includes/") ||
+		strings.HasPrefix(r.URL.Path, "/wp-admin/js/") ||
+		strings.HasPrefix(r.URL.Path, "/wp-admin/css/") ||
+		strings.HasPrefix(r.URL.Path, "/wp-admin/images/") {
 		e.serveStaticAsset(w, r)
 		return
 	}

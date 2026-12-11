@@ -425,6 +425,7 @@ export function AppShell({
 
             <button
               onClick={onToggleDark}
+              aria-label={darkMode ? 'Switch to Light Workspace' : 'Switch to Full Dark Mode'}
               title={darkMode ? 'Switch to Light Workspace' : 'Switch to Full Dark Mode'}
               style={{
                 width: 34,

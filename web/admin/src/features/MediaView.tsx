@@ -15,6 +15,7 @@ export function MediaView({
   const [items, setItems] = useState<MediaItem[]>([]);
   const [uploading, setUploading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [brokenIds, setBrokenIds] = useState<Record<number, boolean>>({});
   const inputRef = useRef<HTMLInputElement>(null);
 
   async function load() {
@@ -134,14 +135,18 @@ export function MediaView({
                   overflow: 'hidden',
                 }}
               >
-                {m.mime_type.startsWith('image/') ? (
+                {m.mime_type.startsWith('image/') && !brokenIds[m.id] ? (
                   <img
                     src={m.url}
                     alt={m.title}
+                    onError={() => setBrokenIds((prev) => ({ ...prev, [m.id]: true }))}
                     style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                   />
                 ) : (
-                  <FileIcon size={34} color="var(--gp-text-muted)" />
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, color: 'var(--gp-text-muted)' }}>
+                    <FileIcon size={30} />
+                    <span style={{ fontSize: 11 }}>{brokenIds[m.id] ? 'Preview unavailable' : m.mime_type}</span>
+                  </div>
                 )}
               </div>
               <div style={{ padding: 11 }}>

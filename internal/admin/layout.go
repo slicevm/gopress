@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/gopress/gopress/internal/auth"
@@ -156,27 +157,146 @@ type coreScriptDef struct {
 	Deps []string
 }
 
-// coreWPScripts maps standard WordPress Core script handles to their /wp-includes/js/ paths
-// so plugins declaring `deps: ['jquery', 'wp-util', 'underscore', ...]` resolve cleanly.
-var coreWPScripts = map[string]coreScriptDef{
-	"jquery-core":        {Src: "/wp-includes/js/jquery/jquery.min.js"},
-	"jquery-migrate":     {Src: "/wp-includes/js/jquery/jquery-migrate.min.js", Deps: []string{"jquery-core"}},
-	"jquery":             {Deps: []string{"jquery-core", "jquery-migrate"}},
-	"underscore":         {Src: "/wp-includes/js/underscore.min.js"},
-	"backbone":           {Src: "/wp-includes/js/backbone.min.js", Deps: []string{"underscore", "jquery"}},
-	"wp-util":            {Src: "/wp-includes/js/wp-util.min.js", Deps: []string{"underscore", "jquery"}},
-	"wp-hooks":           {Src: "/wp-includes/js/dist/hooks.min.js"},
-	"wp-i18n":            {Src: "/wp-includes/js/dist/i18n.min.js", Deps: []string{"wp-hooks"}},
-	"wp-dom-ready":       {Src: "/wp-includes/js/dist/dom-ready.min.js"},
-	"wp-url":             {Src: "/wp-includes/js/dist/url.min.js"},
-	"wp-api-fetch":       {Src: "/wp-includes/js/dist/api-fetch.min.js", Deps: []string{"wp-hooks", "wp-i18n", "wp-url"}},
-	"jquery-ui-core":     {Src: "/wp-includes/js/jquery/ui/core.min.js", Deps: []string{"jquery"}},
-	"jquery-ui-mouse":    {Src: "/wp-includes/js/jquery/ui/mouse.min.js", Deps: []string{"jquery-ui-core"}},
-	"jquery-ui-sortable": {Src: "/wp-includes/js/jquery/ui/sortable.min.js", Deps: []string{"jquery-ui-core", "jquery-ui-mouse"}},
-	"jquery-ui-datepicker": {Src: "/wp-includes/js/jquery/ui/datepicker.min.js", Deps: []string{"jquery-ui-core"}},
+type coreStyleDef struct {
+	Src  string
+	Deps []string
 }
 
-func emitCoreScriptDeps(b *strings.Builder, scripts []lifecycle.EnqueuedAsset) {
+// coreWPStyles maps standard WordPress Core stylesheet handles to their /wp-includes/ or /wp-admin/ paths.
+var coreWPStyles = map[string]coreStyleDef{
+	"dashicons":       {Src: "/wp-includes/css/dashicons.min.css"},
+	"wp-color-picker": {Src: "/wp-admin/css/color-picker.min.css"},
+	"wp-components":   {Src: "/wp-includes/css/dist/components/style.min.css", Deps: []string{"dashicons"}},
+}
+
+// coreWPScripts maps standard WordPress Core script handles to their /wp-includes/ or /wp-admin/ paths
+// with their real WordPress dependency graph so modern React/Gutenberg and classic jQuery plugins resolve cleanly.
+var coreWPScripts = map[string]coreScriptDef{
+	// Vendor / jQuery / Backbone
+	"jquery-core":           {Src: "/wp-includes/js/jquery/jquery.min.js"},
+	"jquery-migrate":        {Src: "/wp-includes/js/jquery/jquery-migrate.min.js", Deps: []string{"jquery-core"}},
+	"jquery":                {Deps: []string{"jquery-core", "jquery-migrate"}},
+	"underscore":            {Src: "/wp-includes/js/underscore.min.js"},
+	"backbone":              {Src: "/wp-includes/js/backbone.min.js", Deps: []string{"underscore", "jquery"}},
+	"wp-util":               {Src: "/wp-includes/js/wp-util.min.js", Deps: []string{"underscore", "jquery"}},
+	"lodash":                {Src: "/wp-includes/js/dist/vendor/lodash.min.js"},
+	"moment":                {Src: "/wp-includes/js/dist/vendor/moment.min.js"},
+	"regenerator-runtime":   {Src: "/wp-includes/js/dist/vendor/regenerator-runtime.min.js"},
+	"wp-polyfill":           {Src: "/wp-includes/js/dist/vendor/wp-polyfill.min.js", Deps: []string{"regenerator-runtime"}},
+	"react":                 {Src: "/wp-includes/js/dist/vendor/react.min.js"},
+	"react-dom":             {Src: "/wp-includes/js/dist/vendor/react-dom.min.js", Deps: []string{"react"}},
+	"react-jsx-runtime":     {Src: "/wp-includes/js/dist/vendor/react-jsx-runtime.min.js", Deps: []string{"react"}},
+	// jQuery UI & Color Picker / Admin Core
+	"jquery-ui-core":        {Src: "/wp-includes/js/jquery/ui/core.min.js", Deps: []string{"jquery"}},
+	"jquery-ui-mouse":       {Src: "/wp-includes/js/jquery/ui/mouse.min.js", Deps: []string{"jquery-ui-core"}},
+	"jquery-ui-draggable":   {Src: "/wp-includes/js/jquery/ui/draggable.min.js", Deps: []string{"jquery-ui-core", "jquery-ui-mouse"}},
+	"jquery-ui-droppable":   {Src: "/wp-includes/js/jquery/ui/droppable.min.js", Deps: []string{"jquery-ui-draggable"}},
+	"jquery-ui-resizable":   {Src: "/wp-includes/js/jquery/ui/resizable.min.js", Deps: []string{"jquery-ui-core", "jquery-ui-mouse"}},
+	"jquery-ui-selectable":  {Src: "/wp-includes/js/jquery/ui/selectable.min.js", Deps: []string{"jquery-ui-core", "jquery-ui-mouse"}},
+	"jquery-ui-sortable":    {Src: "/wp-includes/js/jquery/ui/sortable.min.js", Deps: []string{"jquery-ui-core", "jquery-ui-mouse"}},
+	"jquery-ui-slider":      {Src: "/wp-includes/js/jquery/ui/slider.min.js", Deps: []string{"jquery-ui-core", "jquery-ui-mouse"}},
+	"jquery-ui-datepicker":  {Src: "/wp-includes/js/jquery/ui/datepicker.min.js", Deps: []string{"jquery-ui-core"}},
+	"jquery-ui-dialog":      {Src: "/wp-includes/js/jquery/ui/dialog.min.js", Deps: []string{"jquery-ui-core", "jquery-ui-draggable", "jquery-ui-resizable"}},
+	"jquery-ui-tabs":        {Src: "/wp-includes/js/jquery/ui/tabs.min.js", Deps: []string{"jquery-ui-core"}},
+	"jquery-ui-tooltip":     {Src: "/wp-includes/js/jquery/ui/tooltip.min.js", Deps: []string{"jquery-ui-core"}},
+	"jquery-ui-autocomplete": {Src: "/wp-includes/js/jquery/ui/autocomplete.min.js", Deps: []string{"jquery-ui-core", "jquery-ui-menu"}},
+	"jquery-ui-menu":        {Src: "/wp-includes/js/jquery/ui/menu.min.js", Deps: []string{"jquery-ui-core"}},
+	"jquery-ui-accordion":   {Src: "/wp-includes/js/jquery/ui/accordion.min.js", Deps: []string{"jquery-ui-core"}},
+	"jquery-ui-button":      {Src: "/wp-includes/js/jquery/ui/button.min.js", Deps: []string{"jquery-ui-core"}},
+	"jquery-ui-progressbar": {Src: "/wp-includes/js/jquery/ui/progressbar.min.js", Deps: []string{"jquery-ui-core"}},
+	"jquery-ui-spinner":     {Src: "/wp-includes/js/jquery/ui/spinner.min.js", Deps: []string{"jquery-ui-core", "jquery-ui-button"}},
+	"jquery-ui-widget":      {Deps: []string{"jquery-ui-core"}},
+	"jquery-ui-position":    {Deps: []string{"jquery-ui-core"}},
+	"iris":                  {Src: "/wp-admin/js/iris.min.js", Deps: []string{"jquery-ui-draggable", "jquery-ui-slider"}},
+	"wp-color-picker":       {Src: "/wp-admin/js/color-picker.min.js", Deps: []string{"iris", "wp-i18n"}},
+	"postbox":               {Src: "/wp-admin/js/postbox.min.js", Deps: []string{"jquery-ui-sortable", "wp-a11y"}},
+	"common":                {Src: "/wp-admin/js/common.min.js", Deps: []string{"jquery", "wp-a11y"}},
+	// WordPress Block / Admin JS Packages (@wordpress/*)
+	"wp-hooks":            {Src: "/wp-includes/js/dist/hooks.min.js"},
+	"wp-i18n":             {Src: "/wp-includes/js/dist/i18n.min.js", Deps: []string{"wp-hooks"}},
+	"wp-dom-ready":        {Src: "/wp-includes/js/dist/dom-ready.min.js"},
+	"wp-url":              {Src: "/wp-includes/js/dist/url.min.js"},
+	"wp-escape-html":      {Src: "/wp-includes/js/dist/escape-html.min.js"},
+	"wp-html-entities":    {Src: "/wp-includes/js/dist/html-entities.min.js"},
+	"wp-is-shallow-equal": {Src: "/wp-includes/js/dist/is-shallow-equal.min.js"},
+	"wp-deprecated":       {Src: "/wp-includes/js/dist/deprecated.min.js", Deps: []string{"wp-hooks"}},
+	"wp-warning":          {Src: "/wp-includes/js/dist/warning.min.js"},
+	"wp-priority-queue":   {Src: "/wp-includes/js/dist/priority-queue.min.js"},
+	"wp-private-apis":     {Src: "/wp-includes/js/dist/private-apis.min.js"},
+	"wp-a11y":             {Src: "/wp-includes/js/dist/a11y.min.js", Deps: []string{"wp-dom-ready", "wp-i18n"}},
+	"wp-dom":              {Src: "/wp-includes/js/dist/dom.min.js", Deps: []string{"wp-deprecated"}},
+	"wp-keycodes":         {Src: "/wp-includes/js/dist/keycodes.min.js", Deps: []string{"wp-i18n"}},
+	"wp-blob":             {Src: "/wp-includes/js/dist/blob.min.js"},
+	"wp-undo-manager":     {Src: "/wp-includes/js/dist/undo-manager.min.js", Deps: []string{"wp-is-shallow-equal"}},
+	"wp-theme":            {Src: "/wp-includes/js/dist/theme.min.js", Deps: []string{"wp-element", "wp-private-apis"}},
+	"wp-element":          {Src: "/wp-includes/js/dist/element.min.js", Deps: []string{"react", "react-dom", "react-jsx-runtime", "wp-escape-html"}},
+	"wp-primitives":       {Src: "/wp-includes/js/dist/primitives.min.js", Deps: []string{"wp-element"}},
+	"wp-compose":          {Src: "/wp-includes/js/dist/compose.min.js", Deps: []string{"react", "react-jsx-runtime", "wp-deprecated", "wp-dom", "wp-element", "wp-is-shallow-equal", "wp-keycodes", "wp-priority-queue", "wp-private-apis", "wp-undo-manager"}},
+	"wp-redux-routine":    {Src: "/wp-includes/js/dist/redux-routine.min.js"},
+	"wp-data":             {Src: "/wp-includes/js/dist/data.min.js", Deps: []string{"wp-compose", "wp-deprecated", "wp-element", "wp-is-shallow-equal", "wp-priority-queue", "wp-private-apis", "wp-redux-routine"}},
+	"wp-api-fetch":        {Src: "/wp-includes/js/dist/api-fetch.min.js", Deps: []string{"wp-hooks", "wp-i18n", "wp-private-apis", "wp-url"}},
+	"wp-date":             {Src: "/wp-includes/js/dist/date.min.js", Deps: []string{"moment", "wp-deprecated"}},
+	"wp-rich-text":        {Src: "/wp-includes/js/dist/rich-text.min.js", Deps: []string{"wp-a11y", "wp-deprecated", "wp-element", "wp-escape-html", "wp-i18n", "wp-keycodes", "wp-private-apis"}},
+	"wp-notices":          {Src: "/wp-includes/js/dist/notices.min.js", Deps: []string{"wp-a11y", "wp-data"}},
+	"wp-components":       {Src: "/wp-includes/js/dist/components.min.js", Deps: []string{"react", "react-dom", "react-jsx-runtime", "wp-a11y", "wp-compose", "wp-date", "wp-deprecated", "wp-dom", "wp-element", "wp-escape-html", "wp-hooks", "wp-html-entities", "wp-i18n", "wp-is-shallow-equal", "wp-keycodes", "wp-primitives", "wp-private-apis", "wp-rich-text", "wp-theme", "wp-warning"}},
+	"wp-core-data":        {Src: "/wp-includes/js/dist/core-data.min.js", Deps: []string{"wp-api-fetch", "wp-data", "wp-deprecated", "wp-html-entities", "wp-private-apis", "wp-url"}},
+	"wp-blocks":           {Src: "/wp-includes/js/dist/blocks.min.js", Deps: []string{"wp-blob", "wp-data", "wp-deprecated", "wp-dom", "wp-element", "wp-hooks", "wp-html-entities", "wp-i18n", "wp-is-shallow-equal", "wp-private-apis", "wp-rich-text", "wp-warning"}},
+	"wp-plugins":          {Src: "/wp-includes/js/dist/plugins.min.js", Deps: []string{"wp-compose", "wp-deprecated", "wp-element", "wp-hooks", "wp-is-shallow-equal", "wp-primitives"}},
+	"wp-preferences":      {Src: "/wp-includes/js/dist/preferences.min.js", Deps: []string{"wp-data", "wp-deprecated", "wp-private-apis"}},
+	"wp-viewport":         {Src: "/wp-includes/js/dist/viewport.min.js", Deps: []string{"wp-compose", "wp-data", "wp-element"}},
+	"wp-wordcount":        {Src: "/wp-includes/js/dist/wordcount.min.js"},
+	"wp-shortcode":        {Src: "/wp-includes/js/dist/shortcode.min.js"},
+	"wp-autop":            {Src: "/wp-includes/js/dist/autop.min.js"},
+	"wp-token-list":       {Src: "/wp-includes/js/dist/token-list.min.js"},
+	"wp-keyboard-shortcuts": {Src: "/wp-includes/js/dist/keyboard-shortcuts.min.js", Deps: []string{"wp-data", "wp-element", "wp-keycodes"}},
+}
+
+func emitCoreStyleDeps(b *strings.Builder, styles []lifecycle.EnqueuedAsset, scripts []lifecycle.EnqueuedAsset) {
+	emitted := make(map[string]bool)
+	visiting := make(map[string]bool)
+	var emit func(handle string)
+	emit = func(handle string) {
+		if emitted[handle] || visiting[handle] {
+			return
+		}
+		def, ok := coreWPStyles[handle]
+		if !ok {
+			return
+		}
+		visiting[handle] = true
+		for _, dep := range def.Deps {
+			emit(dep)
+		}
+		visiting[handle] = false
+		emitted[handle] = true
+		if def.Src != "" {
+			fmt.Fprintf(b, `<link rel="stylesheet" id="%s-css" href="%s" media="all" />`+"\n", content.EscAttr(handle), content.EscAttr(def.Src))
+		}
+	}
+	// WordPress always loads dashicons on /wp-admin/ screens
+	emit("dashicons")
+	for _, st := range styles {
+		if _, isCore := coreWPStyles[st.Handle]; isCore && st.Src == "" {
+			emit(st.Handle)
+		}
+		for _, dep := range st.Deps {
+			emit(dep)
+		}
+	}
+	// Automatically include wp-components / wp-color-picker stylesheets if their JS handles are used
+	for _, sc := range scripts {
+		if sc.Handle == "wp-components" || sc.Handle == "wp-color-picker" {
+			emit(sc.Handle)
+		}
+		for _, dep := range sc.Deps {
+			if dep == "wp-components" || dep == "wp-color-picker" {
+				emit(dep)
+			}
+		}
+	}
+}
+
+func emitCoreScriptDeps(b *strings.Builder, scripts []lifecycle.EnqueuedAsset, restNonce string) map[string]bool {
 	emitted := make(map[string]bool)
 	visiting := make(map[string]bool)
 	var emit func(handle string)
@@ -197,6 +317,14 @@ func emitCoreScriptDeps(b *strings.Builder, scripts []lifecycle.EnqueuedAsset) {
 		if def.Src != "" {
 			fmt.Fprintf(b, `<script src="%s" id="%s-js"></script>`+"\n", content.EscAttr(def.Src), content.EscAttr(handle))
 		}
+		// Mirror WordPress core script-loader.php initialization for wp-api-fetch
+		if handle == "wp-api-fetch" {
+			fmt.Fprintf(b, `<script id="wp-api-fetch-js-after">if(window.wp&&window.wp.apiFetch){window.wp.apiFetch.use(window.wp.apiFetch.createRootURLMiddleware("/wp-json/"));window.wp.apiFetch.nonceMiddleware=window.wp.apiFetch.createNonceMiddleware(%q);window.wp.apiFetch.use(window.wp.apiFetch.nonceMiddleware);window.wp.apiFetch.nonceEndpoint="/wp-admin/admin-ajax.php?action=rest-nonce";}</script>`+"\n", restNonce)
+		}
+	}
+	// Always ensure jQuery is available on classic & modern WP admin screens (matches wp-admin/admin-header.php)
+	if len(scripts) > 0 {
+		emit("jquery")
 	}
 	for _, sc := range scripts {
 		if _, isCore := coreWPScripts[sc.Handle]; isCore && sc.Src == "" {
@@ -206,18 +334,21 @@ func emitCoreScriptDeps(b *strings.Builder, scripts []lifecycle.EnqueuedAsset) {
 			emit(dep)
 		}
 	}
+	return emitted
 }
 
 func renderPluginAssetsHead(res *lifecycle.AdminPageResult, restNonce string) string {
 	var b strings.Builder
-	// Expose standard WordPress admin JS globals (ajaxurl, wpApiSettings, wp.i18n, wp.hooks) for interactive plugin UIs
+	// Expose standard WordPress admin JS globals (ajaxurl, wpApiSettings, wp.i18n) for interactive plugin UIs
 	fmt.Fprintf(&b, `<script>window.ajaxurl="/wp-admin/admin-ajax.php";window.wpApiSettings={root:"/wp-json/",nonce:%q,versionString:"wp/v2/"};window.wp=window.wp||{};window.wp.i18n=window.wp.i18n||{__:function(t){return t;},_x:function(t){return t;},_n:function(s,p,n){return n===1?s:p;},_nx:function(s,p,n){return n===1?s:p;},sprintf:function(f){var a=Array.prototype.slice.call(arguments,1),i=0;return String(f).replace(/%%[sd]/g,function(){return i<a.length?a[i++]:"";});},setLocaleData:function(){}};</script>`+"\n", restNonce)
 	if res == nil {
+		emitCoreStyleDeps(&b, nil, nil)
 		return b.String()
 	}
-	// Resolve and load WordPress Core script dependencies (jQuery, underscore, wp-util, wp-i18n, wp-api-fetch, etc.)
-	// before any plugin scripts execute.
-	emitCoreScriptDeps(&b, res.Scripts)
+	// Resolve and load WordPress Core stylesheets & script dependencies in topological order
+	// before any plugin assets execute.
+	emitCoreStyleDeps(&b, res.Styles, res.Scripts)
+	emittedCore := emitCoreScriptDeps(&b, res.Scripts, restNonce)
 	for _, st := range res.Styles {
 		if st.Src != "" {
 			media := st.Media
@@ -248,6 +379,11 @@ func renderPluginAssetsHead(res *lifecycle.AdminPageResult, restNonce string) st
 	// Head scripts (inFooter == false)
 	for _, sc := range res.Scripts {
 		if sc.InFooter {
+			continue
+		}
+		if emittedCore[sc.Handle] && sc.Src == "" {
+			// Core script tag already emitted; still flush any plugin-attached inline scripts
+			writeScriptTag(&b, lifecycle.EnqueuedAsset{Handle: sc.Handle}, res.InlineScripts[sc.Handle])
 			continue
 		}
 		writeScriptTag(&b, sc, res.InlineScripts[sc.Handle])
@@ -294,12 +430,36 @@ func writeScriptTag(b *strings.Builder, sc lifecycle.EnqueuedAsset, inline lifec
 	}
 }
 
+var noticeBlockRe = regexp.MustCompile(`(?is)<div\b[^>]*class=["'][^"']*\b(?:notice|updated|error)\b[^"']*["'][^>]*>`)
+
+// formatEmbeddedNotices collapses noisy multi-banner admin notice stacks (2+ notices) into a sleek
+// expandable disclosure bar so plugin workspaces always appear immediately above the fold,
+// while preserving single notices and "Settings saved." success confirmations inline.
+func formatEmbeddedNotices(noticesHTML string) string {
+	trimmed := strings.TrimSpace(noticesHTML)
+	if trimmed == "" {
+		return ""
+	}
+	matches := noticeBlockRe.FindAllStringIndex(trimmed, -1)
+	if len(matches) < 2 {
+		return trimmed
+	}
+	// Keep explicit settings-saved confirmation visible if present
+	hasOnlySuccess := !strings.Contains(trimmed, "notice-error") && !strings.Contains(trimmed, "notice-warning") && !strings.Contains(trimmed, `class="error`)
+	if hasOnlySuccess {
+		return trimmed
+	}
+	return fmt.Sprintf(`<details class="gopress-notices-collapse"><summary><span class="gp-notice-dot"></span><strong>%d System Notices</strong><span class="gp-notice-hint">Click to view details</span></summary><div class="gopress-notices-body">%s</div></details>`,
+		len(matches), trimmed)
+}
+
 // renderEmbeddedPluginScreen renders a standalone WordPress-compatible admin document for hosting
 // inside GoPress's React 19 Admin SPA iframe (?embedded=1), preserving WP CSS conventions,
 // plugin styles/scripts, form submissions, and intra-admin navigation.
 func renderEmbeddedPluginScreen(siteName, pageTitle, restNonce, noticesHTML, bodyHTML string, res *lifecycle.AdminPageResult, darkMode bool) string {
 	headAssets := renderPluginAssetsHead(res, restNonce)
 	footerAssets := renderPluginAssetsFooter(res)
+	formattedNotices := formatEmbeddedNotices(noticesHTML)
 	themeAttr := "light"
 	if darkMode {
 		themeAttr = "dark"
@@ -384,6 +544,27 @@ func renderEmbeddedPluginScreen(siteName, pageTitle, restNonce, noticesHTML, bod
   p.submit { margin: 16px 0 0; }
   .screen-reader-text { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); border: 0; }
   .clear { clear: both; }
+  /* WordPress core visibility & classic 2-column admin edit layout primitives */
+  .hidden, .hide-if-js, #lost-connection-notice, .wp-auth-check-wrap { display: none; }
+  #lost-connection-notice.is-open, .wp-auth-check-wrap.is-open { display: block; }
+  #poststuff { padding-top: 10px; min-width: 0; }
+  #post-body.columns-2 { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 20px; align-items: start; }
+  #post-body.columns-2 #post-body-content { min-width: 0; width: 100%%; float: none; margin: 0; }
+  #post-body.columns-2 #postbox-container-1 { width: 100%%; float: none; margin: 0; }
+  #post-body.columns-2 #postbox-container-2 { min-width: 0; width: 100%%; float: none; grid-column: 1; }
+  @media (max-width: 860px) { #post-body.columns-2 { grid-template-columns: 1fr; } }
+  .metabox-holder .postbox-container { width: 100%%; }
+  /* Collapsible system notices disclosure bar when 2+ notices stack above the fold */
+  details.gopress-notices-collapse { background: var(--wp-surface); border: 1px solid var(--wp-border); border-left: 4px solid #d97706; border-radius: 8px; margin: 0 0 16px; overflow: hidden; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+  details.gopress-notices-collapse > summary { list-style: none; display: flex; align-items: center; gap: 8px; padding: 9px 14px; cursor: pointer; font-size: 12.5px; color: var(--wp-text); user-select: none; }
+  details.gopress-notices-collapse > summary::-webkit-details-marker { display: none; }
+  details.gopress-notices-collapse .gp-notice-dot { width: 8px; height: 8px; border-radius: 999px; background: #d97706; flex-shrink: 0; }
+  details.gopress-notices-collapse .gp-notice-hint { margin-left: auto; font-size: 11.5px; color: var(--wp-muted); }
+  details.gopress-notices-collapse[open] > summary { border-bottom: 1px solid var(--wp-border); background: var(--wp-surface-alt); }
+  details.gopress-notices-collapse .gopress-notices-body { padding: 8px 14px 10px; }
+  details.gopress-notices-collapse .gopress-notices-body .notice,
+  details.gopress-notices-collapse .gopress-notices-body div.error,
+  details.gopress-notices-collapse .gopress-notices-body div.updated { margin: 8px 0; }
 </style>
 %s
 </head>
@@ -454,7 +635,7 @@ func renderEmbeddedPluginScreen(siteName, pageTitle, restNonce, noticesHTML, bod
 		themeAttr,
 		content.EscHTML(pageTitle), content.EscHTML(siteName),
 		headAssets,
-		noticesHTML,
+		formattedNotices,
 		bodyHTML,
 		footerAssets,
 	)

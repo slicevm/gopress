@@ -111,12 +111,14 @@ type QueryArgs struct {
 type PostTypeDef struct {
 	Name         string  `json:"name"`
 	Label        string  `json:"label"`
+	SingularName string  `json:"singular_name,omitempty"`
 	Public       bool    `json:"public"`
 	ShowUI       bool    `json:"show_ui,omitempty"`
 	ShowInMenu   bool    `json:"show_in_menu,omitempty"`
 	MenuParent   string  `json:"menu_parent,omitempty"`
 	MenuIcon     string  `json:"menu_icon,omitempty"`
 	MenuPosition float64 `json:"menu_position,omitempty"`
+	RewriteSlug  string  `json:"rewrite_slug,omitempty"`
 	ShowInRest   bool    `json:"show_in_rest"`
 	RestBase     string  `json:"rest_base"`
 	Hierarchical bool    `json:"hierarchical"`

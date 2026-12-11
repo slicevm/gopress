@@ -11,11 +11,26 @@ function buildScreenUrl(slug: string, parentFile: string | undefined, embedded: 
     base = `/wp-admin/${slug}`;
   } else {
     const file = parentFile && parentFile.endsWith('.php') && !parentFile.includes('?') ? parentFile : 'admin.php';
-    base = `/wp-admin/${file}?page=${encodeURIComponent(slug)}`;
+    // Split query-carrying slugs (e.g. `wc-admin&path=/extensions`) so only the base `page` slug is encoded
+    const amp = slug.indexOf('&');
+    const pageQuery = amp >= 0 ? `${encodeURIComponent(slug.slice(0, amp))}${slug.slice(amp)}` : encodeURIComponent(slug);
+    base = `/wp-admin/${file}?page=${pageQuery}`;
   }
   if (!embedded) return base;
   const sep = base.includes('?') ? '&' : '?';
   return `${base}${sep}embedded=1&theme=${darkMode ? 'dark' : 'light'}`;
+}
+
+function stripEmbeddedParams(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl, window.location.origin);
+    u.searchParams.delete('embedded');
+    u.searchParams.delete('theme');
+    u.searchParams.delete('_r');
+    return u.pathname + u.search + u.hash;
+  } catch {
+    return rawUrl;
+  }
 }
 
 export function PluginScreenView({
@@ -76,7 +91,7 @@ export function PluginScreenView({
           setIframeHeight(Math.min(Math.max(d.height + 32, 560), 4000));
         }
         if (typeof d.url === 'string' && d.url) {
-          setLiveUrl(d.url.replace(/[?&](embedded=1|theme=(light|dark)|_r=\d+)/g, '').replace(/\?$/, ''));
+          setLiveUrl(stripEmbeddedParams(d.url));
         }
       }
     }
@@ -136,7 +151,7 @@ export function PluginScreenView({
             Reload
           </Button>
           <a
-            href={fullTabUrl}
+            href={liveUrl || fullTabUrl}
             target="_blank"
             rel="noreferrer"
             className="gp-btn gp-btn-secondary gp-btn-sm"

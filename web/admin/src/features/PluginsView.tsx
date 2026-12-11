@@ -1,5 +1,7 @@
 import {
+  Check,
   Code2,
+  Copy,
   Cpu,
   ExternalLink,
   FileCode2,
@@ -11,13 +13,20 @@ import {
   ShieldCheck,
   Upload,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { AdminMenuItem, ModuleOCap, ModuleSourceView, SandboxTelemetry, SecurityAuditEvent } from '../api/types';
 import { Badge } from '../design-system/primitives/Badge';
 import { Button } from '../design-system/primitives/Button';
 import { Card } from '../design-system/primitives/Card';
 import { Drawer } from '../design-system/primitives/Drawer';
+import { formatDurationMs, formatDurationUs } from '../utils/format';
+
+function buildPluginIframeSrc(slug: string): string {
+  const amp = slug.indexOf('&');
+  const pageQuery = amp >= 0 ? `${encodeURIComponent(slug.slice(0, amp))}${slug.slice(amp)}` : encodeURIComponent(slug);
+  return `/wp-admin/admin.php?page=${pageQuery}&embedded=1`;
+}
 
 export function PluginsView({
   adminMenus = [],
@@ -36,6 +45,8 @@ export function PluginsView({
   const [screenSlug, setScreenSlug] = useState('');
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [expandedShortcodes, setExpandedShortcodes] = useState<Record<string, boolean>>({});
+  const [copiedCode, setCopiedCode] = useState(false);
   const zipRef = useRef<HTMLInputElement>(null);
 
   // Per-Plugin OCap Policy Editor Drawer
@@ -87,7 +98,19 @@ export function PluginsView({
     }
   }
 
-  const callableMenus = adminMenus.filter((m) => m.has_callback);
+  // Deduplicate callable plugin screens by slug so self-referencing parent+child entries never double-highlight
+  const callableMenus = useMemo(() => {
+    const bySlug = new Map<string, AdminMenuItem>();
+    for (const m of adminMenus) {
+      if (!m.has_callback) continue;
+      const existing = bySlug.get(m.slug);
+      // Prefer the more specific submenu title when a parent & first child share the same slug
+      if (!existing || (m.parent_slug && !existing.parent_slug)) {
+        bySlug.set(m.slug, m);
+      }
+    }
+    return Array.from(bySlug.values());
+  }, [adminMenus]);
 
   useEffect(() => {
     if (!screenSlug && callableMenus.length > 0) {
@@ -191,32 +214,6 @@ export function PluginsView({
             hidden
             onChange={(e) => handleZipUpload(e.target.files?.[0])}
           />
-          <div className="gp-seg">
-            <button
-              className={`gp-seg-btn ${tab === 'sandboxes' ? 'active' : ''}`}
-              onClick={() => setTab('sandboxes')}
-            >
-              <Plug size={13} /> Sandboxes
-            </button>
-            <button
-              className={`gp-seg-btn ${tab === 'screen' ? 'active' : ''}`}
-              onClick={() => {
-                setTab('screen');
-                loadScreen(screenSlug);
-              }}
-            >
-              <FileCode2 size={13} /> Plugin Screens
-            </button>
-            <button
-              className={`gp-seg-btn ${tab === 'audit' ? 'active' : ''}`}
-              onClick={() => {
-                setTab('audit');
-                loadAudit();
-              }}
-            >
-              <ShieldCheck size={13} /> Security Audit
-            </button>
-          </div>
         </div>
       </div>
 
@@ -226,7 +223,7 @@ export function PluginsView({
           display: 'grid',
           gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
           gap: 12,
-          marginBottom: 18,
+          marginBottom: 16,
         }}
       >
         <div style={{ background: 'var(--gp-surface)', border: '1px solid var(--gp-border)', borderRadius: 10, padding: '12px 15px' }}>
@@ -259,6 +256,36 @@ export function PluginsView({
         </div>
       </div>
 
+      {/* Clearly Separated View Switcher */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
+        <div className="gp-seg">
+          <button
+            className={`gp-seg-btn ${tab === 'sandboxes' ? 'active' : ''}`}
+            onClick={() => setTab('sandboxes')}
+          >
+            <Plug size={13} /> Sandboxes ({plugins.length})
+          </button>
+          <button
+            className={`gp-seg-btn ${tab === 'screen' ? 'active' : ''}`}
+            onClick={() => {
+              setTab('screen');
+              loadScreen(screenSlug);
+            }}
+          >
+            <FileCode2 size={13} /> Plugin Screens ({callableMenus.length})
+          </button>
+          <button
+            className={`gp-seg-btn ${tab === 'audit' ? 'active' : ''}`}
+            onClick={() => {
+              setTab('audit');
+              loadAudit();
+            }}
+          >
+            <ShieldCheck size={13} /> Security Audit
+          </button>
+        </div>
+      </div>
+
       {tab === 'sandboxes' ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           {/* Plugin Sandboxes */}
@@ -284,16 +311,44 @@ export function PluginsView({
                         <HardDrive size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
                         plugins/{sb.slug}/plugin.cas ({(sb.cas_bytes / (1024 * 1024)).toFixed(1)} MB · {sb.ts_files} TS)
                       </div>
-                      {(sb.shortcodes?.length || sb.exported_functions > 0) && (
-                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 6 }}>
-                          {sb.shortcodes?.map((sc) => (
-                            <Badge key={sc} tone="purple">[{sc}]</Badge>
-                          ))}
-                          {sb.exported_functions > 0 && (
-                            <Badge tone="info">{sb.exported_functions} fns</Badge>
-                          )}
-                        </div>
-                      )}
+                      {(sb.shortcodes?.length || sb.exported_functions > 0) && (() => {
+                        const scList = sb.shortcodes || [];
+                        const isExpanded = Boolean(expandedShortcodes[sb.slug]);
+                        const shown = isExpanded ? scList : scList.slice(0, 3);
+                        return (
+                          <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 6, alignItems: 'center' }}>
+                            {shown.map((sc) => (
+                              <Badge key={sc} tone="purple">[{sc}]</Badge>
+                            ))}
+                            {scList.length > 3 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedShortcodes((prev) => ({ ...prev, [sb.slug]: !prev[sb.slug] }))
+                                }
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  padding: '2px 8px',
+                                  borderRadius: 9999,
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  lineHeight: 1.4,
+                                  cursor: 'pointer',
+                                  background: 'var(--gp-surface-subtle)',
+                                  color: 'var(--gp-text-secondary)',
+                                  border: '1px solid var(--gp-border-strong)',
+                                }}
+                              >
+                                {isExpanded ? 'Show less' : `+${scList.length - 3} more`}
+                              </button>
+                            )}
+                            {sb.exported_functions > 0 && (
+                              <Badge tone="info">{sb.exported_functions} fns</Badge>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -305,7 +360,7 @@ export function PluginsView({
                         <div className="gp-mono" style={{ fontSize: 11.5, color: 'var(--gp-text-secondary)', marginTop: 5 }}>
                           <div>
                             <Cpu size={11} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                            {sb.last_isolate_us > 0 ? `${sb.last_isolate_us} µs` : 'primed'} · boot {sb.boot_ms}ms
+                            {sb.last_isolate_us > 0 ? formatDurationUs(sb.last_isolate_us) : 'primed'} · boot {formatDurationMs(sb.boot_ms)}
                           </div>
                           <div style={{ color: 'var(--gp-text-muted)' }}>
                             calls: {sb.total_calls} · fuel: {sb.last_fuel_used.toLocaleString()}
@@ -395,7 +450,9 @@ export function PluginsView({
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <strong>{th.name}</strong>
                       <Badge tone={th.warm_ready ? 'success' : 'neutral'}>
-                        {th.warm_ready ? `WARM · ${th.last_isolate_us || th.boot_ms}${th.last_isolate_us ? ' µs' : 'ms'}` : 'STANDBY'}
+                        {th.warm_ready
+                          ? `WARM · ${th.last_isolate_us > 0 ? formatDurationUs(th.last_isolate_us) : formatDurationMs(th.boot_ms)}`
+                          : 'STANDBY'}
                       </Badge>
                     </div>
                     <div className="gp-mono" style={{ fontSize: 11, color: 'var(--gp-text-muted)' }}>
@@ -478,16 +535,21 @@ export function PluginsView({
           subtitle="Automatically discovered from add_menu_page / add_submenu_page / add_options_page across all warm SliceVM plugin sandboxes"
           actions={
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              {callableMenus.map((m) => (
-                <Button
-                  key={`${m.module_slug}:${m.slug}`}
-                  size="sm"
-                  variant={screenSlug === m.slug ? 'primary' : 'secondary'}
-                  onClick={() => loadScreen(m.slug)}
-                >
-                  {m.menu_title}
-                </Button>
-              ))}
+              {callableMenus.map((m) => {
+                const modPrefix = m.module_name && !m.menu_title.toLowerCase().startsWith(m.module_name.toLowerCase())
+                  ? `${m.module_name} › `
+                  : '';
+                return (
+                  <Button
+                    key={m.slug}
+                    size="sm"
+                    variant={screenSlug === m.slug ? 'primary' : 'secondary'}
+                    onClick={() => loadScreen(m.slug)}
+                  >
+                    {modPrefix}{m.menu_title}
+                  </Button>
+                );
+              })}
               {screenSlug && onOpenPluginScreen && (
                 <Button
                   size="sm"
@@ -504,7 +566,7 @@ export function PluginsView({
           {screenSlug ? (
             <iframe
               key={screenSlug}
-              src={`/wp-admin/admin.php?page=${encodeURIComponent(screenSlug)}&embedded=1`}
+              src={buildPluginIframeSrc(screenSlug)}
               title={screenSlug}
               style={{
                 width: '100%',
@@ -531,14 +593,16 @@ export function PluginsView({
         onClose={() => setSourceView(null)}
       >
         {sourceView && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, height: 'calc(100vh - 115px)' }}>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <label className="gp-label" style={{ marginBottom: 0, whiteSpace: 'nowrap' }}>
+              <label className="gp-label" htmlFor="gp-ts-module-select" style={{ marginBottom: 0, whiteSpace: 'nowrap' }}>
                 TS Module ({sourceView.files.length}):
               </label>
               <select
+                id="gp-ts-module-select"
+                name="ts_module"
                 className="gp-select gp-mono"
-                style={{ fontSize: 12 }}
+                style={{ fontSize: 12, flex: 1 }}
                 value={sourceView.selected}
                 disabled={loadingSrc}
                 onChange={(e) => {
@@ -552,6 +616,18 @@ export function PluginsView({
                   </option>
                 ))}
               </select>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={copiedCode ? <Check size={13} /> : <Copy size={13} />}
+                onClick={() => {
+                  navigator.clipboard?.writeText(sourceView.code || '');
+                  setCopiedCode(true);
+                  setTimeout(() => setCopiedCode(false), 1800);
+                }}
+              >
+                {copiedCode ? 'Copied' : 'Copy'}
+              </Button>
             </div>
 
             <pre
@@ -565,8 +641,10 @@ export function PluginsView({
                 fontSize: 11.5,
                 lineHeight: 1.55,
                 overflowX: 'auto',
-                maxHeight: '68vh',
+                overflowY: 'auto',
+                flex: 1,
                 border: '1px solid var(--gp-border)',
+                fontVariantLigatures: 'none',
               }}
             >
               {sourceView.code || '// Empty module'}
@@ -610,8 +688,10 @@ export function PluginsView({
             </label>
 
             <div>
-              <label className="gp-label">Allowed Outbound Domains (comma-separated, empty = deny all)</label>
+              <label className="gp-label" htmlFor="gp-ocap-allow-net">Allowed Outbound Domains (comma-separated, empty = deny all)</label>
               <input
+                id="gp-ocap-allow-net"
+                name="allow_net"
                 className="gp-input gp-mono"
                 placeholder="api.akismet.com, api.stripe.com"
                 value={policyNetText}
@@ -621,19 +701,24 @@ export function PluginsView({
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
               <div>
-                <label className="gp-label">CPU Fuel Limit (instructions)</label>
+                <label className="gp-label" htmlFor="gp-ocap-fuel-limit">CPU Fuel Limit (instructions)</label>
                 <input
+                  id="gp-ocap-fuel-limit"
+                  name="fuel_limit"
                   type="number"
                   className="gp-input gp-mono"
                   min={1000000}
-                  step={10000000}
+                  max={5000000000}
+                  step={1000000}
                   value={policyDraft.fuel_limit}
                   onChange={(e) => setPolicyDraft({ ...policyDraft, fuel_limit: Number(e.target.value) || 200000000 })}
                 />
               </div>
               <div>
-                <label className="gp-label">Memory Cap (MB)</label>
+                <label className="gp-label" htmlFor="gp-ocap-memory-mb">Memory Cap (MB)</label>
                 <input
+                  id="gp-ocap-memory-mb"
+                  name="memory_mb"
                   type="number"
                   className="gp-input gp-mono"
                   min={64}

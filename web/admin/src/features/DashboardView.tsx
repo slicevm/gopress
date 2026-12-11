@@ -6,6 +6,7 @@ import { Badge } from '../design-system/primitives/Badge';
 import { Button } from '../design-system/primitives/Button';
 import { Card } from '../design-system/primitives/Card';
 import type { NavSection } from '../design-system/patterns/AppShell';
+import { formatDurationUs } from '../utils/format';
 
 export function DashboardView({
   boot,
@@ -23,6 +24,8 @@ export function DashboardView({
   const [saving, setSaving] = useState(false);
   const [purging, setPurging] = useState(false);
   const [traces, setTraces] = useState<TraceItem[]>([]);
+  const [showAllShortcodes, setShowAllShortcodes] = useState(false);
+  const [showAllNamespaces, setShowAllNamespaces] = useState(false);
 
   useEffect(() => {
     api.getTraces().then(setTraces).catch(() => {});
@@ -139,8 +142,10 @@ export function DashboardView({
         >
           <form onSubmit={saveQuickDraft} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div>
-              <label className="gp-label">Post Title</label>
+              <label className="gp-label" htmlFor="gp-quick-draft-title">Post Title</label>
               <input
+                id="gp-quick-draft-title"
+                name="title"
                 className="gp-input"
                 placeholder="What's on your mind?"
                 value={title}
@@ -148,8 +153,10 @@ export function DashboardView({
               />
             </div>
             <div>
-              <label className="gp-label">Content</label>
+              <label className="gp-label" htmlFor="gp-quick-draft-body">Content</label>
               <textarea
+                id="gp-quick-draft-body"
+                name="content"
                 className="gp-textarea"
                 placeholder="Write a quick note or idea..."
                 value={body}
@@ -176,7 +183,7 @@ export function DashboardView({
                 <Cpu size={12} /> Last Isolate Latency
               </div>
               <div className="gp-mono" style={{ fontSize: 18, fontWeight: 700, marginTop: 4 }}>
-                {lastUs ? `${lastUs} µs` : 'Warm'}
+                {lastUs ? formatDurationUs(lastUs) : 'Warm'}
               </div>
             </div>
             <div style={{ padding: 12, borderRadius: 8, background: 'var(--gp-surface-subtle)', border: '1px solid var(--gp-border)' }}>
@@ -189,21 +196,67 @@ export function DashboardView({
             </div>
           </div>
 
-          <div style={{ fontSize: 12.5, display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ color: 'var(--gp-text-muted)' }}>Dynamic Shortcodes</span>
+          <div style={{ fontSize: 12.5, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+              <span style={{ color: 'var(--gp-text-muted)', whiteSpace: 'nowrap', paddingTop: 2 }}>
+                Dynamic Shortcodes <strong style={{ color: 'var(--gp-text)' }}>({boot.shortcodes.length})</strong>
+              </span>
               <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                {boot.shortcodes.map((sc) => (
+                {(showAllShortcodes ? boot.shortcodes : boot.shortcodes.slice(0, 4)).map((sc) => (
                   <Badge key={sc} tone="purple">[{sc}]</Badge>
                 ))}
+                {boot.shortcodes.length > 4 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllShortcodes((v) => !v)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      padding: '2px 8px',
+                      borderRadius: 9999,
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      lineHeight: 1.4,
+                      cursor: 'pointer',
+                      background: 'var(--gp-surface-subtle)',
+                      color: 'var(--gp-text-secondary)',
+                      border: '1px solid var(--gp-border-strong)',
+                    }}
+                  >
+                    {showAllShortcodes ? 'Show less' : `+${boot.shortcodes.length - 4} more`}
+                  </button>
+                )}
               </div>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ color: 'var(--gp-text-muted)' }}>REST Namespaces</span>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+              <span style={{ color: 'var(--gp-text-muted)', whiteSpace: 'nowrap', paddingTop: 2 }}>
+                REST Namespaces <strong style={{ color: 'var(--gp-text)' }}>({boot.rest_namespaces.length})</strong>
+              </span>
               <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                {boot.rest_namespaces.map((ns) => (
+                {(showAllNamespaces ? boot.rest_namespaces : boot.rest_namespaces.slice(0, 4)).map((ns) => (
                   <Badge key={ns} tone="info">{ns}</Badge>
                 ))}
+                {boot.rest_namespaces.length > 4 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllNamespaces((v) => !v)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      padding: '2px 8px',
+                      borderRadius: 9999,
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      lineHeight: 1.4,
+                      cursor: 'pointer',
+                      background: 'var(--gp-surface-subtle)',
+                      color: 'var(--gp-text-secondary)',
+                      border: '1px solid var(--gp-border-strong)',
+                    }}
+                  >
+                    {showAllNamespaces ? 'Show less' : `+${boot.rest_namespaces.length - 4} more`}
+                  </button>
+                )}
               </div>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>

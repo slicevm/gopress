@@ -220,10 +220,13 @@ export function installSettingsAndMetaAPI(ctx: PhpContext, bridge: HostBridge, s
     }
   });
 
-  ctx.defineFn("get_submit_button", (text = "", type = "primary large", name = "submit", wrap = true, otherAttrs: any = null) => {
+  ctx.defineFn("get_submit_button", (text = "", type: any = "primary large", name = "submit", wrap = true, otherAttrs: any = null) => {
     const label = phpStr(text) || "Save Changes";
-    const classes = phpStr(type)
-      .split(/\s+/)
+    const rawType = deref(type);
+    const typeTokens = rawType instanceof PhpArray
+      ? rawType.values().flatMap((v) => phpStr(v).split(/\s+/))
+      : phpStr(rawType).split(/\s+/);
+    const classes = typeTokens
       .filter(Boolean)
       .map((c) => (c === "primary" || c === "secondary" || c === "delete" ? `button-${c}` : c));
     if (!classes.includes("button")) classes.unshift("button");

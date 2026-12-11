@@ -23,6 +23,8 @@ export function Card({
         borderRadius: 'var(--gp-radius-md)',
         boxShadow: 'var(--gp-shadow-xs)',
         overflow: 'hidden',
+        display: 'flex',
+        flexDirection: 'column',
         ...style,
       }}
     >
@@ -52,7 +54,7 @@ export function Card({
           {actions}
         </header>
       )}
-      <div style={{ padding }}>{children}</div>
+      <div style={{ padding, flex: 1 }}>{children}</div>
     </section>
   );
 }

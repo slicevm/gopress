@@ -48,6 +48,7 @@ export interface AdminMenuGroup {
 export interface CustomPostTypeSummary {
   name: string;
   label: string;
+  singular_name?: string;
   public: boolean;
   show_ui: boolean;
   show_in_menu: boolean;
@@ -168,6 +169,7 @@ export interface ThemeItem {
   name: string;
   parent: string;
   active: boolean;
+  screenshot?: string;
 }
 
 export interface PluginItem {
@@ -228,6 +230,8 @@ export interface UserRow {
   display_name: string;
   user_email: string;
   user_registered: string;
+  role?: string;
+  roles?: string[];
 }
 
 export interface SettingsData {

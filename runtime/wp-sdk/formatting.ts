@@ -32,13 +32,13 @@ import {
   wpSanitizeTextField,
   wpStripAllTags,
 } from "./kses.ts";
-import { RequestState, WP_Error, escHtml } from "./types.ts";
+import { RequestState, WP_Error, escHtml, escHtmlDouble } from "./types.ts";
 
 export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state: RequestState): void {
   // Escaping & Sanitization
   ctx.defineFn("esc_html", escHtml);
   ctx.defineFn("esc_attr", escHtml);
-  ctx.defineFn("esc_textarea", escHtml);
+  ctx.defineFn("esc_textarea", escHtmlDouble);
   const resolveProtocols = (protos?: any): readonly string[] => {
     if (protos instanceof PhpArray) return protos.values().map(phpStr);
     if (Array.isArray(protos)) return protos.map(phpStr);
@@ -135,22 +135,25 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
     return `${b}/${p.replace(/^\/+/, "")}`;
   });
   ctx.defineFn("add_query_arg", (...args: any[]) => {
-    const params: Record<string, string> = {};
+    const params: Array<[string, any]> = [];
     const defaultUri = phpStr(ctx.getGlobal("_SERVER")?.get?.("REQUEST_URI") || "/");
     let baseUrl = "";
     if (args[0] instanceof PhpArray || (args[0] && typeof args[0] === "object")) {
       const arr = PhpArray.from(args[0]);
-      for (const [k, v] of arr.entries()) params[String(k)] = phpStr(v);
+      for (const [k, v] of arr.entries()) params.push([String(k), deref(v)]);
       baseUrl = args[1] !== undefined ? phpStr(args[1]) : defaultUri;
     } else {
-      params[phpStr(args[0])] = phpStr(args[1]);
+      params.push([phpStr(args[0]), deref(args[1])]);
       baseUrl = args[2] !== undefined ? phpStr(args[2]) : defaultUri;
     }
     try {
       const u = new URL(baseUrl, bridge.cfg.homeUrl);
-      for (const [k, v] of Object.entries(params)) {
-        if (v === "" || v === "false") u.searchParams.delete(k);
-        else u.searchParams.set(k, v);
+      for (const [k, rawVal] of params) {
+        if (rawVal === false || rawVal === null || rawVal === undefined) {
+          u.searchParams.delete(k);
+        } else {
+          u.searchParams.set(k, phpStr(rawVal));
+        }
       }
       return baseUrl.startsWith("http") ? u.toString() : u.pathname + u.search + u.hash;
     } catch {
@@ -249,6 +252,49 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
     return ctx.callFn("gmdate", [f, Math.floor(d.getTime() / 1000)]);
   });
   ctx.defineFn("wp_date", (fmt: string, ts?: any) => ctx.callFn("gmdate", ts !== undefined ? [fmt, ts] : [fmt]));
+  ctx.defineFn("date_i18n", (fmt: string, ts: any = false, _gmt: any = false) => {
+    const f = phpStr(fmt) || "F j, Y";
+    if (ts === false || ts === null || ts === undefined || ts === "") {
+      return phpStr(ctx.callFn("gmdate", [f]));
+    }
+    const n = Number(ts);
+    return phpStr(ctx.callFn("gmdate", Number.isFinite(n) ? [f, Math.trunc(n)] : [f]));
+  });
+  ctx.defineFn("get_post_datetime", (post?: any, field = "date", source = "local") => {
+    const p = ctx.callFn("get_post", [post ?? state.currentPost]);
+    if (!p) return false;
+    const f = phpStr(field) === "modified" ? "post_modified" : "post_date";
+    const key = phpStr(source) === "gmt" ? `${f}_gmt` : f;
+    const raw = phpStr((p as any)[key] || (p as any)[f] || "");
+    if (!raw || raw.startsWith("0000-00-00")) return false;
+    const DtCls = ctx.getClass("DateTimeImmutable", false) || ctx.getClass("DateTime", false);
+    if (DtCls) {
+      try {
+        return new DtCls(raw);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  });
+  ctx.defineFn("wp_max_upload_size", () => {
+    const limit = 64 * 1024 * 1024; // 64 MB default
+    return Number(ctx.callFn("apply_filters", ["upload_size_limit", limit, limit, limit])) || limit;
+  });
+  ctx.defineFn("size_format", (bytes: any, decimals = 0) => {
+    const b = Number(bytes);
+    if (!Number.isFinite(b) || b < 0) return false;
+    const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+    const dec = Math.max(0, Math.floor(Number(decimals) || 0));
+    let val = b;
+    let idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    const formatted = idx === 0 ? String(Math.round(val)) : val.toFixed(dec);
+    return `${formatted} ${units[idx]}`;
+  });
   ctx.defineFn("current_time", (type: string, gmt = 0) => {
     const t = phpStr(type);
     if (t === "timestamp" || t === "U") return Math.floor(Date.now() / 1000);
@@ -360,7 +406,25 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   });
   ctx.defineFn("wp_parse_args", (args: any, defaults: any = new PhpArray()) => {
     const out = PhpArray.from(deref(defaults)).clone();
-    const incoming = PhpArray.from(deref(args));
+    const raw = deref(args);
+    if (raw === null || raw === undefined || raw === "" || raw === false) {
+      return out;
+    }
+    if (typeof raw === "string") {
+      // WordPress Core parses query-string arguments via wp_parse_str()
+      const parsed = new PhpArray();
+      const qs = raw.startsWith("?") ? raw.slice(1) : raw;
+      for (const part of qs.split("&")) {
+        if (!part) continue;
+        const eq = part.indexOf("=");
+        const k = decodeURIComponent((eq >= 0 ? part.slice(0, eq) : part).replace(/\+/g, " "));
+        const v = eq >= 0 ? decodeURIComponent(part.slice(eq + 1).replace(/\+/g, " ")) : "";
+        if (k) parsed.set(k, v);
+      }
+      for (const [k, v] of parsed.entries()) out.set(k, v);
+      return out;
+    }
+    const incoming = PhpArray.from(raw);
     for (const [k, v] of incoming.entries()) out.set(k, v);
     return out;
   });

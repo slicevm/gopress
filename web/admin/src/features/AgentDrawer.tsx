@@ -163,7 +163,7 @@ export function AgentDrawer({
           gap: 8,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
           <div
             style={{
               width: 30,
@@ -174,18 +174,31 @@ export function AgentDrawer({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
+              flexShrink: 0,
             }}
           >
             <Bot size={16} />
           </div>
-          <div>
+          <div style={{ minWidth: 0 }}>
             <div style={{ fontWeight: 700, fontSize: 13.5 }}>GoPress AI Agent</div>
-            <div style={{ fontSize: 11, color: 'var(--gp-text-muted)' }}>{meta.scope}</div>
+            <div
+              title={meta.scope}
+              style={{
+                fontSize: 11,
+                color: 'var(--gp-text-muted)',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {meta.scope}
+            </div>
           </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           <button
             onClick={() => setSubTab(subTab === 'chat' ? 'audit' : 'chat')}
+            aria-label="Toggle AI Agent Audit Log"
             title="View Redacted Agent Audit Log"
             style={{
               height: 28,
@@ -206,6 +219,7 @@ export function AgentDrawer({
           </button>
           <button
             onClick={onClose}
+            aria-label="Close AI Agent pane"
             style={{
               width: 28,
               height: 28,
@@ -429,13 +443,21 @@ export function AgentDrawer({
               style={{ display: 'flex', gap: 8 }}
             >
               <input
+                aria-label="Ask GoPress AI Agent"
+                name="agent_prompt"
                 className="gp-input"
                 placeholder={meta.placeholder}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 disabled={sending}
               />
-              <Button variant="primary" type="submit" disabled={sending || !input.trim()} icon={<Send size={14} />} />
+              <Button
+                variant="primary"
+                type="submit"
+                aria-label="Send message to AI Agent"
+                disabled={sending || !input.trim()}
+                icon={<Send size={14} />}
+              />
             </form>
           </div>
         </>

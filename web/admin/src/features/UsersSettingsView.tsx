@@ -1,4 +1,4 @@
-import { Bot, KeyRound, Save, ShieldCheck, Users } from 'lucide-react';
+import { Bot, KeyRound, Lock, Save, ShieldCheck, Users } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import type { SettingsData, UserRow } from '../api/types';
@@ -34,24 +34,35 @@ export function UsersView({
               <th>ID</th>
               <th>Username</th>
               <th>Display Name</th>
+              <th>Role</th>
               <th>Email</th>
               <th>Registered</th>
             </tr>
           </thead>
           <tbody>
-            {users.map((u) => (
-              <tr key={u.ID}>
-                <td className="gp-mono">#{u.ID}</td>
-                <td>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
-                    <Users size={13} color="var(--gp-primary)" /> {u.user_login}
-                  </span>
-                </td>
-                <td>{u.display_name}</td>
-                <td>{u.user_email}</td>
-                <td style={{ color: 'var(--gp-text-muted)', fontSize: 12.5 }}>{u.user_registered}</td>
-              </tr>
-            ))}
+            {users.map((u) => {
+              const roleLabel = (u.role || u.roles?.[0] || 'subscriber')
+                .replace(/_/g, ' ')
+                .replace(/\b\w/g, (c) => c.toUpperCase());
+              return (
+                <tr key={u.ID}>
+                  <td className="gp-mono">#{u.ID}</td>
+                  <td>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+                      <Users size={13} color="var(--gp-primary)" /> {u.user_login}
+                    </span>
+                  </td>
+                  <td>{u.display_name}</td>
+                  <td>
+                    <Badge tone={roleLabel.toLowerCase() === 'administrator' ? 'purple' : 'neutral'}>
+                      {roleLabel}
+                    </Badge>
+                  </td>
+                  <td>{u.user_email}</td>
+                  <td style={{ color: 'var(--gp-text-muted)', fontSize: 12.5 }}>{u.user_registered}</td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -117,19 +128,23 @@ export function SettingsView({
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: 18 }}>
-        <Card title="General WordPress Settings" subtitle="Synced live with wp_options and Oracle">
+        <Card title="General WordPress Settings" subtitle="Synced live with WordPress wp_options">
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div>
-              <label className="gp-label">Site Title (blogname)</label>
+              <label className="gp-label" htmlFor="gp-set-blogname">Site Title (blogname)</label>
               <input
+                id="gp-set-blogname"
+                name="blogname"
                 className="gp-input"
                 value={settings.blogname}
                 onChange={(e) => setSettings({ ...settings, blogname: e.target.value })}
               />
             </div>
             <div>
-              <label className="gp-label">Tagline (blogdescription)</label>
+              <label className="gp-label" htmlFor="gp-set-blogdesc">Tagline (blogdescription)</label>
               <input
+                id="gp-set-blogdesc"
+                name="blogdescription"
                 className="gp-input"
                 value={settings.blogdescription}
                 onChange={(e) => setSettings({ ...settings, blogdescription: e.target.value })}
@@ -137,16 +152,32 @@ export function SettingsView({
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
               <div>
-                <label className="gp-label">Posts Per Page</label>
+                <label className="gp-label" htmlFor="gp-set-ppp">Posts Per Page</label>
                 <input
+                  id="gp-set-ppp"
+                  name="posts_per_page"
                   className="gp-input"
                   value={settings.posts_per_page}
                   onChange={(e) => setSettings({ ...settings, posts_per_page: e.target.value })}
                 />
               </div>
               <div>
-                <label className="gp-label">Permalink Structure</label>
-                <input className="gp-input gp-mono" value={settings.permalink_structure} disabled />
+                <label className="gp-label" htmlFor="gp-set-permalink" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <Lock size={11} /> Permalink Structure (Read-only)
+                </label>
+                <input
+                  id="gp-set-permalink"
+                  name="permalink_structure"
+                  className="gp-input gp-mono"
+                  value={settings.permalink_structure}
+                  disabled
+                  style={{
+                    background: 'var(--gp-surface-subtle)',
+                    color: 'var(--gp-text-muted)',
+                    cursor: 'not-allowed',
+                    opacity: 0.85,
+                  }}
+                />
               </div>
             </div>
           </div>
@@ -163,8 +194,10 @@ export function SettingsView({
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div>
-              <label className="gp-label">API Base URL</label>
+              <label className="gp-label" htmlFor="gp-set-ai-url">API Base URL</label>
               <input
+                id="gp-set-ai-url"
+                name="ai_base_url"
                 className="gp-input gp-mono"
                 value={settings.ai_base_url}
                 onChange={(e) => setSettings({ ...settings, ai_base_url: e.target.value })}
@@ -192,8 +225,10 @@ export function SettingsView({
             </div>
 
             <div>
-              <label className="gp-label">Model ID</label>
+              <label className="gp-label" htmlFor="gp-set-ai-model">Model ID</label>
               <input
+                id="gp-set-ai-model"
+                name="ai_model"
                 className="gp-input gp-mono"
                 value={settings.ai_model}
                 onChange={(e) => setSettings({ ...settings, ai_model: e.target.value })}
@@ -202,13 +237,16 @@ export function SettingsView({
             </div>
 
             <div>
-              <label className="gp-label">
+              <label className="gp-label" htmlFor="gp-set-ai-key">
                 <KeyRound size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
                 API Key {settings.ai_api_key_set ? '(leave blank to keep existing key)' : '(or set OPENAI_API_KEY env)'}
               </label>
               <input
+                id="gp-set-ai-key"
+                name="ai_api_key"
                 className="gp-input gp-mono"
                 type="password"
+                autoComplete="new-password"
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
                 placeholder="sk-or-v1-... or sk-..."

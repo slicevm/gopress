@@ -26,8 +26,10 @@ export function compilePcre(pattern: string, forceGlobal = false): { re: RegExp;
 }
 
 function compilePcreUncached(pattern: string, forceGlobal: boolean): { re: RegExp; flags: string } {
+  const emptyRe = forceGlobal ? /(?!)/g : /(?!)/;
+  const emptyFlags = forceGlobal ? "g" : "";
   if (!pattern || pattern.length < 2) {
-    return { re: /(?!)/, flags: "" };
+    return { re: emptyRe, flags: emptyFlags };
   }
   const delim = pattern[0];
   const closeMap: Record<string, string> = { "(": ")", "[": "]", "{": "}", "<": ">" };
@@ -78,7 +80,7 @@ function compilePcreUncached(pattern: string, forceGlobal: boolean): { re: RegEx
     try {
       return { re: new RegExp(body, jsFlags.replace("u", "")), flags: jsFlags.replace("u", "") };
     } catch {
-      return { re: /(?!)/, flags: "" };
+      return { re: emptyRe, flags: emptyFlags };
     }
   }
 }
@@ -127,8 +129,9 @@ export function buildPcreStdlib(callCallable: (cb: any, args: any[]) => any): Re
     },
     preg_match_all: (pat, subject, matchesRef?) => {
       const { re } = compilePcre(phpStr(pat), true);
+      const safeRe = re.global ? re : new RegExp(re.source, re.flags + "g");
       const str = phpStr(subject);
-      const all = Array.from(str.matchAll(re));
+      const all = Array.from(str.matchAll(safeRe));
       if (isRef(matchesRef)) {
         const out = new PhpArray();
         const groupCount = all.length > 0 ? all[0].length : 1;

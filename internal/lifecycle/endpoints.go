@@ -195,6 +195,23 @@ func (e *Engine) serveStaticAsset(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// General plugin asset fallback: when a plugin seeded a `<plugin>-<asset>` attachment in wp_posts
+	// (e.g. from an imported DB) whose file wasn't synced into uploads yet, check plugins/<plugin>/assets/images/<asset>.
+	if strings.HasPrefix(rel, "wp-content/uploads/") {
+		base := filepath.Base(rel)
+		if dash := strings.IndexByte(base, '-'); dash > 0 && dash < len(base)-1 {
+			plugSlug := base[:dash]
+			imgName := base[dash+1:]
+			for _, root := range roots {
+				if abs, err := security.SafeJoin(root, filepath.Join("plugins", plugSlug, "assets", "images", imgName)); err == nil {
+					if st, err := os.Stat(abs); err == nil && !st.IsDir() {
+						http.ServeFile(w, r, abs)
+						return
+					}
+				}
+			}
+		}
+	}
 	http.NotFound(w, r)
 }
 

@@ -295,7 +295,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (targetCtx.classes.size !== snap.bootClassNames.size) {
       for (const [clsKey, cls] of targetCtx.classes.entries()) {
         if (snap.bootClassNames.has(clsKey)) continue;
-        const initStatics: Array<[string, any, string]> | undefined = cls?.__gp_init_statics;
+        const initStatics: Array<[string, any, string]> | undefined = Object.prototype.hasOwnProperty.call(cls, "__gp_init_statics")
+          ? cls.__gp_init_statics
+          : undefined;
         if (!Array.isArray(initStatics)) continue;
         for (let i = 0; i < initStatics.length; i++) {
           const [k, orig, kind] = initStatics[i];
@@ -1304,14 +1306,55 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             let menu: any = null;
             let hookSuffix = `toplevel_page_${slug}`;
 
+            const expandAssets = <T extends { handle: string; deps?: string[]; inFooter?: boolean }>(
+              enqueued: T[],
+              registered: Map<string, T>,
+            ): T[] => {
+              const out: T[] = [];
+              const seen = new Set<string>();
+              const visiting = new Set<string>();
+              const forceHead = new Set<string>();
+              // First pass: if any head script depends on a handle, mark that handle & its deps as head-required
+              const markHead = (h: string) => {
+                if (forceHead.has(h)) return;
+                forceHead.add(h);
+                const reg = registered.get(h);
+                if (reg?.deps) {
+                  for (const d of reg.deps) markHead(d);
+                }
+              };
+              for (const item of enqueued) {
+                if (!item.inFooter) markHead(item.handle);
+              }
+              const visit = (item: T) => {
+                if (seen.has(item.handle) || visiting.has(item.handle)) return;
+                visiting.add(item.handle);
+                for (const dep of item.deps ?? []) {
+                  const regDep = registered.get(dep);
+                  if (regDep) visit(regDep);
+                }
+                visiting.delete(item.handle);
+                seen.add(item.handle);
+                if ("inFooter" in item && forceHead.has(item.handle) && item.inFooter) {
+                  out.push({ ...item, inFooter: false });
+                } else {
+                  out.push(item);
+                }
+              };
+              for (const item of enqueued) visit(item);
+              return out;
+            };
+
             const serializeAdminResult = () => {
               const inlineStylesObj: Record<string, string[]> = {};
               for (const [k, v] of aBridge.inlineStyles.entries()) inlineStylesObj[k] = v;
               const inlineScriptsObj: Record<string, { before: string[]; after: string[] }> = {};
               for (const [k, v] of aBridge.inlineScripts.entries()) inlineScriptsObj[k] = v;
+              const resolvedStyles = expandAssets(aBridge.enqueuedStyles, aBridge.registeredStyles);
+              const resolvedScripts = expandAssets(aBridge.enqueuedScripts, aBridge.registeredScripts);
               return {
                 ok: true,
-                found: Boolean(menu && menu.cb),
+                found: Boolean(menu && (menu.cb || (aBridge.hooks.get(hookSuffix)?.length ?? 0) > 0)),
                 title: menu?.title || menu?.menuTitle || slug,
                 menu_title: menu?.menuTitle || slug,
                 capability: menu?.capability || "manage_options",
@@ -1320,8 +1363,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
                 notices_html: noticesHtml,
                 head_html: headHtml,
                 footer_html: footerHtml,
-                styles: aBridge.enqueuedStyles,
-                scripts: aBridge.enqueuedScripts,
+                styles: resolvedStyles,
+                scripts: resolvedScripts,
                 inline_styles: inlineStylesObj,
                 inline_scripts: inlineScriptsObj,
                 localized: aBridge.localizedScripts,
@@ -1338,15 +1381,26 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
                 aCtx.callFn("do_action", ["wp_loaded"]);
               }
               aCtx.callFn("do_action", ["admin_menu"]);
-              // Prefer an entry with a callback matching the requested slug
-              menu =
-                aBridge.adminMenus.find((m) => m.slug === slug && Boolean(m.cb)) ||
-                aBridge.adminMenus.find((m) => m.slug === slug) ||
+              // Match exact slug, query-carrying slug (e.g. `wc-admin&path=/extensions`), or base slug prefix
+              const reqPath = phpStr(payload.get?.path ?? "");
+              const slugWithPath = reqPath ? `${slug}&path=${reqPath}` : "";
+              const findMenu = (pred: (m: any) => boolean) =>
+                aBridge.adminMenus.find((m) => pred(m) && Boolean(m.cb)) ||
+                aBridge.adminMenus.find((m) => pred(m)) ||
                 null;
-              if (!menu || !menu.cb) {
+              menu =
+                (slugWithPath ? findMenu((m) => m.slug === slugWithPath) : null) ||
+                findMenu((m) => m.slug === slug) ||
+                findMenu((m) => m.slug.startsWith(`${slug}&`)) ||
+                null;
+              if (!menu) {
                 return jsonResponse(serializeAdminResult());
               }
               hookSuffix = menu.hookSuffix || `toplevel_page_${slug}`;
+              const hasHookCbs = (aBridge.hooks.get(hookSuffix)?.length ?? 0) > 0;
+              if (!menu.cb && !hasHookCbs) {
+                return jsonResponse(serializeAdminResult());
+              }
               aCtx.setGlobal("hook_suffix", hookSuffix);
               aCtx.setGlobal("title", menu.title || menu.menuTitle || slug);
               aCtx.setGlobal("parent_file", menu.parentSlug || menu.slug);
@@ -1375,7 +1429,12 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
               aCtx.callFn("do_action", ["all_admin_notices"]);
               noticesHtml = aCtx.flushRootOutput();
 
-              aCtx.callCallable(menu.cb, []);
+              if (menu.cb) {
+                aCtx.callCallable(menu.cb, []);
+              }
+              if ((aBridge.hooks.get(hookSuffix)?.length ?? 0) > 0) {
+                aCtx.callFn("do_action", [hookSuffix]);
+              }
               bodyHtml = aCtx.flushRootOutput();
 
               aCtx.callFn("do_action", ["admin_footer", ""]);

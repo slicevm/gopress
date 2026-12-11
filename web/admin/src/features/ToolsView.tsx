@@ -48,53 +48,61 @@ export function ToolsView({
         </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 14 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 14, alignItems: 'stretch' }}>
         <Card
           title="Import WordPress Site"
           subtitle="Migrate themes, plugins, media, and serialized DB tables into GoPress SliceVM sandboxes"
         >
-          <p style={{ margin: '0 0 12px', color: 'var(--gp-text-secondary)', fontSize: 13 }}>
-            Connect via SFTP/FTP + MariaDB or use the AI Site Importer mode to inventory, rewrite URLs safely, and compile plugins into <code>.cas</code> bundles.
-          </p>
-          <Button variant="primary" size="sm" icon={<Download size={14} />} onClick={onLaunchImporter}>
-            Open Site Importer
-          </Button>
+          <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+            <p style={{ margin: '0 0 16px', color: 'var(--gp-text-secondary)', fontSize: 13, flex: 1 }}>
+              Connect via SFTP/FTP + MariaDB or use the AI Site Importer mode to inventory, rewrite URLs safely, and compile plugins into <code>.cas</code> bundles.
+            </p>
+            <div>
+              <Button variant="primary" size="sm" icon={<Download size={14} />} onClick={onLaunchImporter}>
+                Open Site Importer
+              </Button>
+            </div>
+          </div>
         </Card>
 
         <Card
           title="Edge & Object Cache Control"
           subtitle="Flush two-tier RAM / Valkey full-page cache and WordPress object cache"
         >
-          <p style={{ margin: '0 0 12px', color: 'var(--gp-text-secondary)', fontSize: 13 }}>
-            Instantly invalidate cached anonymous pages and stale transients across GoPress Core and Valkey.
-          </p>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Trash2 size={14} />}
-            disabled={purging}
-            onClick={handlePurgeCache}
-          >
-            {purging ? 'Purging...' : 'Purge All Caches'}
-          </Button>
+          <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+            <p style={{ margin: '0 0 16px', color: 'var(--gp-text-secondary)', fontSize: 13, flex: 1 }}>
+              Instantly invalidate cached anonymous pages and stale transients across GoPress Core and Valkey.
+            </p>
+            <div>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Trash2 size={14} />}
+                disabled={purging}
+                onClick={handlePurgeCache}
+              >
+                {purging ? 'Purging...' : 'Purge All Caches'}
+              </Button>
+            </div>
+          </div>
         </Card>
 
         <Card
           title="Parity Showcase & Telemetry"
           subtitle="Live side-by-side GoPress vs PHP WordPress inspector & request traces"
         >
-          <p style={{ margin: '0 0 12px', color: 'var(--gp-text-secondary)', fontSize: 13 }}>
-            Inspect SQL traces, hook firing order, and SliceVM isolate timings in real time.
-          </p>
-          <a
-            href="/_gopress/"
-            target="_blank"
-            rel="noreferrer"
-            className="gp-btn gp-btn-secondary gp-btn-sm"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, textDecoration: 'none' }}
-          >
-            <ExternalLink size={13} /> Open Inspector
-          </a>
+          <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+            <p style={{ margin: '0 0 16px', color: 'var(--gp-text-secondary)', fontSize: 13, flex: 1 }}>
+              Inspect SQL traces, hook firing order, and SliceVM isolate timings in real time.
+            </p>
+            <div>
+              <a href="/_gopress/" target="_blank" rel="noreferrer" style={{ textDecoration: 'none' }}>
+                <Button variant="secondary" size="sm" icon={<ExternalLink size={13} />}>
+                  Open Inspector
+                </Button>
+              </a>
+            </div>
+          </div>
         </Card>
       </div>
 

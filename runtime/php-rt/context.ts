@@ -719,6 +719,9 @@ export class PhpContext {
       for (const k of this.modules.keys()) {
         if (k.startsWith(prefix)) return true;
       }
+      for (const k of this.vfsPaths.values()) {
+        if (k.startsWith(prefix)) return true;
+      }
       for (const k of this.vfsFiles.keys()) {
         if (k.startsWith(prefix)) return true;
       }
@@ -975,7 +978,8 @@ export class PhpContext {
   }
 
   defineClass(name: string, cls: any): void {
-    if (typeof cls === "function" && !cls.__gp_init_statics) {
+    // Use own-property check so subclasses do not inherit parent's __gp_init_statics snapshot!
+    if (typeof cls === "function" && !Object.prototype.hasOwnProperty.call(cls, "__gp_init_statics")) {
       const skip = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref", "__gp_tracked", "__gp_init_statics"]);
       const initList: Array<[string, any, string]> = [];
       for (const k of Object.getOwnPropertyNames(cls)) {

@@ -1,15 +1,18 @@
-import { ExternalLink, Kanban, List, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
+import { ExternalLink, FileText, Kanban, List, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import type { PostItem, RevisionItem } from '../api/types';
 import { KanbanBoard } from '../design-system/patterns/KanbanBoard';
 import { Badge } from '../design-system/primitives/Badge';
 import { Button } from '../design-system/primitives/Button';
+import { singularizeLabel } from '../utils/format';
 import { PostEditorDrawer } from './PostEditorDrawer';
 
 export function ContentView({
   postType,
   postTypeLabel,
+  postTypeSingularLabel,
+  postTypePublic = true,
   onToast,
   onRefreshBoot,
   onAskEditorAI,
@@ -17,6 +20,8 @@ export function ContentView({
 }: {
   postType: string;
   postTypeLabel?: string;
+  postTypeSingularLabel?: string;
+  postTypePublic?: boolean;
   onToast: (tone: 'success' | 'error', text: string) => void;
   onRefreshBoot: () => void;
   onAskEditorAI: (post: PostItem) => void;
@@ -82,7 +87,7 @@ export function ContentView({
     try {
       if (isNew) {
         const created = await api.createPost(editing);
-        onToast('success', `${postType === 'page' ? 'Page' : 'Post'} created`);
+        onToast('success', `${singularLabel} created`);
         setEditing(created);
         setIsNew(false);
         onActivePostChange(created);
@@ -129,7 +134,12 @@ export function ContentView({
   }
 
   const label = postTypeLabel || (postType === 'page' ? 'Pages' : postType === 'post' ? 'Posts' : postType);
-  const singularLabel = postType === 'page' ? 'Page' : postType === 'post' ? 'Post' : label;
+  const singularLabel =
+    postType === 'page'
+      ? 'Page'
+      : postType === 'post'
+        ? 'Post'
+        : singularizeLabel(label, postTypeSingularLabel);
 
   return (
     <div>
@@ -166,23 +176,25 @@ export function ContentView({
         style={{
           display: 'flex',
           alignItems: 'center',
-          justifyContent: 'space-between',
+          justifyContent: viewMode === 'table' ? 'space-between' : 'flex-end',
           gap: 12,
           marginBottom: 16,
           flexWrap: 'wrap',
         }}
       >
-        <div className="gp-seg">
-          {['any', 'publish', 'draft', 'pending'].map((st) => (
-            <button
-              key={st}
-              className={`gp-seg-btn ${statusFilter === st ? 'active' : ''}`}
-              onClick={() => setStatusFilter(st)}
-            >
-              {st === 'any' ? 'All' : st.charAt(0).toUpperCase() + st.slice(1)}
-            </button>
-          ))}
-        </div>
+        {viewMode === 'table' && (
+          <div className="gp-seg">
+            {['any', 'publish', 'draft', 'pending'].map((st) => (
+              <button
+                key={st}
+                className={`gp-seg-btn ${statusFilter === st ? 'active' : ''}`}
+                onClick={() => setStatusFilter(st)}
+              >
+                {st === 'any' ? 'All' : st.charAt(0).toUpperCase() + st.slice(1)}
+              </button>
+            ))}
+          </div>
+        )}
 
         <form
           onSubmit={(e) => {
@@ -197,6 +209,8 @@ export function ContentView({
               style={{ position: 'absolute', left: 10, top: 10, color: 'var(--gp-text-muted)' }}
             />
             <input
+              aria-label={`Search ${label.toLowerCase()}`}
+              name="search"
               className="gp-input"
               style={{ paddingLeft: 30 }}
               placeholder={`Search ${label.toLowerCase()}...`}
@@ -216,6 +230,45 @@ export function ContentView({
         </div>
       ) : viewMode === 'board' ? (
         <KanbanBoard posts={posts} onSelect={openExisting} onMoveStatus={handleMoveStatus} />
+      ) : posts.length === 0 ? (
+        <div
+          style={{
+            background: 'var(--gp-surface)',
+            border: '1px solid var(--gp-border)',
+            borderRadius: 'var(--gp-radius-md)',
+            padding: '44px 24px',
+            textAlign: 'center',
+            boxShadow: 'var(--gp-shadow-xs)',
+          }}
+        >
+          <div
+            style={{
+              width: 44,
+              height: 44,
+              borderRadius: 12,
+              background: 'var(--gp-surface-subtle)',
+              border: '1px solid var(--gp-border)',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              marginBottom: 12,
+              color: 'var(--gp-text-muted)',
+            }}
+          >
+            <FileText size={20} />
+          </div>
+          <div style={{ fontWeight: 650, fontSize: 15, color: 'var(--gp-text)' }}>
+            No {label.toLowerCase()} found yet
+          </div>
+          <div style={{ fontSize: 13, color: 'var(--gp-text-muted)', marginTop: 4, marginBottom: 16 }}>
+            {search.trim()
+              ? `No entries matched "${search.trim()}". Try clearing your search filter.`
+              : `Create your first ${singularLabel.toLowerCase()} to populate this WordPress post type (${postType}).`}
+          </div>
+          <Button variant="primary" size="sm" icon={<Plus size={14} />} onClick={openNew}>
+            New {singularLabel}
+          </Button>
+        </div>
       ) : (
         <div className="gp-table-wrap">
           <table className="gp-table">
@@ -233,9 +286,11 @@ export function ContentView({
                 <tr key={p.id} style={{ cursor: 'pointer' }} onClick={() => openExisting(p)}>
                   <td>
                     <div style={{ fontWeight: 600 }}>{p.title || '(Untitled)'}</div>
-                    <div className="gp-mono" style={{ fontSize: 11.5, color: 'var(--gp-text-muted)' }}>
-                      {p.url}
-                    </div>
+                    {postTypePublic && (
+                      <div className="gp-mono" style={{ fontSize: 11.5, color: 'var(--gp-text-muted)' }}>
+                        {p.url}
+                      </div>
+                    )}
                   </td>
                   <td>
                     <Badge tone={p.status === 'publish' ? 'success' : p.status === 'pending' ? 'info' : 'warning'}>
@@ -255,12 +310,20 @@ export function ContentView({
                   <td style={{ fontSize: 12.5, color: 'var(--gp-text-muted)' }}>{p.date?.slice(0, 10)}</td>
                   <td style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
                     <div style={{ display: 'inline-flex', gap: 6 }}>
-                      <a href={p.url} target="_blank" rel="noreferrer">
-                        <Button size="sm" variant="ghost" icon={<ExternalLink size={13} />}>
-                          View
-                        </Button>
-                      </a>
-                      <Button size="sm" variant="ghost" icon={<Trash2 size={13} />} onClick={() => handleTrash(p)} />
+                      {postTypePublic && (
+                        <a href={p.url} target="_blank" rel="noreferrer">
+                          <Button size="sm" variant="ghost" icon={<ExternalLink size={13} />}>
+                            {p.status === 'publish' ? 'View' : 'Preview'}
+                          </Button>
+                        </a>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Move ${p.title || singularLabel} to trash`}
+                        icon={<Trash2 size={13} />}
+                        onClick={() => handleTrash(p)}
+                      />
                     </div>
                   </td>
                 </tr>
@@ -274,6 +337,7 @@ export function ContentView({
         editing={editing}
         isNew={isNew}
         postType={postType}
+        singularLabel={singularLabel}
         revisions={revisions}
         saving={saving}
         onChange={setEditing}

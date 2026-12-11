@@ -1,11 +1,18 @@
-import { ArrowRight, Clock, Sparkles } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Clock, Sparkles } from 'lucide-react';
 import type { PostItem } from '../../api/types';
 import { Badge } from '../primitives/Badge';
 
-const COLUMNS: { key: string; label: string; tone: 'warning' | 'info' | 'success'; nextStatus?: string; nextLabel?: string }[] = [
-  { key: 'draft', label: 'Drafts', tone: 'warning', nextStatus: 'pending', nextLabel: 'Move to Review' },
-  { key: 'pending', label: 'Pending Review', tone: 'info', nextStatus: 'publish', nextLabel: 'Publish' },
-  { key: 'publish', label: 'Published', tone: 'success', nextStatus: 'draft', nextLabel: 'Unpublish' },
+const COLUMNS: {
+  key: string;
+  label: string;
+  tone: 'warning' | 'info' | 'success';
+  nextStatus?: string;
+  nextLabel?: string;
+  direction?: 'left' | 'right';
+}[] = [
+  { key: 'draft', label: 'Drafts', tone: 'warning', nextStatus: 'pending', nextLabel: 'Move to Review', direction: 'right' },
+  { key: 'pending', label: 'Pending Review', tone: 'info', nextStatus: 'publish', nextLabel: 'Publish', direction: 'right' },
+  { key: 'publish', label: 'Published', tone: 'success', nextStatus: 'draft', nextLabel: 'Unpublish', direction: 'left' },
 ];
 
 export function KanbanBoard({
@@ -154,7 +161,15 @@ export function KanbanBoard({
                             cursor: 'pointer',
                           }}
                         >
-                          {col.nextLabel} <ArrowRight size={11} />
+                          {col.direction === 'left' ? (
+                            <>
+                              <ArrowLeft size={11} /> {col.nextLabel}
+                            </>
+                          ) : (
+                            <>
+                              {col.nextLabel} <ArrowRight size={11} />
+                            </>
+                          )}
                         </button>
                       )}
                     </div>

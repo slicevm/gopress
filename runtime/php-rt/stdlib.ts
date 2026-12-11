@@ -287,6 +287,16 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
     ctype_xdigit: (s) => /^[0-9A-Fa-f]+$/.test(phpStr(s)),
     json_last_error: () => 0,
     json_last_error_msg: () => "No error",
+    uniqid: (prefix = "", moreEntropy = false) => {
+      const now = Date.now();
+      const sec = Math.floor(now / 1000).toString(16).padStart(8, "0");
+      const usec = Math.floor(((now % 1000) * 1000 + Math.random() * 999) % 1000000).toString(16).padStart(5, "0");
+      let id = phpStr(prefix) + sec + usec;
+      if (phpBool(moreEntropy)) {
+        id += "." + Math.floor(Math.random() * 100000000).toString().padStart(8, "0");
+      }
+      return id;
+    },
   };
 }
 

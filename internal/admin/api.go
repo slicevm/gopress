@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -137,27 +138,8 @@ func (a *API) handleBootstrap(ctx context.Context, req *rest.Request) (*rest.Res
 		}
 	}
 
-	// Extract plain text quote from Hello Dolly notice if present (strip <style> blocks first)
-	dollyQuote := ""
-	if idx := strings.Index(noticesHTML, "dolly"); idx >= 0 {
-		cleaned := noticesHTML
-		for {
-			s := strings.Index(strings.ToLower(cleaned), "<style")
-			if s < 0 {
-				break
-			}
-			e := strings.Index(strings.ToLower(cleaned[s:]), "</style>")
-			if e < 0 {
-				break
-			}
-			cleaned = cleaned[:s] + cleaned[s+e+len("</style>"):]
-		}
-		stripped := strings.TrimSpace(content.StripTags(cleaned))
-		if colon := strings.Index(stripped, ":"); colon >= 0 && strings.Contains(strings.ToLower(stripped[:colon]), "hello dolly") {
-			stripped = strings.TrimSpace(stripped[colon+1:])
-		}
-		dollyQuote = stripped
-	}
+	// Extract ONLY the <p id="dolly">...</p> lyric element so unrelated admin notices never bleed into the top bar pill.
+	dollyQuote := extractDollyQuote(noticesHTML)
 
 	nonce := a.engine.Auth.CreateNonce("wp_rest", req.User.ID, "", time.Now())
 	countsMap := map[string]int{
@@ -236,9 +218,21 @@ func (a *API) handleCreatePost(ctx context.Context, req *rest.Request) (*rest.Re
 	if title == "" {
 		title = "Untitled"
 	}
-	pt := fmt.Sprint(req.Body["post_type"])
-	if pt != "page" {
+	pt := strings.TrimSpace(fmt.Sprint(req.Body["post_type"]))
+	if pt == "" || pt == "<nil>" {
 		pt = "post"
+	}
+	if pt != "post" && pt != "page" {
+		allowed := false
+		for _, def := range a.engine.Repo.PostTypes() {
+			if def.Name == pt {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			pt = "post"
+		}
 	}
 	status := safePostStatus(fmt.Sprint(req.Body["status"]))
 	slug := content.SanitizeTitle(fmt.Sprint(req.Body["slug"]))
@@ -380,16 +374,32 @@ func (a *API) handleListMedia(ctx context.Context, _ *rest.Request) (*rest.Respo
 	return &rest.Response{Status: 200, Data: items}, nil
 }
 
+func findThemeScreenshotURL(contentDir, slug string) string {
+	dirs := []string{
+		filepath.Join(contentDir, "themes", slug),
+		filepath.Join(contentDir, "wordpress", "wp-content", "themes", slug),
+	}
+	for _, dir := range dirs {
+		for _, name := range []string{"screenshot.png", "screenshot.webp", "screenshot.jpg", "screenshot.jpeg"} {
+			if st, err := os.Stat(filepath.Join(dir, name)); err == nil && !st.IsDir() {
+				return "/wp-content/themes/" + slug + "/" + name
+			}
+		}
+	}
+	return ""
+}
+
 func (a *API) handleListThemes(_ context.Context, _ *rest.Request) (*rest.Response, error) {
 	activeSlug, _ := a.engine.ActiveTheme()
 	discovered := discoverThemes(a.engine.Cfg.ContentDir)
 	out := make([]map[string]any, 0, len(discovered))
 	for _, th := range discovered {
 		out = append(out, map[string]any{
-			"slug":   th.Slug,
-			"name":   th.Name,
-			"parent": th.Parent,
-			"active": th.Slug == activeSlug,
+			"slug":       th.Slug,
+			"name":       th.Name,
+			"parent":     th.Parent,
+			"active":     th.Slug == activeSlug,
+			"screenshot": findThemeScreenshotURL(a.engine.Cfg.ContentDir, th.Slug),
 		})
 	}
 	return &rest.Response{Status: 200, Data: out}, nil
@@ -460,6 +470,20 @@ func (a *API) handleListUsers(ctx context.Context, _ *rest.Request) (*rest.Respo
 	if err != nil {
 		return nil, err
 	}
+	for _, row := range rows {
+		uid, _ := strconv.ParseInt(fmt.Sprint(row["ID"]), 10, 64)
+		var roles []string
+		if uid > 0 {
+			if u, uErr := a.engine.Auth.GetUserByID(ctx, uid); uErr == nil && u != nil && len(u.Roles) > 0 {
+				roles = u.Roles
+			}
+		}
+		if len(roles) == 0 {
+			roles = []string{"subscriber"}
+		}
+		row["roles"] = roles
+		row["role"] = roles[0]
+	}
 	return &rest.Response{Status: 200, Data: rows}, nil
 }
 
@@ -528,6 +552,7 @@ type AdminMenuGroup struct {
 type CustomPostTypeSummary struct {
 	Name         string  `json:"name"`
 	Label        string  `json:"label"`
+	SingularName string  `json:"singular_name,omitempty"`
 	Public       bool    `json:"public"`
 	ShowUI       bool    `json:"show_ui"`
 	ShowInMenu   bool    `json:"show_in_menu"`
@@ -535,6 +560,22 @@ type CustomPostTypeSummary struct {
 	MenuIcon     string  `json:"menu_icon,omitempty"`
 	MenuPosition float64 `json:"menu_position,omitempty"`
 	Count        int     `json:"count"`
+}
+
+var dollyParagraphRe = regexp.MustCompile(`(?is)<p\b[^>]*\bid=["']dolly["'][^>]*>(.*?)</p>`)
+
+// extractDollyQuote isolates ONLY the #dolly paragraph from admin_notices HTML so other plugins'
+// banners or notices can never leak into the ambient top-bar lyric pill.
+func extractDollyQuote(noticesHTML string) string {
+	m := dollyParagraphRe.FindStringSubmatch(noticesHTML)
+	if len(m) < 2 {
+		return ""
+	}
+	stripped := strings.Join(strings.Fields(content.StripTags(m[1])), " ")
+	if colon := strings.Index(stripped, ":"); colon >= 0 && strings.Contains(strings.ToLower(stripped[:colon]), "hello dolly") {
+		stripped = strings.TrimSpace(stripped[colon+1:])
+	}
+	return stripped
 }
 
 var wpMenuBadgeRe = regexp.MustCompile(`(?is)<span[^>]*class="[^"]*(?:update-plugins|awaiting-mod|plugin-count|count-\d+)[^"]*"[^>]*>.*?</span>`)
@@ -572,7 +613,14 @@ func menuURLFor(item lifecycle.AdminMenuItem) string {
 	if strings.HasSuffix(item.ParentSlug, ".php") && !strings.Contains(item.ParentSlug, "?") {
 		parent = item.ParentSlug
 	}
-	return "/wp-admin/" + parent + "?page=" + item.Slug
+	// Preserve query-carrying slugs (e.g. `wc-admin&path=/extensions`) without double-encoding `&`
+	slugPart := item.Slug
+	if amp := strings.IndexByte(slugPart, '&'); amp >= 0 {
+		slugPart = url.QueryEscape(slugPart[:amp]) + slugPart[amp:]
+	} else {
+		slugPart = url.QueryEscape(slugPart)
+	}
+	return "/wp-admin/" + parent + "?page=" + slugPart
 }
 
 func navTargetIDForMenuSlug(slug string) string {
@@ -732,6 +780,7 @@ func (a *API) buildAdminMenusAndCPTs(
 		cpts = append(cpts, CustomPostTypeSummary{
 			Name:         def.Name,
 			Label:        label,
+			SingularName: def.SingularName,
 			Public:       def.Public,
 			ShowUI:       def.ShowUI,
 			ShowInMenu:   def.ShowInMenu,
@@ -1104,9 +1153,18 @@ func (a *API) handlePurgeCache(_ context.Context, _ *rest.Request) (*rest.Respon
 func (a *API) enrichPost(ctx context.Context, p query.Post) map[string]any {
 	sub, _ := a.engine.Repo.GetPostMeta(ctx, p.ID, "article_subtitle", true)
 	mins, _ := a.engine.Repo.GetPostMeta(ctx, p.ID, "reading_minutes", true)
-	url := "/" + p.PostName + "/"
+	urlStr := "/" + p.PostName + "/"
 	if p.PostType == "post" && len(p.PostDate) >= 7 {
-		url = fmt.Sprintf("/%s/%s/%s/", p.PostDate[0:4], p.PostDate[5:7], p.PostName)
+		urlStr = fmt.Sprintf("/%s/%s/%s/", p.PostDate[0:4], p.PostDate[5:7], p.PostName)
+	} else if p.PostType != "page" && p.PostType != "post" {
+		for _, def := range a.engine.Repo.PostTypes() {
+			if def.Name == p.PostType {
+				if def.RewriteSlug != "" {
+					urlStr = "/" + strings.Trim(def.RewriteSlug, "/") + "/" + p.PostName + "/"
+				}
+				break
+			}
+		}
 	}
 	return map[string]any{
 		"id":        p.ID,
@@ -1118,7 +1176,7 @@ func (a *API) enrichPost(ctx context.Context, p query.Post) map[string]any {
 		"post_type": p.PostType,
 		"date":      p.PostDate,
 		"modified":  p.PostModified,
-		"url":       url,
+		"url":       urlStr,
 		"meta": map[string]any{
 			"article_subtitle": cleanMetaStr(sub),
 			"reading_minutes":  cleanMetaStr(mins),

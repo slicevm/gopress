@@ -459,7 +459,9 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     const found = bridge.adminMenus.find((m) => m.slug === s);
     const base = found && found.parentSlug && found.parentSlug.endsWith(".php") ? found.parentSlug : "admin.php";
     const sep = base.includes("?") ? "&" : "?";
-    const url = `${bridge.cfg.siteUrl}/wp-admin/${base}${sep}page=${encodeURIComponent(s)}`;
+    const amp = s.indexOf("&");
+    const pageParam = amp >= 0 ? `${encodeURIComponent(s.slice(0, amp))}${s.slice(amp)}` : encodeURIComponent(s);
+    const url = `${bridge.cfg.siteUrl}/wp-admin/${base}${sep}page=${pageParam}`;
     if (phpBool(display)) ctx.echo(url);
     return url;
   });
@@ -773,19 +775,30 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
         const k = phpStr(key);
         if (hiddenArr.includes(k)) continue;
         if (k === "cb") {
-          ctx.echo(`<th scope="row" class="check-column">${phpStr(this._callOverride("column_cb", item))}</th>`);
+          // Open <th> BEFORE invoking column_cb so both return-based AND echo-based subclasses stay inside the cell!
+          ctx.echo(`<th scope="row" class="check-column">`);
+          const cbRet = this._callOverride("column_cb", item);
+          if (cbRet !== undefined && cbRet !== null && cbRet !== false && cbRet !== "") {
+            ctx.echo(phpStr(cbRet));
+          }
+          ctx.echo("</th>");
           continue;
         }
         const methodName = `column_${k}`;
-        let cell = "";
+        // Open <td> BEFORE invoking column callback so echo-based column_{name}() methods never foster-parent above <thead>!
+        ctx.echo(`<td class="${escHtml(k)} column-${escHtml(k)}">`);
+        let cell: any;
         if (typeof (this as any)[`__m_${methodName}`] === "function") {
-          cell = phpStr((this as any)[`__m_${methodName}`](item));
+          cell = (this as any)[`__m_${methodName}`](item);
         } else if (typeof (this as any)[methodName] === "function") {
-          cell = phpStr((this as any)[methodName](item));
+          cell = (this as any)[methodName](item);
         } else {
-          cell = phpStr(this._callOverride("column_default", item, k));
+          cell = this._callOverride("column_default", item, k);
         }
-        ctx.echo(`<td class="${escHtml(k)} column-${escHtml(k)}">${cell}</td>`);
+        if (cell !== undefined && cell !== null && cell !== false && cell !== "") {
+          ctx.echo(phpStr(cell));
+        }
+        ctx.echo("</td>");
       }
     }
     single_row(item: any): void {
@@ -838,4 +851,36 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     }
   }
   ctx.defineClass("WP_List_Table", WP_List_Table);
+
+  // WP_Importer base class & importer registry (wp-admin/includes/class-wp-importer.php + import.php)
+  class WP_Importer {
+    constructor() {}
+    __construct(): void {}
+    get_imported_posts(_importer_name: any, _bid: any): PhpArray { return new PhpArray(); }
+    count_imported_posts(_importer_name: any, _bid: any): number { return 0; }
+    set_blog(_blog_id: any): number { return 1; }
+    set_user(_user_id: any): number { return 1; }
+    get_page(_url: any, _response_code = 200): any { return false; }
+    min_whitespace(str: any): string { return phpStr(str).replace(/\s+/g, " ").trim(); }
+    table_exists(_table: any): boolean { return true; }
+    bump_request_timeout(_val: any): number { return 60; }
+    cmpr_strlen(a: any, b: any): number { return phpStr(b).length - phpStr(a).length; }
+    get_tag(str: any, tag: any): string {
+      const m = new RegExp(`<${phpStr(tag)}[^>]*>([\\s\\S]*?)<\\/${phpStr(tag)}>`, "i").exec(phpStr(str));
+      return m ? m[1].trim() : "";
+    }
+    is_user_over_quota(): boolean { return false; }
+    stop_the_insanity(): void {}
+  }
+  ctx.defineClass("WP_Importer", WP_Importer);
+  ctx.defineFn("register_importer", (id: any, name: any, description: any, callback: any) => {
+    let imps = ctx.getGlobal("wp_importers");
+    if (!(imps instanceof PhpArray)) {
+      imps = new PhpArray();
+      ctx.setGlobal("wp_importers", imps);
+    }
+    imps.set(phpStr(id), PhpArray.from([phpStr(name), phpStr(description), callback]));
+  });
+  ctx.defineFn("wp_import_handle_upload", () => new PhpArray([["error", "No file uploaded."]]));
+  ctx.defineFn("wp_import_cleanup", (_id: any) => true);
 }

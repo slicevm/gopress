@@ -71,6 +71,7 @@ export function App() {
     { id: 'comments', label: 'Comments & Akismet Moderation', group: 'Content', onSelect: () => setActiveNav('comments') },
     { id: 'themes', label: 'Themes & Child Themes', group: 'Extend', onSelect: () => setActiveNav('themes') },
     { id: 'plugins', label: 'Plugins & SliceVM X-Ray', group: 'Extend', onSelect: () => setActiveNav('plugins') },
+    { id: 'users', label: 'Users & WordPress Roles', group: 'System', keywords: 'rbac accounts roles', onSelect: () => setActiveNav('users') },
     { id: 'tools', label: 'Tools & WordPress Importer', group: 'System', onSelect: () => setActiveNav('tools') },
     { id: 'settings', label: 'Settings & OpenRouter / OpenAI Key', group: 'System', onSelect: () => setActiveNav('settings') },
     {
@@ -106,27 +107,32 @@ export function App() {
       group: 'Appearance',
       onSelect: () => setDarkMode((d) => !d),
     },
-    ...(boot?.admin_nav || []).flatMap((node) => {
-      const items: CommandAction[] = [];
-      if (node.kind !== 'core') {
-        items.push({
-          id: `nav-${node.slug}`,
-          label: node.module_name ? `${node.label} (${node.module_name})` : node.label,
-          group: node.kind === 'cpt' ? 'Custom Post Types' : 'Plugin Screens',
-          onSelect: () => setActiveNav(node.id as NavSection),
-        });
+    ...(() => {
+      const seenIds = new Set<string>();
+      const out: CommandAction[] = [];
+      for (const node of boot?.admin_nav || []) {
+        if (node.kind !== 'core' && !seenIds.has(node.id)) {
+          seenIds.add(node.id);
+          out.push({
+            id: `nav-${node.slug}`,
+            label: node.module_name ? `${node.label} (${node.module_name})` : node.label,
+            group: node.kind === 'cpt' ? 'Custom Post Types' : 'Plugin Screens',
+            onSelect: () => setActiveNav(node.id as NavSection),
+          });
+        }
+        for (const c of node.children || []) {
+          if (c.kind === 'core' || seenIds.has(c.id)) continue;
+          seenIds.add(c.id);
+          out.push({
+            id: `nav-${node.slug}-${c.slug}`,
+            label: `${node.label} › ${c.label}`,
+            group: c.kind === 'cpt' ? 'Custom Post Types' : 'Plugin Screens',
+            onSelect: () => setActiveNav(c.id as NavSection),
+          });
+        }
       }
-      for (const c of node.children || []) {
-        if (c.kind === 'core') continue;
-        items.push({
-          id: `nav-${node.slug}-${c.slug}`,
-          label: `${node.label} › ${c.label}`,
-          group: c.kind === 'cpt' ? 'Custom Post Types' : 'Plugin Screens',
-          onSelect: () => setActiveNav(c.id as NavSection),
-        });
-      }
-      return items;
-    }),
+      return out;
+    })(),
   ];
 
   if (error) {
@@ -188,31 +194,34 @@ export function App() {
             onRefreshBoot={loadBootstrap}
           />
         )}
-        {(activeNav === 'posts' || activeNav === 'pages' || activeNav.startsWith('cpt:')) && (
-          <ContentView
-            key={activeNav}
-            postType={
-              activeNav === 'pages'
-                ? 'page'
-                : activeNav === 'posts'
-                  ? 'post'
-                  : activeNav.slice(4)
-            }
-            postTypeLabel={
-              activeNav.startsWith('cpt:')
-                ? boot.custom_post_types?.find((c) => c.name === activeNav.slice(4))?.label
-                : undefined
-            }
-            onToast={pushToast}
-            onRefreshBoot={loadBootstrap}
-            onActivePostChange={setActivePost}
-            onAskEditorAI={(post) => {
-              setActivePost(post);
-              setAgentMode('editor');
-              setCopilotOpen(true);
-            }}
-          />
-        )}
+        {(activeNav === 'posts' || activeNav === 'pages' || activeNav.startsWith('cpt:')) && (() => {
+          const cptMeta = activeNav.startsWith('cpt:')
+            ? boot.custom_post_types?.find((c) => c.name === activeNav.slice(4))
+            : undefined;
+          return (
+            <ContentView
+              key={activeNav}
+              postType={
+                activeNav === 'pages'
+                  ? 'page'
+                  : activeNav === 'posts'
+                    ? 'post'
+                    : activeNav.slice(4)
+              }
+              postTypeLabel={cptMeta?.label}
+              postTypeSingularLabel={cptMeta?.singular_name}
+              postTypePublic={cptMeta ? cptMeta.public : true}
+              onToast={pushToast}
+              onRefreshBoot={loadBootstrap}
+              onActivePostChange={setActivePost}
+              onAskEditorAI={(post) => {
+                setActivePost(post);
+                setAgentMode('editor');
+                setCopilotOpen(true);
+              }}
+            />
+          );
+        })()}
         {activeNav === 'media' && <MediaView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
         {activeNav === 'comments' && <CommentsView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
         {activeNav === 'themes' && <AppearanceView onToast={pushToast} onRefreshBoot={loadBootstrap} />}

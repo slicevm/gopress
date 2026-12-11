@@ -9,6 +9,7 @@ export function PostEditorDrawer({
   editing,
   isNew,
   postType,
+  singularLabel,
   revisions,
   saving,
   onChange,
@@ -20,6 +21,7 @@ export function PostEditorDrawer({
   editing: PostItem | null;
   isNew: boolean;
   postType: string;
+  singularLabel?: string;
   revisions: RevisionItem[];
   saving: boolean;
   onChange: (next: PostItem) => void;
@@ -44,7 +46,7 @@ export function PostEditorDrawer({
   return (
     <Drawer
       open={Boolean(editing)}
-      title={isNew ? `New ${postType === 'page' ? 'Page' : 'Post'}` : editing?.title || 'Edit'}
+      title={isNew ? `New ${singularLabel || (postType === 'page' ? 'Page' : 'Post')}` : editing?.title || 'Edit'}
       subtitle={editing && !isNew ? `ID #${editing.id} · ${editing.url}` : 'Gutenberg Blocks + ACF Custom Fields'}
       width={680}
       onClose={onClose}
@@ -105,8 +107,10 @@ export function PostEditorDrawer({
             <>
               <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 12 }}>
                 <div>
-                  <label className="gp-label">Title</label>
+                  <label className="gp-label" htmlFor="gp-editor-title">Title</label>
                   <input
+                    id="gp-editor-title"
+                    name="title"
                     className="gp-input"
                     value={editing.title}
                     onChange={(e) => onChange({ ...editing, title: e.target.value })}
@@ -114,8 +118,10 @@ export function PostEditorDrawer({
                   />
                 </div>
                 <div>
-                  <label className="gp-label">Status</label>
+                  <label className="gp-label" htmlFor="gp-editor-status">Status</label>
                   <select
+                    id="gp-editor-status"
+                    name="status"
                     className="gp-select"
                     value={editing.status}
                     onChange={(e) => onChange({ ...editing, status: e.target.value })}
@@ -129,8 +135,10 @@ export function PostEditorDrawer({
               </div>
 
               <div>
-                <label className="gp-label">Permalink Slug</label>
+                <label className="gp-label" htmlFor="gp-editor-slug">Permalink Slug</label>
                 <input
+                  id="gp-editor-slug"
+                  name="slug"
                   className="gp-input gp-mono"
                   value={editing.slug}
                   onChange={(e) => onChange({ ...editing, slug: e.target.value })}
@@ -140,7 +148,7 @@ export function PostEditorDrawer({
 
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                  <label className="gp-label" style={{ marginBottom: 0 }}>
+                  <label className="gp-label" htmlFor="gp-editor-content" style={{ marginBottom: 0 }}>
                     Gutenberg Blocks / HTML
                   </label>
                   <div style={{ display: 'flex', gap: 6 }}>
@@ -151,8 +159,10 @@ export function PostEditorDrawer({
                   </div>
                 </div>
                 <textarea
+                  id="gp-editor-content"
+                  name="content"
                   className="gp-textarea gp-mono"
-                  style={{ minHeight: 270, fontSize: 12.5, lineHeight: 1.55 }}
+                  style={{ minHeight: 270, fontSize: 12.5, lineHeight: 1.55, fontVariantLigatures: 'none' }}
                   value={editing.content}
                   onChange={(e) => onChange({ ...editing, content: e.target.value })}
                 />
