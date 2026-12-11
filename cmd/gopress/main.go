@@ -18,6 +18,7 @@ import (
 	"github.com/gopress/gopress/internal/db"
 	"github.com/gopress/gopress/internal/lifecycle"
 	"github.com/gopress/gopress/internal/media"
+	"github.com/gopress/gopress/internal/observability"
 	gpruntime "github.com/gopress/gopress/internal/runtime"
 	"github.com/gopress/gopress/internal/security"
 	"github.com/gopress/gopress/internal/showcase"
@@ -114,6 +115,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	showcase.NewHandler(engine).Register(mux)
+	observability.NewHandler(engine, sandboxMgr).Register(mux)
 	mux.HandleFunc("/wp-cron.php", engine.Cron.ServeWPCron)
 	mux.HandleFunc("/wp-json/gopress/v1/media/upload", adminAPI.ServeMediaUpload)
 	mux.HandleFunc("/wp-json/gopress/v1/plugins/upload", sandboxCtrl.ServePluginZipUpload)

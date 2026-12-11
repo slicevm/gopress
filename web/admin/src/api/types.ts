@@ -280,6 +280,16 @@ export interface AgentChatResponse {
   approvals?: PendingApproval[];
 }
 
+export interface SecurityAuditEvent {
+  timestamp: string;
+  event_type: string;
+  plugin_slug: string;
+  capability: string;
+  target?: string;
+  action: string;
+  detail: string;
+}
+
 export interface AuditEntry {
   timestamp: string;
   user_login: string;

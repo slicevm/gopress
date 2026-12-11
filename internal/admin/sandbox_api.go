@@ -37,11 +37,14 @@ func NewSandboxController(api *API, mgr *gpruntime.SandboxManager, repoRoot, bun
 	}
 }
 
-// RegisterREST mounts /wp-json/gopress/v1/sandboxes* routes.
+// RegisterREST mounts /wp-json/gopress/v1/sandboxes* and /security/audit routes.
 func (s *SandboxController) RegisterREST(srv *rest.Server) {
 	_ = srv.RegisterRoute("gopress/v1", "/sandboxes", []string{"GET"}, s.api.requireAuth("activate_plugins", s.handleListSandboxes))
 	_ = srv.RegisterRoute("gopress/v1", "/sandboxes/source", []string{"GET"}, s.api.requireAuth("activate_plugins", s.handleReadModuleSource))
 	_ = srv.RegisterRoute("gopress/v1", "/sandboxes/toggle", []string{"POST"}, s.api.requireWrite("activate_plugins", s.handleLiveToggle))
+	_ = srv.RegisterRoute("gopress/v1", `/sandboxes/(?P<slug>[a-zA-Z0-9_-]+)/policy`, []string{"GET"}, s.api.requireAuth("manage_options", s.handleGetPolicy))
+	_ = srv.RegisterRoute("gopress/v1", `/sandboxes/(?P<slug>[a-zA-Z0-9_-]+)/policy`, []string{"PUT", "POST"}, s.api.requireWrite("manage_options", s.handleUpdatePolicy))
+	_ = srv.RegisterRoute("gopress/v1", "/security/audit", []string{"GET"}, s.api.requireAuth("manage_options", s.handleSecurityAudit))
 }
 
 func (s *SandboxController) handleListSandboxes(_ context.Context, _ *rest.Request) (*rest.Response, error) {
@@ -254,4 +257,108 @@ func (s *SandboxController) ServePluginZipUpload(w http.ResponseWriter, r *http.
 		"sandbox":     tel,
 		"duration_ms": time.Since(t0).Milliseconds(),
 	})
+}
+
+func (s *SandboxController) handleGetPolicy(_ context.Context, req *rest.Request) (*rest.Response, error) {
+	slug := strings.TrimSpace(req.Params["slug"])
+	modDir, err := security.SafeJoin(filepath.Join(s.bundleDir, "plugins"), slug)
+	if err != nil {
+		return &rest.Response{Status: 400, Data: map[string]any{"error": "invalid slug"}}, nil
+	}
+	man, err := gpruntime.LoadModuleManifest(modDir)
+	if err != nil {
+		return &rest.Response{Status: 404, Data: map[string]any{"error": "module manifest not found"}}, nil
+	}
+	return &rest.Response{Status: 200, Data: map[string]any{"slug": slug, "name": man.Name, "ocap": man.OCap}}, nil
+}
+
+func (s *SandboxController) handleUpdatePolicy(ctx context.Context, req *rest.Request) (*rest.Response, error) {
+	slug := strings.TrimSpace(req.Params["slug"])
+	modDir, err := security.SafeJoin(filepath.Join(s.bundleDir, "plugins"), slug)
+	if err != nil {
+		return &rest.Response{Status: 400, Data: map[string]any{"error": "invalid slug"}}, nil
+	}
+	man, err := gpruntime.LoadModuleManifest(modDir)
+	if err != nil {
+		return &rest.Response{Status: 404, Data: map[string]any{"error": "module manifest not found"}}, nil
+	}
+
+	next := man.OCap
+	if v, ok := req.Body["allow_db_write"].(bool); ok {
+		next.AllowDBWrite = v
+	}
+	if v, ok := req.Body["allow_mail"].(bool); ok {
+		next.AllowMail = v
+	}
+	if v, ok := req.Body["fuel_limit"].(float64); ok && v >= 1_000_000 && v <= 5_000_000_000 {
+		next.FuelLimit = uint64(v)
+	}
+	if v, ok := req.Body["memory_mb"].(float64); ok && v >= 64 && v <= 2048 {
+		next.MemoryMB = uint64(v)
+	}
+	if rawNet, ok := req.Body["allow_net"].([]any); ok {
+		cleanNet := make([]string, 0, len(rawNet))
+		for _, item := range rawNet {
+			host := strings.TrimSpace(fmt.Sprint(item))
+			if host != "" && !strings.ContainsAny(host, " \t\r\n/\\") {
+				cleanNet = append(cleanNet, host)
+			}
+		}
+		next.AllowNet = cleanNet
+	}
+	man.OCap = next
+
+	rawMan, err := json.MarshalIndent(man, "", "  ")
+	if err != nil {
+		return &rest.Response{Status: 500, Data: map[string]any{"error": err.Error()}}, nil
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "manifest.json"), rawMan, 0o644); err != nil {
+		return &rest.Response{Status: 500, Data: map[string]any{"error": "failed to save policy: " + err.Error()}}, nil
+	}
+
+	security.DefaultAudit().Record(security.AuditEvent{
+		EventType:  "policy_update",
+		PluginSlug: slug,
+		Capability: "ocap_policy",
+		Target:     fmt.Sprintf("db_write=%v mail=%v net=%v fuel=%d mem=%dMB", next.AllowDBWrite, next.AllowMail, next.AllowNet, next.FuelLimit, next.MemoryMB),
+		Action:     "updated",
+		Detail:     "Admin updated OCap sandbox capability policy",
+	})
+
+	// Hot-restart sandbox if currently active so new OCap policy applies immediately
+	var tel *gpruntime.SandboxTelemetry
+	if s.mgr != nil {
+		for _, sb := range s.mgr.ListSandboxes() {
+			if sb.Kind == "plugin" && sb.Slug == slug && sb.Active {
+				if t, err := s.mgr.HotSwapModule(ctx, modDir); err == nil {
+					tel = t
+				}
+				break
+			}
+		}
+	}
+
+	return &rest.Response{
+		Status: 200,
+		Data: map[string]any{
+			"ok":      true,
+			"slug":    slug,
+			"ocap":    next,
+			"sandbox": tel,
+		},
+	}, nil
+}
+
+func (s *SandboxController) handleSecurityAudit(_ context.Context, req *rest.Request) (*rest.Response, error) {
+	slug := strings.TrimSpace(req.Query["slug"])
+	evType := strings.TrimSpace(req.Query["type"])
+	events := security.DefaultAudit().List(slug, evType, 200)
+	counts := security.DefaultAudit().Counts()
+	return &rest.Response{
+		Status: 200,
+		Data: map[string]any{
+			"events": events,
+			"counts": counts,
+		},
+	}, nil
 }

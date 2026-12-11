@@ -1,0 +1,99 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gopress
+  labels:
+    app: gopress
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gopress
+  template:
+    metadata:
+      labels:
+        app: gopress
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8080"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: gopress
+          image: ghcr.io/gopress/gopress:latest
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: GOPRESS_ADDR
+              value: ":8080"
+            - name: GOPRESS_DB_DRIVER
+              value: "mysql"
+            - name: GOPRESS_DB_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: gopress-secrets
+                  key: db_dsn
+            - name: GOPRESS_CACHE_URL
+              value: "valkey://gopress-valkey:6379/0"
+            - name: GOPRESS_PAGE_CACHE_TTL
+              value: "60"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "768Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gopress
+spec:
+  selector:
+    app: gopress
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gopress
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gopress
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

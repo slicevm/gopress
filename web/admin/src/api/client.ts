@@ -9,11 +9,13 @@ import type {
   CommentItem,
   CustomPostTypeSummary,
   MediaItem,
+  ModuleOCap,
   ModuleSourceView,
   PluginItem,
   PostItem,
   RevisionItem,
   SandboxTelemetry,
+  SecurityAuditEvent,
   SettingsData,
   ThemeItem,
   TraceItem,
@@ -139,6 +141,21 @@ export const api = {
     const params = new URLSearchParams({ kind, slug });
     if (file) params.set('file', file);
     return apiFetch<ModuleSourceView>(`/sandboxes/source?${params.toString()}`);
+  },
+
+  updateSandboxPolicy(slug: string, ocap: ModuleOCap): Promise<{ ok: boolean; slug: string; ocap: ModuleOCap }> {
+    return apiFetch(`/sandboxes/${encodeURIComponent(slug)}/policy`, {
+      method: 'PUT',
+      body: JSON.stringify(ocap),
+    });
+  },
+
+  getSecurityAudit(slug = '', type = ''): Promise<{ events: SecurityAuditEvent[]; counts: Record<string, number> }> {
+    const params = new URLSearchParams();
+    if (slug) params.set('slug', slug);
+    if (type) params.set('type', type);
+    const qs = params.toString();
+    return apiFetch(`/security/audit${qs ? '?' + qs : ''}`);
   },
 
   uploadPluginZip(file: File): Promise<{ ok: boolean; duration_ms: number; manifest: { slug: string; name: string } }> {

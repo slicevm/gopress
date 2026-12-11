@@ -136,6 +136,14 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 
 	// Enforce per-module OCap Host RPC capability guards
 	if req.Op == "wp_mail" && !caller.Manifest.OCap.AllowMail {
+		security.DefaultAudit().Record(security.AuditEvent{
+			EventType:  "ocap_mail",
+			PluginSlug: caller.Manifest.Slug,
+			Capability: "allow_mail",
+			Target:     fmt.Sprint(req.Params["to"]),
+			Action:     "blocked",
+			Detail:     "module lacks allow_mail capability",
+		})
 		writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: "ocap denied: module lacks allow_mail capability"})
 		return
 	}
@@ -150,6 +158,14 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if isDBWrite && !caller.Manifest.OCap.AllowDBWrite {
+		security.DefaultAudit().Record(security.AuditEvent{
+			EventType:  "ocap_db_write",
+			PluginSlug: caller.Manifest.Slug,
+			Capability: "allow_db_write",
+			Target:     req.Op,
+			Action:     "blocked",
+			Detail:     "module lacks allow_db_write capability",
+		})
 		writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: "ocap denied: module lacks allow_db_write capability"})
 		return
 	}

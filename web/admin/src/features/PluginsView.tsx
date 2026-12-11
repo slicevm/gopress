@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { AdminMenuItem, ModuleSourceView, SandboxTelemetry } from '../api/types';
+import type { AdminMenuItem, ModuleOCap, ModuleSourceView, SandboxTelemetry, SecurityAuditEvent } from '../api/types';
 import { Badge } from '../design-system/primitives/Badge';
 import { Button } from '../design-system/primitives/Button';
 import { Card } from '../design-system/primitives/Card';
@@ -32,11 +32,60 @@ export function PluginsView({
 }) {
   const [sandboxes, setSandboxes] = useState<SandboxTelemetry[]>([]);
   const [report, setReport] = useState<Record<string, unknown> | null>(null);
-  const [tab, setTab] = useState<'sandboxes' | 'screen'>('sandboxes');
+  const [tab, setTab] = useState<'sandboxes' | 'screen' | 'audit'>('sandboxes');
   const [screenSlug, setScreenSlug] = useState('');
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const zipRef = useRef<HTMLInputElement>(null);
+
+  // Per-Plugin OCap Policy Editor Drawer
+  const [policyTarget, setPolicyTarget] = useState<SandboxTelemetry | null>(null);
+  const [policyDraft, setPolicyDraft] = useState<ModuleOCap | null>(null);
+  const [policyNetText, setPolicyNetText] = useState('');
+  const [savingPolicy, setSavingPolicy] = useState(false);
+
+  // Live Security Audit Log
+  const [auditEvents, setAuditEvents] = useState<SecurityAuditEvent[]>([]);
+  const [auditCounts, setAuditCounts] = useState<Record<string, number>>({});
+  const [loadingAudit, setLoadingAudit] = useState(false);
+
+  function openPolicyEditor(sb: SandboxTelemetry) {
+    setPolicyTarget(sb);
+    setPolicyDraft({ ...sb.ocap, allow_net: [...(sb.ocap.allow_net || [])] });
+    setPolicyNetText((sb.ocap.allow_net || []).join(', '));
+  }
+
+  async function savePolicy() {
+    if (!policyTarget || !policyDraft) return;
+    setSavingPolicy(true);
+    try {
+      const allowNet = policyNetText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await api.updateSandboxPolicy(policyTarget.slug, { ...policyDraft, allow_net: allowNet });
+      onToast('success', `Updated OCap policy & hot-reloaded ${policyTarget.name}`);
+      setPolicyTarget(null);
+      await load();
+    } catch (err) {
+      onToast('error', (err as Error).message);
+    } finally {
+      setSavingPolicy(false);
+    }
+  }
+
+  async function loadAudit() {
+    setLoadingAudit(true);
+    try {
+      const res = await api.getSecurityAudit();
+      setAuditEvents(res.events || []);
+      setAuditCounts(res.counts || {});
+    } catch (err) {
+      onToast('error', (err as Error).message);
+    } finally {
+      setLoadingAudit(false);
+    }
+  }
 
   const callableMenus = adminMenus.filter((m) => m.has_callback);
 
@@ -157,6 +206,15 @@ export function PluginsView({
               }}
             >
               <FileCode2 size={13} /> Plugin Screens
+            </button>
+            <button
+              className={`gp-seg-btn ${tab === 'audit' ? 'active' : ''}`}
+              onClick={() => {
+                setTab('audit');
+                loadAudit();
+              }}
+            >
+              <ShieldCheck size={13} /> Security Audit
             </button>
           </div>
         </div>
@@ -288,6 +346,14 @@ export function PluginsView({
                         <Button
                           size="sm"
                           variant="ghost"
+                          icon={<Lock size={13} />}
+                          onClick={() => openPolicyEditor(sb)}
+                        >
+                          OCap
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
                           icon={<Code2 size={13} />}
                           onClick={() => openSourceInspector(sb)}
                         >
@@ -347,6 +413,65 @@ export function PluginsView({
             </Card>
           )}
         </div>
+      ) : tab === 'audit' ? (
+        <Card
+          title="Zero-Trust OCap Security Audit Log"
+          subtitle="Real-time record of blocked capability denials, outbound network/SSRF blocks, and OCap policy changes"
+          actions={
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              {Object.entries(auditCounts).map(([k, v]) => (
+                <Badge key={k} tone="warning">
+                  {k}: {v}
+                </Badge>
+              ))}
+              <Button size="sm" variant="secondary" disabled={loadingAudit} onClick={loadAudit}>
+                {loadingAudit ? 'Refreshing...' : 'Refresh'}
+              </Button>
+            </div>
+          }
+        >
+          {auditEvents.length === 0 ? (
+            <div style={{ padding: 28, textAlign: 'center', color: 'var(--gp-text-muted)' }}>
+              No security enforcement events recorded yet. All sandboxes are operating within their declared OCap policies.
+            </div>
+          ) : (
+            <div className="gp-table-wrap">
+              <table className="gp-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Plugin</th>
+                    <th>Event</th>
+                    <th>Action</th>
+                    <th>Target / Detail</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {auditEvents.map((ev, idx) => (
+                    <tr key={`${ev.timestamp}-${idx}`}>
+                      <td className="gp-mono" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
+                        {new Date(ev.timestamp).toLocaleTimeString()}
+                      </td>
+                      <td className="gp-mono" style={{ fontSize: 12 }}>
+                        {ev.plugin_slug}
+                      </td>
+                      <td>
+                        <Badge tone={ev.action === 'blocked' ? 'danger' : 'info'}>{ev.event_type}</Badge>
+                      </td>
+                      <td>
+                        <strong>{ev.action}</strong>
+                      </td>
+                      <td style={{ fontSize: 12.5 }}>
+                        {ev.target && <code style={{ marginRight: 6 }}>{ev.target}</code>}
+                        <span style={{ color: 'var(--gp-text-muted)' }}>{ev.detail}</span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
       ) : (
         <Card
           title="Discovered Plugin Admin Screens"
@@ -446,6 +571,88 @@ export function PluginsView({
             >
               {sourceView.code || '// Empty module'}
             </pre>
+          </div>
+        )}
+      </Drawer>
+
+      {/* Per-Plugin OCap Capability Policy Editor Drawer */}
+      <Drawer
+        open={Boolean(policyTarget && policyDraft)}
+        title={policyTarget ? `OCap Policy · ${policyTarget.name}` : 'OCap Policy'}
+        subtitle="Least-privilege sandbox capabilities enforced by GoPress Core & SliceVM (hot-reloads sandbox on save)"
+        width={520}
+        onClose={() => setPolicyTarget(null)}
+      >
+        {policyTarget && policyDraft && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: 12, borderRadius: 8, border: '1px solid var(--gp-border)' }}>
+              <div>
+                <strong>Database Write Access (DB R/W)</strong>
+                <div style={{ fontSize: 12, color: 'var(--gp-text-muted)' }}>Allow INSERT / UPDATE / DELETE and option mutations</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={policyDraft.allow_db_write}
+                onChange={(e) => setPolicyDraft({ ...policyDraft, allow_db_write: e.target.checked })}
+              />
+            </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: 12, borderRadius: 8, border: '1px solid var(--gp-border)' }}>
+              <div>
+                <strong>Outbound Email (wp_mail)</strong>
+                <div style={{ fontSize: 12, color: 'var(--gp-text-muted)' }}>Allow plugin to dispatch SMTP/Mailpit messages</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={policyDraft.allow_mail}
+                onChange={(e) => setPolicyDraft({ ...policyDraft, allow_mail: e.target.checked })}
+              />
+            </label>
+
+            <div>
+              <label className="gp-label">Allowed Outbound Domains (comma-separated, empty = deny all)</label>
+              <input
+                className="gp-input gp-mono"
+                placeholder="api.akismet.com, api.stripe.com"
+                value={policyNetText}
+                onChange={(e) => setPolicyNetText(e.target.value)}
+              />
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+              <div>
+                <label className="gp-label">CPU Fuel Limit (instructions)</label>
+                <input
+                  type="number"
+                  className="gp-input gp-mono"
+                  min={1000000}
+                  step={10000000}
+                  value={policyDraft.fuel_limit}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, fuel_limit: Number(e.target.value) || 200000000 })}
+                />
+              </div>
+              <div>
+                <label className="gp-label">Memory Cap (MB)</label>
+                <input
+                  type="number"
+                  className="gp-input gp-mono"
+                  min={64}
+                  max={2048}
+                  step={64}
+                  value={policyDraft.memory_mb}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, memory_mb: Number(e.target.value) || 512 })}
+                />
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 8 }}>
+              <Button variant="secondary" onClick={() => setPolicyTarget(null)}>
+                Cancel
+              </Button>
+              <Button variant="primary" disabled={savingPolicy} onClick={savePolicy}>
+                {savingPolicy ? 'Saving & Hot-Reloading...' : 'Save OCap Policy'}
+              </Button>
+            </div>
           </div>
         )}
       </Drawer>
