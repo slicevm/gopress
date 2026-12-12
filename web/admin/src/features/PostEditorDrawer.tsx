@@ -4,12 +4,14 @@ import type { PostItem, RevisionItem } from '../api/types';
 import { Badge } from '../design-system/primitives/Badge';
 import { Button } from '../design-system/primitives/Button';
 import { Drawer } from '../design-system/primitives/Drawer';
+import { GutenbergBlockEditor } from './GutenbergBlockEditor';
 
 export function PostEditorDrawer({
   editing,
   isNew,
   postType,
   singularLabel,
+  shortcodes = [],
   revisions,
   saving,
   onChange,
@@ -22,6 +24,7 @@ export function PostEditorDrawer({
   isNew: boolean;
   postType: string;
   singularLabel?: string;
+  shortcodes?: string[];
   revisions: RevisionItem[];
   saving: boolean;
   onChange: (next: PostItem) => void;
@@ -31,17 +34,6 @@ export function PostEditorDrawer({
   onToast: (tone: 'success' | 'error', text: string) => void;
 }) {
   const [drawerTab, setDrawerTab] = useState<'editor' | 'acf' | 'revisions'>('editor');
-
-  function insertBlock(block: 'h2' | 'paragraph' | 'quote' | 'cf7') {
-    if (!editing) return;
-    const snippets = {
-      h2: '\n<!-- wp:heading -->\n<h2>Section Heading</h2>\n<!-- /wp:heading -->\n',
-      paragraph: '\n<!-- wp:paragraph -->\n<p>New paragraph block...</p>\n<!-- /wp:paragraph -->\n',
-      quote: '\n<!-- wp:quote -->\n<blockquote class="wp-block-quote"><p>Pull quote text...</p></blockquote>\n<!-- /wp:quote -->\n',
-      cf7: '\n<!-- wp:shortcode -->\n[contact-form-7 title="Contact form 1"]\n<!-- /wp:shortcode -->\n',
-    };
-    onChange({ ...editing, content: editing.content + snippets[block] });
-  }
 
   return (
     <Drawer
@@ -147,24 +139,14 @@ export function PostEditorDrawer({
               </div>
 
               <div>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                  <label className="gp-label" htmlFor="gp-editor-content" style={{ marginBottom: 0 }}>
-                    Gutenberg Blocks / HTML
-                  </label>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <Button size="sm" variant="secondary" onClick={() => insertBlock('h2')}>+ H2</Button>
-                    <Button size="sm" variant="secondary" onClick={() => insertBlock('paragraph')}>+ Paragraph</Button>
-                    <Button size="sm" variant="secondary" onClick={() => insertBlock('quote')}>+ Quote</Button>
-                    <Button size="sm" variant="secondary" onClick={() => insertBlock('cf7')}>+ CF7 Form</Button>
-                  </div>
-                </div>
-                <textarea
-                  id="gp-editor-content"
-                  name="content"
-                  className="gp-textarea gp-mono"
-                  style={{ minHeight: 270, fontSize: 12.5, lineHeight: 1.55, fontVariantLigatures: 'none' }}
+                <label className="gp-label" htmlFor="gp-editor-content" style={{ marginBottom: 6 }}>
+                  Gutenberg Block Canvas
+                </label>
+                <GutenbergBlockEditor
                   value={editing.content}
-                  onChange={(e) => onChange({ ...editing, content: e.target.value })}
+                  onChange={(nextContent) => onChange({ ...editing, content: nextContent })}
+                  shortcodes={shortcodes}
+                  minHeight={280}
                 />
               </div>
             </>

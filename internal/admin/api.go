@@ -58,6 +58,7 @@ func (a *API) RegisterREST(srv *rest.Server) {
 	_ = srv.RegisterRoute("gopress/v1", "/traces", []string{"GET"}, a.requireAuth("manage_options", a.handleTraces))
 	_ = srv.RegisterRoute("gopress/v1", "/transpiler-report", []string{"GET"}, a.requireAuth("manage_options", a.handleTranspilerReport))
 	_ = srv.RegisterRoute("gopress/v1", "/cache/purge", []string{"POST"}, a.requireWrite("manage_options", a.handlePurgeCache))
+	a.registerFSERoutes(srv)
 }
 
 // ServeMediaUpload handles multipart/form-data file uploads at POST /wp-json/gopress/v1/media/upload.

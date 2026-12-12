@@ -1,20 +1,24 @@
-import { CheckCircle2, Palette } from 'lucide-react';
+import { CheckCircle2, LayoutTemplate, Palette } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import type { ThemeItem } from '../api/types';
 import { Badge } from '../design-system/primitives/Badge';
 import { Button } from '../design-system/primitives/Button';
+import { SiteEditorView } from './SiteEditorView';
 
 export function AppearanceView({
+  shortcodes = [],
   onToast,
   onRefreshBoot,
 }: {
+  shortcodes?: string[];
   onToast: (tone: 'success' | 'error', text: string) => void;
   onRefreshBoot: () => void;
 }) {
   const [themes, setThemes] = useState<ThemeItem[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [missingShots, setMissingShots] = useState<Record<string, boolean>>({});
+  const [tab, setTab] = useState<'themes' | 'site-editor'>('themes');
 
   async function load() {
     try {
@@ -47,13 +51,34 @@ export function AppearanceView({
     <div>
       <div className="gp-page-header">
         <div>
-          <h1 className="gp-page-title">Themes</h1>
+          <h1 className="gp-page-title">{tab === 'themes' ? 'Themes' : 'Visual Site Editor (FSE)'}</h1>
           <p className="gp-page-subtitle">
-            Transpiled WordPress themes & child themes executed inside SliceVM isolates with full template hierarchy parity.
+            {tab === 'themes'
+              ? 'Transpiled WordPress themes & native Go FSE Block Themes with full template hierarchy parity.'
+              : 'Edit block templates, template parts, and theme.json Global Styles with live server-rendered preview.'}
           </p>
+        </div>
+        <div className="gp-seg">
+          <button
+            type="button"
+            className={`gp-seg-btn ${tab === 'themes' ? 'active' : ''}`}
+            onClick={() => setTab('themes')}
+          >
+            <Palette size={13} /> Themes
+          </button>
+          <button
+            type="button"
+            className={`gp-seg-btn ${tab === 'site-editor' ? 'active' : ''}`}
+            onClick={() => setTab('site-editor')}
+          >
+            <LayoutTemplate size={13} /> Site Editor (FSE)
+          </button>
         </div>
       </div>
 
+      {tab === 'site-editor' ? (
+        <SiteEditorView shortcodes={shortcodes} onToast={onToast} onRefreshBoot={onRefreshBoot} />
+      ) : (
       <div
         style={{
           display: 'grid',
@@ -133,6 +158,7 @@ export function AppearanceView({
             </div>
         ))}
       </div>
+      )}
     </div>
   );
 }

@@ -13,6 +13,7 @@ export function ContentView({
   postTypeLabel,
   postTypeSingularLabel,
   postTypePublic = true,
+  shortcodes = [],
   onToast,
   onRefreshBoot,
   onAskEditorAI,
@@ -22,6 +23,7 @@ export function ContentView({
   postTypeLabel?: string;
   postTypeSingularLabel?: string;
   postTypePublic?: boolean;
+  shortcodes?: string[];
   onToast: (tone: 'success' | 'error', text: string) => void;
   onRefreshBoot: () => void;
   onAskEditorAI: (post: PostItem) => void;
@@ -338,6 +340,7 @@ export function ContentView({
         isNew={isNew}
         postType={postType}
         singularLabel={singularLabel}
+        shortcodes={shortcodes}
         revisions={revisions}
         saving={saving}
         onChange={setEditing}

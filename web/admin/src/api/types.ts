@@ -172,6 +172,25 @@ export interface ThemeItem {
   screenshot?: string;
 }
 
+export interface FSETemplateItem {
+  slug: string;
+  title: string;
+  kind: 'wp_template' | 'wp_template_part' | string;
+  source: 'theme' | 'custom' | string;
+  has_override: boolean;
+  content: string;
+  theme_default?: string;
+}
+
+export interface FSEState {
+  active_theme: string;
+  is_block_theme: boolean;
+  templates: FSETemplateItem[];
+  parts: FSETemplateItem[];
+  theme_json?: Record<string, unknown>;
+  global_styles?: Record<string, unknown>;
+}
+
 export interface PluginItem {
   file: string;
   slug: string;

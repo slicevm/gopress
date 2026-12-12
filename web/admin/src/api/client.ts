@@ -8,6 +8,7 @@ import type {
   BootstrapData,
   CommentItem,
   CustomPostTypeSummary,
+  FSEState,
   MediaItem,
   ModuleOCap,
   ModuleSourceView,
@@ -224,5 +225,33 @@ export const api = {
 
   getAgentAudit(): Promise<AuditEntry[]> {
     return apiFetch<AuditEntry[]>('/agent/audit');
+  },
+
+  getFSEState(): Promise<FSEState> {
+    return apiFetch<FSEState>('/fse/state');
+  },
+
+  saveFSETemplate(payload: { slug: string; kind: string; title: string; content: string }): Promise<{ ok: boolean }> {
+    return apiFetch('/fse/template', { method: 'PUT', body: JSON.stringify(payload) });
+  },
+
+  resetFSETemplate(slug: string, kind: string): Promise<{ ok: boolean }> {
+    return apiFetch(`/fse/template?slug=${encodeURIComponent(slug)}&kind=${encodeURIComponent(kind)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  saveFSEGlobalStyles(globalStyles: Record<string, unknown>): Promise<{ ok: boolean }> {
+    return apiFetch('/fse/global-styles', {
+      method: 'PUT',
+      body: JSON.stringify({ global_styles: globalStyles }),
+    });
+  },
+
+  previewFSE(content: string, globalStyles?: Record<string, unknown>): Promise<{ html: string; global_css: string }> {
+    return apiFetch('/fse/preview', {
+      method: 'POST',
+      body: JSON.stringify({ content, global_styles: globalStyles }),
+    });
   },
 };

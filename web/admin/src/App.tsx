@@ -211,6 +211,7 @@ export function App() {
               postTypeLabel={cptMeta?.label}
               postTypeSingularLabel={cptMeta?.singular_name}
               postTypePublic={cptMeta ? cptMeta.public : true}
+              shortcodes={boot.shortcodes || []}
               onToast={pushToast}
               onRefreshBoot={loadBootstrap}
               onActivePostChange={setActivePost}
@@ -224,7 +225,9 @@ export function App() {
         })()}
         {activeNav === 'media' && <MediaView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
         {activeNav === 'comments' && <CommentsView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
-        {activeNav === 'themes' && <AppearanceView onToast={pushToast} onRefreshBoot={loadBootstrap} />}
+        {activeNav === 'themes' && (
+          <AppearanceView shortcodes={boot.shortcodes || []} onToast={pushToast} onRefreshBoot={loadBootstrap} />
+        )}
         {activeNav === 'plugins' && (
           <PluginsView
             adminMenus={boot.admin_menus || []}
