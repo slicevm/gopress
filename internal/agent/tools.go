@@ -64,6 +64,27 @@ func (o *Orchestrator) toolsForMode(mode Mode) []ToolDef {
 			fn("admin_update_setting", "Propose updating a WordPress general option like blogname or blogdescription (requires human approval).",
 				map[string]any{"name": map[string]any{"type": "string"}, "value": map[string]any{"type": "string"}}, []string{"name", "value"}),
 		}
+	case ModeDeveloper:
+		return []ToolDef{
+			fn("site_inspect_architecture", "Inspect live GoPress architecture: active/parent theme, active plugins, CPTs, shortcodes, REST namespaces, workspace repo map, and available GoPress engineering skills.", map[string]any{}, nil),
+			fn("site_read_skill", "Load a GoPress progressive-disclosure engineering skill playbook (e.g. gopress-plugin-authoring, gopress-fse-theming, gopress-woocommerce-ext, gopress-debugging).",
+				map[string]any{"name": map[string]any{"type": "string"}}, []string{"name"}),
+			fn("fs_list_tree", "List files and directories inside the jailed site workspace (plugins/ or themes/). Leave path empty for the full workspace repo map.",
+				map[string]any{"path": map[string]any{"type": "string"}, "max_depth": map[string]any{"type": "integer"}}, nil),
+			fn("fs_grep", "Search for a regex or literal string across site plugins/ or themes/ files (returns file, line number, and snippet).",
+				map[string]any{"pattern": map[string]any{"type": "string"}, "path": map[string]any{"type": "string"}}, []string{"pattern"}),
+			fn("fs_read_file", "Read numbered lines from a file inside plugins/ or themes/ (max 250 lines per call).",
+				map[string]any{"path": map[string]any{"type": "string"}, "start_line": map[string]any{"type": "integer"}, "end_line": map[string]any{"type": "integer"}}, []string{"path"}),
+			fn("fs_edit_file", "Propose an exact search/replace patch to an existing file in plugins/ or themes/ (gated behind HITL approval).",
+				map[string]any{"path": map[string]any{"type": "string"}, "target": map[string]any{"type": "string"}, "replacement": map[string]any{"type": "string"}}, []string{"path", "target", "replacement"}),
+			fn("fs_write_file", "Propose creating or overwriting a file in plugins/ or themes/ with OCap static safety checks (gated behind HITL approval).",
+				map[string]any{"path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}, []string{"path", "content"}),
+			fn("verify_transpile_and_pack", "Run GoPress PHP->ES2022 transpiler & SliceVM .cas packer on a plugin or theme to verify zero parse errors and bundle size.",
+				map[string]any{"kind": map[string]any{"type": "string", "enum": []string{"plugin", "theme"}}, "slug": map[string]any{"type": "string"}}, []string{"slug"}),
+			fn("verify_http_route", "Execute a live in-process HTTP GET against GoPress (e.g. '/', '/shop/', '/wp-json/wp/v2/posts') and inspect status, headers, and HTML preview.",
+				map[string]any{"path": map[string]any{"type": "string"}}, []string{"path"}),
+			fn("admin_transpiler_xray", "Read transpiler compatibility metrics (clean files, unsupported nodes, top API calls).", map[string]any{}, nil),
+		}
 	}
 	return nil
 }
@@ -189,6 +210,9 @@ func (o *Orchestrator) executeTool(ctx context.Context, user *auth.User, mode Mo
 		oldVal := o.engine.Options.GetString(ctx, optName, "")
 		ap := o.queueApproval(user, mode, name, fmt.Sprintf("Update Setting %q", optName), "Modifies wp_options in the WordPress database.", map[string]any{optName: oldVal}, map[string]any{optName: optVal}, args)
 		return ToolTrace{Tool: name, Status: "pending_approval", Summary: "Awaiting admin confirmation"}, ap, map[string]any{"pending_approval_id": ap.ID}
+
+	case "site_inspect_architecture", "site_read_skill", "fs_list_tree", "fs_read_file", "fs_grep", "fs_edit_file", "fs_write_file", "verify_transpile_and_pack", "verify_http_route":
+		return o.executeCodingTool(ctx, user, mode, name, args)
 	}
 	return ToolTrace{Tool: name, Status: "error", Summary: "Unknown tool"}, nil, map[string]any{"error": "unknown tool"}
 }
@@ -253,6 +277,9 @@ func (o *Orchestrator) executeApprovedMutation(ctx context.Context, user *auth.U
 		}
 		_ = user
 		return map[string]any{"post_id": id, "saved": true}, nil
+
+	case "fs_edit_file", "fs_write_file":
+		return o.executeApprovedCodingMutation(ap)
 	}
 	return nil, fmt.Errorf("unsupported approved mutation: %s", ap.Tool)
 }

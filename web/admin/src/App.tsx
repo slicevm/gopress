@@ -102,6 +102,15 @@ export function App() {
       },
     },
     {
+      id: 'ai-dev',
+      label: 'Launch AI Mode 4: Site Developer & Coding Harness',
+      group: 'AI Agent',
+      onSelect: () => {
+        setAgentMode('developer');
+        setCopilotOpen(true);
+      },
+    },
+    {
       id: 'dark',
       label: darkMode ? 'Switch to Light Workspace' : 'Switch to Full Dark Mode',
       group: 'Appearance',

@@ -305,7 +305,7 @@ export function AppShell({
         <div style={{ marginTop: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
           <button
             className={`gp-rail-btn ${copilotOpen ? 'active' : ''}`}
-            title="Toggle 3-Mode AI Copilot"
+            title="Toggle 4-Mode AI Copilot & Coding Harness"
             onClick={onToggleCopilot}
           >
             <Bot size={19} />
@@ -408,8 +408,8 @@ export function AppShell({
               <ShieldCheck size={12} /> Zero-Trust
             </Badge>
 
-            <div className="gp-seg" title="3-Mode Built-In AI Agent">
-              {(['importer', 'editor', 'admin'] as AgentMode[]).map((m) => (
+            <div className="gp-seg" title="4-Mode Built-In AI Agent & Coding Harness">
+              {(['importer', 'editor', 'admin', 'developer'] as AgentMode[]).map((m) => (
                 <button
                   key={m}
                   className={`gp-seg-btn ${copilotOpen && agentMode === m ? 'active' : ''}`}
@@ -418,7 +418,7 @@ export function AppShell({
                     if (!copilotOpen) onToggleCopilot();
                   }}
                 >
-                  {m === 'importer' ? 'Import AI' : m === 'editor' ? 'Editor AI' : 'Admin AI'}
+                  {m === 'importer' ? 'Import AI' : m === 'editor' ? 'Editor AI' : m === 'admin' ? 'Admin AI' : 'Dev AI'}
                 </button>
               ))}
             </div>

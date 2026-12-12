@@ -202,11 +202,20 @@ export const api = {
     return apiFetch<{ ok: boolean }>('/cache/purge', { method: 'POST', body: '{}' });
   },
 
-  agentChat(mode: AgentMode, message: string, context: Record<string, unknown> = {}): Promise<AgentChatResponse> {
+  agentChat(
+    mode: AgentMode,
+    message: string,
+    context: Record<string, unknown> = {},
+    sessionId?: string,
+  ): Promise<AgentChatResponse> {
     return apiFetch<AgentChatResponse>('/agent/chat', {
       method: 'POST',
-      body: JSON.stringify({ mode, message, context }),
+      body: JSON.stringify({ mode, message, context, session_id: sessionId || undefined }),
     });
+  },
+
+  resetAgentSession(sessionId: string): Promise<{ deleted: boolean; session_id: string }> {
+    return apiFetch(`/agent/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
   },
 
   agentApprove(approvalId: string, decision: 'approve' | 'reject'): Promise<{ status: string; summary?: string }> {

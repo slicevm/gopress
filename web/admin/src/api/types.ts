@@ -274,7 +274,7 @@ export interface TraceItem {
   [key: string]: unknown;
 }
 
-export type AgentMode = 'importer' | 'editor' | 'admin';
+export type AgentMode = 'importer' | 'editor' | 'admin' | 'developer';
 
 export interface ToolTrace {
   tool: string;
@@ -297,6 +297,7 @@ export interface PendingApproval {
 
 export interface AgentChatResponse {
   mode: AgentMode;
+  session_id?: string;
   reply: string;
   provider: string;
   tools_used?: ToolTrace[];

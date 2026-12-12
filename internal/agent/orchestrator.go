@@ -20,13 +20,14 @@ import (
 	"github.com/gopress/gopress/internal/security"
 )
 
-// Mode identifies one of the 3 strictly isolated GoPress AI Agent modes.
+// Mode identifies one of the 4 strictly isolated GoPress AI Agent modes.
 type Mode string
 
 const (
-	ModeImporter Mode = "importer"
-	ModeEditor   Mode = "editor"
-	ModeAdmin    Mode = "admin"
+	ModeImporter  Mode = "importer"
+	ModeEditor    Mode = "editor"
+	ModeAdmin     Mode = "admin"
+	ModeDeveloper Mode = "developer"
 )
 
 // ToolTrace records a single tool execution returned to the UI for transparency.
@@ -64,34 +65,48 @@ type AuditEntry struct {
 // ChatResult is returned by POST /wp-json/gopress/v1/agent/chat.
 type ChatResult struct {
 	Mode      Mode              `json:"mode"`
+	SessionID string            `json:"session_id,omitempty"`
 	Reply     string            `json:"reply"`
 	Provider  string            `json:"provider"`
 	ToolsUsed []ToolTrace       `json:"tools_used"`
 	Approvals []PendingApproval `json:"approvals,omitempty"`
 }
 
-// Orchestrator enforces mode-scoped RBAC, tool isolation, HITL approvals, and audit logging.
+// Orchestrator enforces mode-scoped RBAC, tool isolation, HITL approvals, multi-turn sessions, hooks, and audit logging.
 type Orchestrator struct {
 	engine           *lifecycle.Engine
 	mediaSvc         *media.Service
 	vault            *importer.Vault
+	sessions         *SessionStore
 	overrideProvider Provider // Used in tests to inject a deterministic mock LLM
 
 	mu          sync.RWMutex
+	hooks       []ToolHook
 	approvals   map[string]*PendingApproval
 	inventories map[string]*importer.SiteInventory
 	audit       []AuditEntry
 }
 
-// NewOrchestrator creates the 3-Mode AI Agent orchestrator.
+// NewOrchestrator creates the 4-Mode AI Agent orchestrator with stateful session compaction & MCP support.
 func NewOrchestrator(eng *lifecycle.Engine, mediaSvc *media.Service) *Orchestrator {
 	return &Orchestrator{
 		engine:      eng,
 		mediaSvc:    mediaSvc,
 		vault:       importer.NewVault(30 * time.Minute),
+		sessions:    NewSessionStore(28),
 		approvals:   make(map[string]*PendingApproval),
 		inventories: make(map[string]*importer.SiteInventory),
 	}
+}
+
+// AddHook registers a PreToolUse / PostToolUse hook executed around every tool invocation.
+func (o *Orchestrator) AddHook(h ToolHook) {
+	if h == nil {
+		return
+	}
+	o.mu.Lock()
+	o.hooks = append(o.hooks, h)
+	o.mu.Unlock()
 }
 
 // SetProvider overrides the LLM provider (used for deterministic unit & security tests).
@@ -99,12 +114,15 @@ func (o *Orchestrator) SetProvider(p Provider) {
 	o.overrideProvider = p
 }
 
-// RegisterREST mounts /wp-json/gopress/v1/agent/* endpoints on WP_REST_Server.
+// RegisterREST mounts /wp-json/gopress/v1/agent/* and /wp-json/gopress/v1/mcp endpoints on WP_REST_Server.
 func (o *Orchestrator) RegisterREST(srv *rest.Server) {
 	_ = srv.RegisterRoute("gopress/v1", "/agent/chat", []string{"POST"}, o.handleChatHTTP)
 	_ = srv.RegisterRoute("gopress/v1", "/agent/approve", []string{"POST"}, o.handleApproveHTTP)
 	_ = srv.RegisterRoute("gopress/v1", "/agent/import/session", []string{"POST"}, o.handleCreateImportSession)
 	_ = srv.RegisterRoute("gopress/v1", "/agent/audit", []string{"GET"}, o.handleAuditHTTP)
+	_ = srv.RegisterRoute("gopress/v1", "/agent/skills", []string{"GET"}, o.handleSkillsHTTP)
+	_ = srv.RegisterRoute("gopress/v1", "/agent/sessions/(?P<id>[a-zA-Z0-9_-]+)", []string{"DELETE"}, o.handleDeleteSessionHTTP)
+	_ = srv.RegisterRoute("gopress/v1", "/mcp", []string{"POST"}, o.handleMCPHTTP)
 }
 
 func (o *Orchestrator) requireModeAuth(req *rest.Request, mode Mode, verifyNonce bool) *rest.Response {
@@ -121,7 +139,7 @@ func (o *Orchestrator) requireModeAuth(req *rest.Request, mode Mode, verifyNonce
 		if !req.User.Can("edit_posts") {
 			return &rest.Response{Status: 403, Data: map[string]any{"error": "editor mode requires edit_posts capability"}}
 		}
-	case ModeAdmin, ModeImporter:
+	case ModeAdmin, ModeImporter, ModeDeveloper:
 		if !req.User.Can("manage_options") {
 			return &rest.Response{Status: 403, Data: map[string]any{"error": string(mode) + " mode requires manage_options capability"}}
 		}
@@ -176,6 +194,12 @@ func (o *Orchestrator) handleChatHTTP(ctx context.Context, req *rest.Request) (*
 		return &rest.Response{Status: 400, Data: map[string]any{"error": "message is required"}}, nil
 	}
 	contextMap, _ := req.Body["context"].(map[string]any)
+	if contextMap == nil {
+		contextMap = map[string]any{}
+	}
+	if sid := strField(req.Body, "session_id"); sid != "" && strField(contextMap, "session_id") == "" {
+		contextMap["session_id"] = sid
+	}
 	res, err := o.RunChat(ctx, req.User, mode, prompt, contextMap)
 	if err != nil {
 		return &rest.Response{Status: 500, Data: map[string]any{"error": err.Error()}}, nil
@@ -209,7 +233,34 @@ func (o *Orchestrator) handleAuditHTTP(_ context.Context, req *rest.Request) (*r
 	return &rest.Response{Status: 200, Data: out}, nil
 }
 
-// RunChat executes a single user turn in the requested Mode with strict server-side tool allowlisting.
+func (o *Orchestrator) handleSkillsHTTP(_ context.Context, req *rest.Request) (*rest.Response, error) {
+	if errResp := o.requireModeAuth(req, ModeDeveloper, false); errResp != nil {
+		return errResp, nil
+	}
+	return &rest.Response{
+		Status: 200,
+		Data: map[string]any{
+			"mcp_endpoint": "/wp-json/gopress/v1/mcp",
+			"mcp_protocol": "2024-11-05",
+			"skills":       ListSkills(),
+		},
+	}, nil
+}
+
+func (o *Orchestrator) handleDeleteSessionHTTP(_ context.Context, req *rest.Request) (*rest.Response, error) {
+	if req.User == nil {
+		return &rest.Response{Status: 401, Data: map[string]any{"error": "authentication required"}}, nil
+	}
+	if o.engine.Auth.VerifyNonce(req.Headers["x-wp-nonce"], "wp_rest", req.User.ID, "", time.Now()) == 0 {
+		return &rest.Response{Status: 403, Data: map[string]any{"error": "invalid CSRF X-WP-Nonce"}}, nil
+	}
+	sid := req.Params["id"]
+	deleted := o.sessions.Delete(sid, req.User.ID)
+	return &rest.Response{Status: 200, Data: map[string]any{"deleted": deleted, "session_id": sid}}, nil
+}
+
+// RunChat executes a user turn in the requested Mode with strict server-side tool allowlisting,
+// multi-turn session compaction, PreToolUse/PostToolUse hooks, and doom-loop protection.
 func (o *Orchestrator) RunChat(ctx context.Context, user *auth.User, mode Mode, userPrompt string, uiCtx map[string]any) (*ChatResult, error) {
 	tools := o.toolsForMode(mode)
 	allowedNames := make(map[string]bool, len(tools))
@@ -217,48 +268,74 @@ func (o *Orchestrator) RunChat(ctx context.Context, user *auth.User, mode Mode, 
 		allowedNames[t.Function.Name] = true
 	}
 
+	sess := o.sessions.GetOrCreate(strField(uiCtx, "session_id"), user.ID, mode)
 	prov, provLabel := o.resolveProvider(ctx)
-	res := &ChatResult{Mode: mode, Provider: provLabel}
+	res := &ChatResult{Mode: mode, SessionID: sess.ID, Provider: provLabel}
 
 	// If no API key is configured, run the deterministic built-in tool copilot so users can test every workflow immediately!
 	if prov == nil {
-		return o.runBuiltinDemoTurn(ctx, user, mode, userPrompt, uiCtx)
+		demoRes, err := o.runBuiltinDemoTurn(ctx, user, mode, userPrompt, uiCtx)
+		if err != nil {
+			return nil, err
+		}
+		demoRes.SessionID = sess.ID
+		o.sessions.AppendAndCompact(sess,
+			Message{Role: "user", Content: userPrompt},
+			Message{Role: "assistant", Content: demoRes.Reply},
+		)
+		return demoRes, nil
 	}
 
 	sysPrompt := o.systemPromptForMode(mode, uiCtx)
-	msgs := []Message{
-		{Role: "system", Content: sysPrompt},
-		{Role: "user", Content: userPrompt},
-	}
+	msgs := make([]Message, 0, len(sess.Messages)+2)
+	msgs = append(msgs, Message{Role: "system", Content: sysPrompt})
+	msgs = append(msgs, sess.Messages...)
+	userMsg := Message{Role: "user", Content: userPrompt}
+	msgs = append(msgs, userMsg)
+	turnMsgs := []Message{userMsg}
 
-	// Up to 4 tool-calling rounds
-	for step := 0; step < 4; step++ {
+	o.mu.RLock()
+	hooks := append([]ToolHook{}, o.hooks...)
+	o.mu.RUnlock()
+
+	var loopDetector DoomLoopDetector
+	maxSteps := 12
+
+	for step := 0; step < maxSteps; step++ {
 		comp, err := prov.Complete(ctx, msgs, tools)
 		if err != nil {
 			return nil, err
 		}
 		if len(comp.ToolCalls) == 0 {
 			res.Reply = security.RedactSecrets(comp.Content, o.engine.Cfg.SecretList())
+			turnMsgs = append(turnMsgs, Message{Role: "assistant", Content: res.Reply})
+			o.sessions.AppendAndCompact(sess, turnMsgs...)
 			return res, nil
 		}
 
-		msgs = append(msgs, Message{Role: "assistant", Content: comp.Content, ToolCalls: comp.ToolCalls})
+		assistantMsg := Message{Role: "assistant", Content: comp.Content, ToolCalls: comp.ToolCalls}
+		msgs = append(msgs, assistantMsg)
+		turnMsgs = append(turnMsgs, assistantMsg)
+
 		for _, tc := range comp.ToolCalls {
 			toolName := tc.Function.Name
 			// CRITICAL SECURITY CHECK: Server-side mode tool boundary (immune to prompt injection!)
 			if !allowedNames[toolName] {
 				o.logAudit(user, mode, toolName, "blocked", "Tool not permitted in "+string(mode)+" mode")
-				res.ToolsUsed = append(res.ToolsUsed, ToolTrace{
+				trace := ToolTrace{
 					Tool:    toolName,
 					Status:  "blocked",
 					Summary: fmt.Sprintf("Blocked: tool %q is not permitted in %s mode", toolName, mode),
-				})
-				msgs = append(msgs, Message{
+				}
+				res.ToolsUsed = append(res.ToolsUsed, trace)
+				tMsg := Message{
 					Role:       "tool",
 					ToolCallID: tc.ID,
 					Name:       toolName,
 					Content:    `{"error":"permission_denied: tool is outside current mode allowlist"}`,
-				})
+				}
+				msgs = append(msgs, tMsg)
+				turnMsgs = append(turnMsgs, tMsg)
 				continue
 			}
 
@@ -267,24 +344,59 @@ func (o *Orchestrator) RunChat(ctx context.Context, user *auth.User, mode Mode, 
 			if args == nil {
 				args = map[string]any{}
 			}
-			trace, approval, toolOut := o.executeTool(ctx, user, mode, toolName, args)
+
+			// Run PreToolUse hooks
+			var hookErr error
+			for _, h := range hooks {
+				if err := h.PreToolUse(ctx, mode, toolName, args); err != nil {
+					hookErr = err
+					break
+				}
+			}
+
+			var trace ToolTrace
+			var approval *PendingApproval
+			var toolOut any
+			if hookErr != nil {
+				o.logAudit(user, mode, toolName, "blocked", "PreToolUse hook blocked: "+hookErr.Error())
+				trace = ToolTrace{Tool: toolName, Status: "blocked", Summary: hookErr.Error()}
+				toolOut = map[string]any{"error": "hook_blocked: " + hookErr.Error()}
+			} else {
+				trace, approval, toolOut = o.executeTool(ctx, user, mode, toolName, args)
+			}
+
+			// Run PostToolUse hooks
+			for _, h := range hooks {
+				h.PostToolUse(ctx, mode, toolName, trace)
+			}
+
 			res.ToolsUsed = append(res.ToolsUsed, trace)
 			if approval != nil {
 				res.Approvals = append(res.Approvals, *approval)
 			}
 			outBytes, _ := json.Marshal(toolOut)
-			msgs = append(msgs, Message{
+			outStr := security.RedactSecrets(string(outBytes), o.engine.Cfg.SecretList())
+
+			if loopDetector.Record(toolName, tc.Function.Arguments, trace.Status) {
+				outStr += "\n[HARNESS NOTICE] Identical failing tool call repeated consecutively. Stop repeating this call; inspect the exact file or architecture using fs_read_file, fs_list_tree, or site_read_skill before trying a different approach."
+			}
+
+			tMsg := Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
 				Name:       toolName,
-				Content:    security.RedactSecrets(string(outBytes), o.engine.Cfg.SecretList()),
-			})
+				Content:    outStr,
+			}
+			msgs = append(msgs, tMsg)
+			turnMsgs = append(turnMsgs, tMsg)
 		}
 	}
 
 	if res.Reply == "" {
 		res.Reply = "Completed tool execution. Review any pending confirmation cards below."
 	}
+	turnMsgs = append(turnMsgs, Message{Role: "assistant", Content: res.Reply})
+	o.sessions.AppendAndCompact(sess, turnMsgs...)
 	return res, nil
 }
 

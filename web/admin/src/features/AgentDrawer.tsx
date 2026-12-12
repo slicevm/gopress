@@ -1,11 +1,14 @@
 import {
   Bot,
   CloudDownload,
+  Code2,
   FileEdit,
   History,
+  RotateCcw,
   Send,
   Shield,
   Sparkles,
+  Terminal,
   Wrench,
   X,
 } from 'lucide-react';
@@ -49,6 +52,12 @@ const MODE_META: Record<
     placeholder: 'Inspect SliceVM health, audit plugins, or propose setting changes...',
     prompts: ['Run SliceVM health & X-Ray check', 'Propose updating site tagline', 'List active plugins & shortcodes'],
   },
+  developer: {
+    label: 'Mode 4 · Site Developer Harness',
+    scope: 'ACI Coding Tools · Skills · Transpile & HTTP Verify · MCP',
+    placeholder: 'Build a plugin, edit theme files, or verify transpilation & routes...',
+    prompts: ['Inspect site architecture & repo map', 'Scaffold a custom shortcode plugin', 'Verify live HTTP route /'],
+  },
 };
 
 export function AgentDrawer({
@@ -89,7 +98,15 @@ export function AgentDrawer({
         text: 'Admin Mode is active. I can inspect SliceVM telemetry, transpiler X-Ray diagnostics, and propose settings/theme/plugin changes gated behind HITL approval cards.',
       },
     ],
+    developer: [
+      {
+        id: 4,
+        role: 'assistant',
+        text: 'Developer Coding Harness is active (multi-turn session + context compaction + progressive skills + HITL code diffs + SliceVM transpile/HTTP verification). External agents (Claude Code, Codex CLI, Cursor, Antigravity) can also connect directly via MCP at `POST /wp-json/gopress/v1/mcp`.',
+      },
+    ],
   });
+  const [sessionIds, setSessionIds] = useState<Partial<Record<AgentMode, string>>>({});
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [resolvedApprovals, setResolvedApprovals] = useState<Record<string, 'approved' | 'rejected'>>({});
@@ -117,7 +134,10 @@ export function AgentDrawer({
         ctx.post_id = activePost.id;
         ctx.post_title = activePost.title;
       }
-      const res = await api.agentChat(mode, trimmed, ctx);
+      const res = await api.agentChat(mode, trimmed, ctx, sessionIds[mode]);
+      if (res.session_id) {
+        setSessionIds((prev) => ({ ...prev, [mode]: res.session_id }));
+      }
       const botMsg: ChatMessage = {
         id: Date.now() + 1,
         role: 'assistant',
@@ -146,6 +166,19 @@ export function AgentDrawer({
     } finally {
       setBusyApproval(null);
     }
+  }
+
+  async function handleResetSession() {
+    const sid = sessionIds[mode];
+    if (sid) {
+      api.resetAgentSession(sid).catch(() => {});
+      setSessionIds((prev) => ({ ...prev, [mode]: undefined }));
+    }
+    setMessages((prev) => ({
+      ...prev,
+      [mode]: prev[mode].slice(0, 1),
+    }));
+    onToast('success', 'Started a fresh agent session');
   }
 
   const meta = MODE_META[mode];
@@ -197,6 +230,25 @@ export function AgentDrawer({
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           <button
+            onClick={handleResetSession}
+            aria-label="Start new AI session"
+            title="Start a fresh multi-turn session"
+            style={{
+              width: 28,
+              height: 28,
+              borderRadius: 7,
+              border: '1px solid var(--gp-border)',
+              background: 'var(--gp-surface-subtle)',
+              color: 'var(--gp-text-secondary)',
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <RotateCcw size={13} />
+          </button>
+          <button
             onClick={() => setSubTab(subTab === 'chat' ? 'audit' : 'chat')}
             aria-label="Toggle AI Agent Audit Log"
             title="View Redacted Agent Audit Log"
@@ -238,36 +290,46 @@ export function AgentDrawer({
       </div>
 
       <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--gp-border)', background: 'var(--gp-surface-subtle)' }}>
-        <div className="gp-seg" style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr 1fr' }}>
+        <div className="gp-seg" style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr' }}>
           <button
             className={`gp-seg-btn ${mode === 'importer' ? 'active' : ''}`}
-            style={{ justifyContent: 'center' }}
+            style={{ justifyContent: 'center', padding: '5px 4px', fontSize: 11.5 }}
             onClick={() => {
               onModeChange('importer');
               setSubTab('chat');
             }}
           >
-            <CloudDownload size={13} /> Importer
+            <CloudDownload size={12} /> Import
           </button>
           <button
             className={`gp-seg-btn ${mode === 'editor' ? 'active' : ''}`}
-            style={{ justifyContent: 'center' }}
+            style={{ justifyContent: 'center', padding: '5px 4px', fontSize: 11.5 }}
             onClick={() => {
               onModeChange('editor');
               setSubTab('chat');
             }}
           >
-            <FileEdit size={13} /> Editor
+            <FileEdit size={12} /> Editor
           </button>
           <button
             className={`gp-seg-btn ${mode === 'admin' ? 'active' : ''}`}
-            style={{ justifyContent: 'center' }}
+            style={{ justifyContent: 'center', padding: '5px 4px', fontSize: 11.5 }}
             onClick={() => {
               onModeChange('admin');
               setSubTab('chat');
             }}
           >
-            <Shield size={13} /> Admin
+            <Shield size={12} /> Admin
+          </button>
+          <button
+            className={`gp-seg-btn ${mode === 'developer' ? 'active' : ''}`}
+            style={{ justifyContent: 'center', padding: '5px 4px', fontSize: 11.5 }}
+            onClick={() => {
+              onModeChange('developer');
+              setSubTab('chat');
+            }}
+          >
+            <Code2 size={12} /> Dev
           </button>
         </div>
       </div>
@@ -329,6 +391,33 @@ export function AgentDrawer({
                 }));
               }}
             />
+          )}
+
+          {mode === 'developer' && (
+            <div
+              style={{
+                padding: '7px 14px',
+                borderBottom: '1px solid var(--gp-border)',
+                background: 'var(--gp-surface-subtle)',
+                fontSize: 11.5,
+                color: 'var(--gp-text-secondary)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <Terminal size={12} color="var(--gp-primary)" />
+                <span>MCP JSON-RPC:</span>
+                <code className="gp-mono" style={{ fontSize: 11, color: 'var(--gp-primary)' }}>/wp-json/gopress/v1/mcp</code>
+              </span>
+              {sessionIds.developer && (
+                <span className="gp-mono" style={{ fontSize: 10.5, color: 'var(--gp-text-muted)' }}>
+                  {sessionIds.developer.slice(0, 11)}
+                </span>
+              )}
+            </div>
           )}
 
           {mode === 'editor' && activePost && activePost.id > 0 && (
