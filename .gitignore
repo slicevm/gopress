@@ -3,6 +3,7 @@
 # Reference WordPress & downloaded upstream themes/plugins (fetched by scripts)
 reference/
 !reference/.gitkeep
+.cache/
 
 # Build outputs & binaries
 /bin/
