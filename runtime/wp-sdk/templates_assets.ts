@@ -228,18 +228,22 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     bridge.inlineStyles.set(h, list);
     return true;
   });
-  ctx.defineFn("wp_register_script", (handle: string, src = "", deps: any = [], ver = "", inFooter = false) => {
+  const parseInFooter = (arg: any): boolean => {
+    if (arg instanceof PhpArray) return phpBool(arg.get("in_footer"));
+    return phpBool(arg);
+  };
+  ctx.defineFn("wp_register_script", (handle: string, src = "", deps: any = [], ver = "", inFooter: any = false) => {
     const h = phpStr(handle);
     bridge.registeredScripts.set(h, {
       handle: h,
       src: phpStr(src),
       deps: deps instanceof PhpArray ? deps.values().map(phpStr) : [],
       ver: phpStr(ver),
-      inFooter: phpBool(inFooter),
+      inFooter: parseInFooter(inFooter),
     });
     return true;
   });
-  ctx.defineFn("wp_enqueue_script", (handle: string, src = "", deps: any = [], ver = "", inFooter = false) => {
+  ctx.defineFn("wp_enqueue_script", (handle: string, src = "", deps: any = [], ver = "", inFooter: any = false) => {
     const h = phpStr(handle);
     let rec = bridge.registeredScripts.get(h);
     if (phpStr(src) || !rec) {
@@ -248,7 +252,7 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
         src: phpStr(src),
         deps: deps instanceof PhpArray ? deps.values().map(phpStr) : [],
         ver: phpStr(ver),
-        inFooter: phpBool(inFooter),
+        inFooter: parseInFooter(inFooter),
       };
       bridge.registeredScripts.set(h, rec);
     }

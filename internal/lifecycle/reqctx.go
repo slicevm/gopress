@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/gopress/gopress/internal/assets"
 	"github.com/gopress/gopress/internal/auth"
 	"github.com/gopress/gopress/internal/query"
 )
@@ -36,6 +37,7 @@ type RequestContext struct {
 	PostParams    map[string]string
 	RawBody       string
 	User          *auth.User
+	Assets        *assets.Queue
 	IsAjax        bool
 	CaptureOutput bool
 

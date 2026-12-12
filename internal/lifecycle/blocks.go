@@ -139,6 +139,15 @@ func blockSupportClasses(base string, attrs map[string]any) string {
 		if lt := attrStr(layout, "type", ""); lt != "" {
 			cls = append(cls, "is-layout-"+lt)
 		}
+		if cols := attrInt(layout, "columnCount", 0); cols > 0 {
+			cls = append(cls, fmt.Sprintf("columns-%d", cols))
+		}
+		if jc := attrStr(layout, "justifyContent", ""); jc != "" {
+			cls = append(cls, "is-content-justification-"+jc)
+		}
+		if fw := attrStr(layout, "flexWrap", ""); fw == "nowrap" {
+			cls = append(cls, "is-nowrap")
+		}
 	}
 	return strings.Join(cls, " ")
 }
@@ -792,13 +801,26 @@ func (e *Engine) registerCoreBlocks() {
 		wd := wrapDef
 		e.Blocks.Register(wd.block, func(_ context.Context, attrs map[string]any, inner string, _ content.Block) (string, error) {
 			if strings.Contains(inner, wd.cls) {
-				// Enhance existing static wrapper with FSE layout class if missing (e.g. is-layout-constrained / is-layout-flex)
+				// Enhance existing static wrapper with FSE layout classes if missing (matching wp_render_layout_support_flag)
 				if layout, ok := attrs["layout"].(map[string]any); ok {
-					if lt := attrStr(layout, "type", ""); lt != "" {
-						lCls := "is-layout-" + lt
-						if !strings.Contains(inner, lCls) {
-							inner = strings.Replace(inner, wd.cls, wd.cls+" "+lCls, 1)
+					var extra []string
+					if lt := attrStr(layout, "type", ""); lt != "" && !strings.Contains(inner, "is-layout-"+lt) {
+						extra = append(extra, "is-layout-"+lt)
+					}
+					if cols := attrInt(layout, "columnCount", 0); cols > 0 {
+						cCls := fmt.Sprintf("columns-%d", cols)
+						if !strings.Contains(inner, cCls) {
+							extra = append(extra, cCls)
 						}
+					}
+					if jc := attrStr(layout, "justifyContent", ""); jc != "" && !strings.Contains(inner, "is-content-justification-"+jc) {
+						extra = append(extra, "is-content-justification-"+jc)
+					}
+					if fw := attrStr(layout, "flexWrap", ""); fw == "nowrap" && !strings.Contains(inner, "is-nowrap") {
+						extra = append(extra, "is-nowrap")
+					}
+					if len(extra) > 0 {
+						inner = strings.Replace(inner, wd.cls, wd.cls+" "+strings.Join(extra, " "), 1)
 					}
 				}
 				return inner, nil
@@ -810,6 +832,117 @@ func (e *Engine) registerCoreBlocks() {
 			return fmt.Sprintf(`<%s class="%s">%s</%s>`, tag, content.EscAttr(blockSupportClasses(wd.cls, attrs)), inner, tag), nil
 		})
 	}
+
+	// WordPress 6.5+ Block Bindings API (metadata.bindings.content) for paragraph & heading blocks
+	for _, boundBlock := range []string{"core/paragraph", "core/heading"} {
+		e.Blocks.Register(boundBlock, func(ctx context.Context, attrs map[string]any, inner string, _ content.Block) (string, error) {
+			val, ok := e.resolveBlockContentBinding(ctx, attrs)
+			if !ok {
+				return inner, nil
+			}
+			// Replace inner text of the outer <p ...>...</p> or <hN ...>...</hN> tag cleanly
+			openEnd := strings.IndexByte(inner, '>')
+			closeStart := strings.LastIndex(inner, "</")
+			if openEnd >= 0 && closeStart > openEnd {
+				return inner[:openEnd+1] + content.EscHTML(val) + inner[closeStart:], nil
+			}
+			return inner, nil
+		})
+	}
+}
+
+// resolveBlockContentBinding resolves WordPress 6.5+ metadata.bindings.content for core/post-meta
+// and prefixed custom post-meta / taxonomy bindings on the current query loop post.
+func (e *Engine) resolveBlockContentBinding(ctx context.Context, attrs map[string]any) (string, bool) {
+	metaMap, _ := attrs["metadata"].(map[string]any)
+	bindings, _ := metaMap["bindings"].(map[string]any)
+	contentBind, _ := bindings["content"].(map[string]any)
+	if contentBind == nil {
+		return "", false
+	}
+	source := attrStr(contentBind, "source", "")
+	argsMap, _ := contentBind["args"].(map[string]any)
+	key := attrStr(argsMap, "key", "")
+	if source == "" || key == "" {
+		return "", false
+	}
+	p := e.currentBlockPost(ctx)
+	if p == nil {
+		return "", false
+	}
+
+	// 1. Standard WordPress core/post-meta binding
+	if source == "core/post-meta" {
+		if raw, err := e.Repo.GetPostMeta(ctx, p.ID, key, true); err == nil && raw != nil {
+			return fmt.Sprint(raw), true
+		}
+		return "", false
+	}
+
+	// 2. Custom namespace/entity binding (e.g. "south/property" -> tries "south_<key>", "_<key>", "<key>", or taxonomy "<entity>_<key>")
+	nsParts := strings.SplitN(source, "/", 2)
+	ns := nsParts[0]
+	entity := ""
+	if len(nsParts) == 2 {
+		entity = nsParts[1]
+	}
+
+	// Check matching taxonomy terms first if key matches "<entity>_<key>" (e.g. property_status, property_type, property_city)
+	if entity != "" {
+		if terms, err := e.Repo.GetObjectTerms(ctx, p.ID, entity+"_"+key); err == nil && len(terms) > 0 {
+			return terms[0].Name, true
+		}
+	}
+
+	for _, metaKey := range []string{ns + "_" + key, "_" + key, key} {
+		raw, err := e.Repo.GetPostMeta(ctx, p.ID, metaKey, true)
+		if err != nil || raw == nil {
+			continue
+		}
+		s := strings.TrimSpace(fmt.Sprint(raw))
+		if key == "new" {
+			if s == "1" || strings.EqualFold(s, "true") {
+				return "New", true
+			}
+			return "", true
+		}
+		if s == "" {
+			continue
+		}
+		if key == "price" {
+			var n int64
+			if _, scanErr := fmt.Sscan(s, &n); scanErr == nil && n > 0 {
+				return "$" + formatIntCommas(n), true
+			}
+		}
+		if key == "area" {
+			var n int64
+			if _, scanErr := fmt.Sscan(s, &n); scanErr == nil && n > 0 {
+				return formatIntCommas(n) + " sq ft", true
+			}
+		}
+		return s, true
+	}
+	return "", false
+}
+
+func formatIntCommas(n int64) string {
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		return s
+	}
+	var out []byte
+	rem := len(s) % 3
+	if rem > 0 {
+		out = append(out, s[:rem]...)
+	}
+	for i := rem; i < len(s); i += 3 {
+		if len(out) > 0 {
+			out = append(out, ',')
+		}
+		out = append(out, s[i:i+3]...)
+	}
+	return string(out)
 }
 
 func stripHTMLSimple(s string) string {

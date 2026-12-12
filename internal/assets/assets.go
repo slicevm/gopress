@@ -11,14 +11,16 @@ import (
 
 // Asset represents an enqueued WordPress script or stylesheet (WP_Scripts / WP_Styles).
 type Asset struct {
-	Handle   string
-	Src      string
-	Deps     []string
-	Version  string
-	Media    string // styles only
-	InFooter bool   // scripts only
-	Inline   []string
-	Localized map[string]any
+	Handle       string
+	Src          string
+	Deps         []string
+	Version      string
+	Media        string // styles only
+	InFooter     bool   // scripts only
+	Inline       []string
+	InlineBefore []string
+	InlineAfter  []string
+	Localized    map[string]any
 }
 
 // Queue manages registered and enqueued styles and scripts with topological dependency sorting.
@@ -94,13 +96,62 @@ func (q *Queue) EnqueueScript(handle, src string, deps []string, ver string, inF
 	q.enqueuedScript = append(q.enqueuedScript, handle)
 }
 
+// AddInlineStyle mimics wp_add_inline_style($handle, $css).
+func (q *Queue) AddInlineStyle(handle, css string) {
+	if handle == "" || strings.TrimSpace(css) == "" {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	st, ok := q.styles[handle]
+	if !ok {
+		st = &Asset{Handle: handle, Media: "all"}
+		q.styles[handle] = st
+		q.enqueuedStyles = append(q.enqueuedStyles, handle)
+	}
+	st.Inline = append(st.Inline, css)
+}
+
+// AddInlineScript mimics wp_add_inline_script($handle, $code, $position).
+func (q *Queue) AddInlineScript(handle, code, position string) {
+	if handle == "" || strings.TrimSpace(code) == "" {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	sc, ok := q.scripts[handle]
+	if !ok {
+		sc = &Asset{Handle: handle, Localized: make(map[string]any)}
+		q.scripts[handle] = sc
+		q.enqueuedScript = append(q.enqueuedScript, handle)
+	}
+	if strings.EqualFold(position, "before") {
+		sc.InlineBefore = append(sc.InlineBefore, code)
+	} else {
+		sc.InlineAfter = append(sc.InlineAfter, code)
+	}
+}
+
+// HasStyleContaining reports whether any enqueued stylesheet URL contains substr.
+func (q *Queue) HasStyleContaining(substr string) bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	for _, h := range q.enqueuedStyles {
+		if a, ok := q.styles[h]; ok && strings.Contains(a.Src, substr) {
+			return true
+		}
+	}
+	return false
+}
+
 // LocalizeScript mimics wp_localize_script($handle, $object_name, $l10n).
 func (q *Queue) LocalizeScript(handle, objectName string, data any) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	sc, ok := q.scripts[handle]
 	if !ok {
-		return false
+		sc = &Asset{Handle: handle, Localized: make(map[string]any)}
+		q.scripts[handle] = sc
 	}
 	if sc.Localized == nil {
 		sc.Localized = make(map[string]any)
@@ -116,12 +167,15 @@ func (q *Queue) RenderStyles() string {
 	ordered := resolveOrder(q.enqueuedStyles, q.styles)
 	var b strings.Builder
 	for _, a := range ordered {
-		if a.Src == "" {
-			continue
+		if a.Src != "" {
+			href := withVersion(a.Src, a.Version)
+			fmt.Fprintf(&b, "<link rel='stylesheet' id='%s-css' href='%s' media='%s' />\n",
+				content.EscAttr(a.Handle), content.EscURL(href), content.EscAttr(a.Media))
 		}
-		href := withVersion(a.Src, a.Version)
-		fmt.Fprintf(&b, "<link rel='stylesheet' id='%s-css' href='%s' media='%s' />\n",
-			content.EscAttr(a.Handle), content.EscURL(href), content.EscAttr(a.Media))
+		if len(a.Inline) > 0 {
+			fmt.Fprintf(&b, "<style id='%s-inline-css'>\n%s\n</style>\n",
+				content.EscAttr(a.Handle), strings.Join(a.Inline, "\n"))
+		}
 	}
 	return b.String()
 }
@@ -143,10 +197,18 @@ func (q *Queue) RenderScripts(inFooter bool) string {
 					content.EscAttr(a.Handle), objName, string(encoded))
 			}
 		}
+		if len(a.InlineBefore) > 0 {
+			fmt.Fprintf(&b, "<script id='%s-js-before'>\n%s\n</script>\n",
+				content.EscAttr(a.Handle), strings.Join(a.InlineBefore, "\n"))
+		}
 		if a.Src != "" {
 			src := withVersion(a.Src, a.Version)
 			fmt.Fprintf(&b, "<script src='%s' id='%s-js'></script>\n",
 				content.EscURL(src), content.EscAttr(a.Handle))
+		}
+		if len(a.InlineAfter) > 0 {
+			fmt.Fprintf(&b, "<script id='%s-js-after'>\n%s\n</script>\n",
+				content.EscAttr(a.Handle), strings.Join(a.InlineAfter, "\n"))
 		}
 	}
 	return b.String()

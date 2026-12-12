@@ -316,12 +316,37 @@ func (m *SandboxManager) applyRemoteFilters(ctx context.Context, tag string, val
 	return cur
 }
 
+type sandboxEnqueuedAsset struct {
+	Handle   string   `json:"handle"`
+	Src      string   `json:"src"`
+	Deps     []string `json:"deps"`
+	Ver      string   `json:"ver"`
+	Media    string   `json:"media"`
+	InFooter bool     `json:"inFooter"`
+}
+
+type sandboxLocalizedScript struct {
+	Handle     string `json:"handle"`
+	ObjectName string `json:"objectName"`
+	Data       any    `json:"data"`
+}
+
+type sandboxInlineScript struct {
+	Before []string `json:"before"`
+	After  []string `json:"after"`
+}
+
 type sandboxResponseMeta struct {
-	Redirect        *lifecycle.RedirectInfo   `json:"redirect,omitempty"`
-	Headers         map[string]string         `json:"headers,omitempty"`
-	ResponseHeaders []lifecycle.ResponseHeader `json:"response_headers,omitempty"`
-	StatusCode      int                       `json:"status_code,omitempty"`
-	Exited          bool                      `json:"exited,omitempty"`
+	Redirect         *lifecycle.RedirectInfo        `json:"redirect,omitempty"`
+	Headers          map[string]string              `json:"headers,omitempty"`
+	ResponseHeaders  []lifecycle.ResponseHeader     `json:"response_headers,omitempty"`
+	StatusCode       int                            `json:"status_code,omitempty"`
+	Exited           bool                           `json:"exited,omitempty"`
+	EnqueuedStyles   []sandboxEnqueuedAsset         `json:"enqueued_styles,omitempty"`
+	EnqueuedScripts  []sandboxEnqueuedAsset         `json:"enqueued_scripts,omitempty"`
+	LocalizedScripts []sandboxLocalizedScript       `json:"localized_scripts,omitempty"`
+	InlineStyles     map[string][]string            `json:"inline_styles,omitempty"`
+	InlineScripts    map[string]sandboxInlineScript `json:"inline_scripts,omitempty"`
 }
 
 func applySandboxResponseMeta(ctx context.Context, meta sandboxResponseMeta, output string) {
@@ -340,6 +365,30 @@ func applySandboxResponseMeta(ctx context.Context, meta sandboxResponseMeta, out
 	}
 	if meta.Redirect != nil {
 		rc.SetRedirect(meta.Redirect)
+	}
+	if rc.Assets != nil {
+		for _, st := range meta.EnqueuedStyles {
+			rc.Assets.EnqueueStyle(st.Handle, st.Src, st.Deps, st.Ver, st.Media)
+		}
+		for _, sc := range meta.EnqueuedScripts {
+			rc.Assets.EnqueueScript(sc.Handle, sc.Src, sc.Deps, sc.Ver, sc.InFooter)
+		}
+		for _, loc := range meta.LocalizedScripts {
+			rc.Assets.LocalizeScript(loc.Handle, loc.ObjectName, loc.Data)
+		}
+		for h, list := range meta.InlineStyles {
+			for _, css := range list {
+				rc.Assets.AddInlineStyle(h, css)
+			}
+		}
+		for h, pair := range meta.InlineScripts {
+			for _, code := range pair.Before {
+				rc.Assets.AddInlineScript(h, code, "before")
+			}
+			for _, code := range pair.After {
+				rc.Assets.AddInlineScript(h, code, "after")
+			}
+		}
 	}
 	if meta.Exited {
 		rc.RecordEarlyExit(output)

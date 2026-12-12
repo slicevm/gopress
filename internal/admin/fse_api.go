@@ -313,9 +313,15 @@ func (a *API) handleFSEPreview(ctx context.Context, req *rest.Request) (*rest.Re
 	}
 
 	var globalCSS string
+	var themeStyleLink string
+	themeURL := strings.TrimRight(a.engine.Cfg.SiteURL, "/") + "/wp-content/themes/" + slug
 	if tj, err := template.LoadThemeJSONMerged(themeDir, parentDir, userStylesJSON); err == nil && tj != nil {
-		themeURL := strings.TrimRight(a.engine.Cfg.SiteURL, "/") + "/wp-content/themes/" + slug
 		globalCSS = tj.GenerateGlobalStylesCSS(themeURL)
+	}
+	if themeDir != "" {
+		if _, err := os.Stat(filepath.Join(themeDir, "style.css")); err == nil {
+			themeStyleLink = fmt.Sprintf(`<link rel="stylesheet" href="%s/style.css" />`, content.EscURL(themeURL))
+		}
 	}
 	rendered, err := a.engine.Blocks.DoBlocks(ctx, markup)
 	if err != nil {
@@ -330,20 +336,28 @@ func (a *API) handleFSEPreview(ctx context.Context, req *rest.Request) (*rest.Re
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Preview — %s</title>
 <style>
-  body { margin: 0; padding: 28px 32px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #111827; background: #ffffff; line-height: 1.65; }
-  .wp-site-blocks { max-width: 960px; margin: 0 auto; }
-  img { max-width: 100%%; height: auto; border-radius: 6px; }
-  blockquote { border-left: 4px solid #3858e9; margin: 16px 0; padding: 8px 16px; background: #f8fafc; }
-  pre { background: #0f172a; color: #e2e8f0; padding: 14px 16px; border-radius: 8px; overflow-x: auto; }
-  .wp-block-button__link { display: inline-block; padding: 10px 18px; border-radius: 6px; background: #3858e9; color: #fff; text-decoration: none; font-weight: 600; }
-  hr { border: none; border-top: 1px solid #e5e7eb; margin: 24px 0; }
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #111827; background: #ffffff; line-height: 1.65; overflow-x: hidden; }
+  img { max-width: 100%%; height: auto; }
+  figure { margin: 0; }
+  .screen-reader-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+  .wp-block-cover { position: relative; display: flex; justify-content: center; align-items: center; min-height: 360px; overflow: hidden; }
+  .wp-block-cover__image-background { position: absolute; inset: 0; width: 100%%; height: 100%%; object-fit: cover; z-index: 0; }
+  .wp-block-cover__inner-container { position: relative; z-index: 2; width: 100%%; }
+  .is-layout-flex { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; }
+  .is-layout-flex.is-nowrap { flex-wrap: nowrap; }
+  .is-layout-flex.is-content-justification-space-between { justify-content: space-between; }
+  .is-layout-grid { display: grid; gap: 1.5rem; }
+  .is-layout-grid.columns-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .wp-block-post-template { list-style: none; margin: 0; padding: 0; }
 </style>
 <style id="global-styles-inline-css">%s</style>
+%s
 </head>
 <body class="gopress-fse-preview">
 <div class="wp-site-blocks">%s</div>
 </body>
-</html>`, siteName, globalCSS, rendered)
+</html>`, siteName, globalCSS, themeStyleLink, rendered)
 
 	return &rest.Response{
 		Status: 200,

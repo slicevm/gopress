@@ -878,12 +878,36 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   function drainResponseMeta(targetCtx: PhpContext = ctx, targetBridge: HostBridge = bridge) {
     const drainedHeaders = targetCtx.responseHeaders.splice(0, targetCtx.responseHeaders.length);
     const status = targetCtx.responseStatusCode;
-    return {
+    const out: Record<string, any> = {
       redirect: targetBridge.pendingRedirect,
       headers: targetBridge.pendingHeaders,
       response_headers: drainedHeaders,
       status_code: status,
     };
+    if (targetBridge.enqueuedStyles.length > 0) {
+      out.enqueued_styles = targetBridge.enqueuedStyles.splice(0, targetBridge.enqueuedStyles.length);
+    }
+    if (targetBridge.enqueuedScripts.length > 0) {
+      out.enqueued_scripts = targetBridge.enqueuedScripts.splice(0, targetBridge.enqueuedScripts.length);
+    }
+    if (targetBridge.localizedScripts.length > 0) {
+      out.localized_scripts = targetBridge.localizedScripts.splice(0, targetBridge.localizedScripts.length);
+    }
+    if (targetBridge.inlineStyles.size > 0) {
+      const m: Record<string, string[]> = {};
+      for (const [k, v] of targetBridge.inlineStyles.entries()) m[k] = v.slice();
+      targetBridge.inlineStyles.clear();
+      out.inline_styles = m;
+    }
+    if (targetBridge.inlineScripts.size > 0) {
+      const m: Record<string, { before: string[]; after: string[] }> = {};
+      for (const [k, v] of targetBridge.inlineScripts.entries()) {
+        m[k] = { before: v.before.slice(), after: v.after.slice() };
+      }
+      targetBridge.inlineScripts.clear();
+      out.inline_scripts = m;
+    }
+    return out;
   }
 
   return {

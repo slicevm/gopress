@@ -471,6 +471,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rc.User = curUser
+	rc.Assets = reqAssets
 	ctx = WithRequestContext(ctx, rc)
 
 	// Stage 1: Parse Request & Route (WP::parse_request + WP_Rewrite)
@@ -634,18 +635,78 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) executeMainQuery(ctx context.Context, args query.QueryArgs, h *hooks.Registry) (*query.WPQuery, error) {
+	// WordPress Reading Settings: Static Front Page (show_on_front = 'page' + page_on_front > 0)
+	isRootHome := args.PageName == "" && args.Name == "" && args.P == 0 && args.PageID == 0 &&
+		args.CategoryName == "" && args.Tag == "" && args.AuthorName == "" && args.Search == "" &&
+		args.Year == 0 && args.MonthNum == 0 && args.Day == 0 && len(args.PostType) == 0 && len(args.TaxQuery) == 0
+	if isRootHome && e.Options.GetString(ctx, "show_on_front", "posts") == "page" {
+		var frontID int64
+		_, _ = fmt.Sscan(strings.TrimSpace(e.Options.GetString(ctx, "page_on_front", "0")), &frontID)
+		if frontID > 0 {
+			frontArgs := args
+			frontArgs.PageID = frontID
+			frontArgs.PostType = []string{"page"}
+			frontArgs.PostStatus = []string{"publish"}
+			if frontQ, err := e.Repo.Execute(ctx, frontArgs, h, true); err == nil && frontQ.PostCount > 0 {
+				frontQ.IsFrontPage = true
+				frontQ.IsHome = false
+				return frontQ, nil
+			}
+		}
+	}
+
 	wpq, err := e.Repo.Execute(ctx, args, h, true)
 	if err != nil {
 		return nil, err
 	}
+
 	// If top-level slug wasn't found as a page, check if it matches a post (supports /%postname%/ permalinks)
 	if wpq.Is404 && args.PageName != "" && args.Name == "" {
-		fallback := args
-		fallback.Name = args.PageName
-		fallback.PageName = ""
-		fallback.PostType = []string{"post"}
-		if alt, err2 := e.Repo.Execute(ctx, fallback, h, true); err2 == nil && alt.PostCount > 0 {
-			return alt, nil
+		if !strings.Contains(args.PageName, "/") {
+			fallback := args
+			fallback.Name = args.PageName
+			fallback.PageName = ""
+			fallback.PostType = []string{"post"}
+			if alt, err2 := e.Repo.Execute(ctx, fallback, h, true); err2 == nil && alt.PostCount > 0 {
+				return alt, nil
+			}
+			// Check if single segment matches a registered public Custom Post Type archive (e.g. /property/, /listing/)
+			for _, pt := range e.Repo.PostTypes() {
+				if !pt.Public || pt.Name == "post" || pt.Name == "page" || pt.Name == "attachment" {
+					continue
+				}
+				if pt.RewriteSlug == args.PageName || pt.Name == args.PageName || (pt.RestBase != "" && pt.RestBase == args.PageName) {
+					archArgs := args
+					archArgs.PageName = ""
+					archArgs.PostType = []string{pt.Name}
+					if archQ, err2 := e.Repo.Execute(ctx, archArgs, h, true); err2 == nil {
+						archQ.IsArchive = true
+						archQ.IsHome = false
+						archQ.Is404 = false
+						return archQ, nil
+					}
+				}
+			}
+		} else {
+			// Generic Custom Post Type single permalink resolution: /{cpt_rewrite_slug}/{post_name}/
+			parts := strings.SplitN(strings.Trim(args.PageName, "/"), "/", 2)
+			if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+				prefix, slug := parts[0], strings.Trim(parts[1], "/")
+				for _, pt := range e.Repo.PostTypes() {
+					if !pt.Public || pt.Name == "post" || pt.Name == "page" || pt.Name == "attachment" {
+						continue
+					}
+					if pt.RewriteSlug == prefix || pt.Name == prefix || (pt.RestBase != "" && pt.RestBase == prefix) {
+						cptArgs := args
+						cptArgs.PageName = ""
+						cptArgs.Name = slug
+						cptArgs.PostType = []string{pt.Name}
+						if cptQ, err2 := e.Repo.Execute(ctx, cptArgs, h, true); err2 == nil && cptQ.PostCount > 0 {
+							return cptQ, nil
+						}
+					}
+				}
+			}
 		}
 	}
 	return wpq, nil
@@ -767,7 +828,16 @@ func (e *Engine) wrapHTMLDocument(ctx context.Context, wpq *query.WPQuery, body 
 				headExtra.WriteString("</style>\n")
 			}
 		}
+		// Ensure active block theme's style.css is enqueued even if wp_enqueue_scripts ran without a PHP sandbox
+		if tDir != "" {
+			if _, err := os.Stat(filepath.Join(tDir, "style.css")); err == nil && !reqAssets.HasStyleContaining("/themes/"+tSlug+"/style.css") {
+				styleURL := strings.TrimRight(e.Cfg.SiteURL, "/") + "/wp-content/themes/" + tSlug + "/style.css"
+				reqAssets.EnqueueStyle(tSlug+"-style", styleURL, nil, "", "all")
+			}
+		}
 	}
+	// WordPress Core block-library layout primitives so FSE covers, grids, flex groups, and responsive media never overflow
+	headExtra.WriteString(coreBlockLayoutCSS)
 	headExtra.WriteString(reqAssets.RenderStyles())
 	headExtra.WriteString(reqAssets.RenderScripts(false))
 	if filteredHead, err := reqHooks.ApplyFilters(ctx, "gopress_wp_head_buffer", ""); err == nil && filteredHead != nil {
@@ -807,3 +877,39 @@ func (e *Engine) wrapHTMLDocument(ctx context.Context, wpq *query.WPQuery, body 
 </body>
 </html>`, docTitle, headExtra.String(), body, footExtra.String())
 }
+
+// coreBlockLayoutCSS provides WordPress Core's standard wp-block-library base layout rules
+// (wp-block-cover, is-layout-flex, is-layout-grid, wp-block-post-template, screen-reader-text)
+// loaded before active theme stylesheets.
+const coreBlockLayoutCSS = `<style id="wp-block-library-css">
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;overflow-x:hidden}
+img,video{max-width:100%;height:auto}
+figure{margin:0}
+.screen-reader-text{border:0;clip:rect(1px,1px,1px,1px);clip-path:inset(50%);height:1px;margin:-1px;overflow:hidden;padding:0;position:absolute;width:1px;word-wrap:normal!important}
+.wp-block-cover{position:relative;display:flex;justify-content:center;align-items:center;min-height:430px;padding:1em;overflow:hidden;background-position:50%;background-size:cover}
+.wp-block-cover__image-background,.wp-block-cover__video-background{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:0;margin:0;padding:0;border:none;max-width:none}
+.wp-block-cover__background{position:absolute;inset:0;z-index:1;opacity:.5}
+.wp-block-cover__background.has-background-dim-0{opacity:0}
+.wp-block-cover__inner-container{position:relative;z-index:2;width:100%;color:inherit}
+.is-layout-flex{display:flex;flex-wrap:wrap;align-items:center;gap:1rem}
+.is-layout-flex.is-nowrap{flex-wrap:nowrap}
+.is-layout-flex.is-content-justification-space-between{justify-content:space-between}
+.is-layout-flex.is-content-justification-right{justify-content:flex-end}
+.is-layout-flex.is-content-justification-center{justify-content:center}
+.is-layout-grid{display:grid;gap:1.5rem}
+.is-layout-grid.columns-2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.is-layout-grid.columns-3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.is-layout-grid.columns-4{grid-template-columns:repeat(4,minmax(0,1fr))}
+@media (max-width:900px){.is-layout-grid.columns-3,.is-layout-grid.columns-4{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:600px){.is-layout-grid.columns-2,.is-layout-grid.columns-3,.is-layout-grid.columns-4{grid-template-columns:1fr}}
+.wp-block-post-template{list-style:none;margin:0;padding:0}
+.wp-block-columns{display:flex;flex-wrap:nowrap;gap:2rem}
+.wp-block-column{flex:1 1 0;min-width:0}
+@media (max-width:781px){.wp-block-columns{flex-wrap:wrap}.wp-block-column{flex-basis:100%}}
+.wp-block-post-featured-image img{width:100%;height:auto;display:block;object-fit:cover}
+.wp-block-navigation ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:1.25rem;align-items:center}
+.wp-block-buttons{display:flex;flex-wrap:wrap;gap:.75rem}
+.wp-block-button__link{display:inline-block;text-decoration:none;cursor:pointer}
+</style>
+`

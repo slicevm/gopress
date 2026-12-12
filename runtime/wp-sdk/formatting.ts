@@ -539,11 +539,17 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
     return d.endsWith("/") ? d : d + "/";
   });
   ctx.defineFn("plugin_dir_url", (f: string) => {
-    const norm = ctx.normalizeVfsPath(phpStr(ctx.callFn("dirname", [f])));
+    let norm = ctx.normalizeVfsPath(phpStr(ctx.callFn("dirname", [f]))).replace(/^\/+/, "");
+    if (norm && !norm.startsWith("plugins/") && !norm.startsWith("themes/") && !norm.startsWith("mu-plugins/")) {
+      norm = "plugins/" + norm;
+    }
     return `${bridge.cfg.siteUrl}/wp-content/${norm}/`;
   });
   ctx.defineFn("plugins_url", (path = "", plugin = "") => {
-    const base = plugin ? ctx.normalizeVfsPath(phpStr(ctx.callFn("dirname", [plugin]))) : "plugins";
+    let base = plugin ? ctx.normalizeVfsPath(phpStr(ctx.callFn("dirname", [plugin]))).replace(/^\/+/, "") : "plugins";
+    if (base && !base.startsWith("plugins/") && base !== "plugins" && !base.startsWith("mu-plugins/")) {
+      base = "plugins/" + base;
+    }
     const rel = phpStr(path).replace(/^\/+/, "");
     return `${bridge.cfg.siteUrl}/wp-content/${base}${rel ? "/" + rel : ""}`;
   });
