@@ -210,6 +210,7 @@ var coreWPScripts = map[string]coreScriptDef{
 	"iris":                  {Src: "/wp-admin/js/iris.min.js", Deps: []string{"jquery-ui-draggable", "jquery-ui-slider"}},
 	"wp-color-picker":       {Src: "/wp-admin/js/color-picker.min.js", Deps: []string{"iris", "wp-i18n"}},
 	"postbox":               {Src: "/wp-admin/js/postbox.min.js", Deps: []string{"jquery-ui-sortable", "wp-a11y"}},
+	"wp-lists":              {Src: "/wp-includes/js/wp-lists.min.js", Deps: []string{"jquery", "wp-a11y"}},
 	"common":                {Src: "/wp-admin/js/common.min.js", Deps: []string{"jquery", "wp-a11y"}},
 	// WordPress Block / Admin JS Packages (@wordpress/*)
 	"wp-hooks":            {Src: "/wp-includes/js/dist/hooks.min.js"},
@@ -245,6 +246,8 @@ var coreWPScripts = map[string]coreScriptDef{
 	"wp-preferences":      {Src: "/wp-includes/js/dist/preferences.min.js", Deps: []string{"wp-data", "wp-deprecated", "wp-private-apis"}},
 	"wp-viewport":         {Src: "/wp-includes/js/dist/viewport.min.js", Deps: []string{"wp-compose", "wp-data", "wp-element"}},
 	"wp-wordcount":        {Src: "/wp-includes/js/dist/wordcount.min.js"},
+	"wp-commands":         {Src: "/wp-includes/js/dist/commands.min.js", Deps: []string{"react-jsx-runtime", "wp-components", "wp-data", "wp-element", "wp-i18n", "wp-keyboard-shortcuts", "wp-keycodes", "wp-primitives", "wp-private-apis"}},
+	"wp-router":           {Src: "/wp-includes/js/dist/router.min.js", Deps: []string{"react-jsx-runtime", "wp-element", "wp-private-apis", "wp-url"}},
 	"wp-shortcode":        {Src: "/wp-includes/js/dist/shortcode.min.js"},
 	"wp-autop":            {Src: "/wp-includes/js/dist/autop.min.js"},
 	"wp-token-list":       {Src: "/wp-includes/js/dist/token-list.min.js"},

@@ -190,6 +190,9 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	if err := cw.flush(); err != nil {
 		return nil, nil, err
 	}
+	if st, statErr := os.Stat(pl.Source); statErr == nil && st.IsDir() {
+		vfsPaths = append(vfsPaths, collectStaticAssetVFSPaths(pl.Source, vfsPrefix)...)
+	}
 	imports := cw.imports
 	registrations := cw.registrations
 
@@ -332,6 +335,7 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 			}
 			allReports = append(allReports, frep)
 		}
+		vfsPaths = append(vfsPaths, collectStaticAssetVFSPaths(th.Source, filepath.ToSlash(filepath.Join("themes", th.Slug)))...)
 		if _, err := os.Stat(filepath.Join(th.Source, "functions.php")); err == nil {
 			return fmt.Sprintf("themes/%s/functions.php", th.Slug), nil
 		}
@@ -473,4 +477,41 @@ func readWPHeader(srcPath, entryRel string) (name, version string) {
 		}
 	}
 	return name, version
+}
+
+// collectStaticAssetVFSPaths walks a plugin or theme directory and records relative VFS paths
+// for static assets (.js, .css, .json, .html, .svg, images, fonts, translations) so PHP
+// `file_exists()`, `is_readable()`, `realpath()`, and `scandir()` inside SliceVM match disk reality.
+func collectStaticAssetVFSPaths(srcDir, vfsPrefix string) []string {
+	var paths []string
+	allowedExt := map[string]bool{
+		".js": true, ".mjs": true, ".css": true, ".json": true,
+		".html": true, ".htm": true, ".txt": true, ".xml": true,
+		".svg": true, ".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".gif": true, ".ico": true,
+		".woff": true, ".woff2": true, ".ttf": true, ".eot": true,
+		".mo": true, ".po": true, ".pot": true, ".map": true,
+	}
+	_ = filepath.Walk(srcDir, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+		base := info.Name()
+		if info.IsDir() {
+			if base == ".git" || base == "node_modules" || base == "vendor" && strings.Contains(filepath.ToSlash(p), "/tests/") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(base))
+		if !allowedExt[ext] {
+			return nil
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return nil
+		}
+		paths = append(paths, filepath.ToSlash(filepath.Join(vfsPrefix, rel)))
+		return nil
+	})
+	return paths
 }

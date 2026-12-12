@@ -1402,6 +1402,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
                 return jsonResponse(serializeAdminResult());
               }
               aCtx.setGlobal("hook_suffix", hookSuffix);
+              aCtx.setGlobal("page_hook", hookSuffix);
               aCtx.setGlobal("title", menu.title || menu.menuTitle || slug);
               aCtx.setGlobal("parent_file", menu.parentSlug || menu.slug);
               aCtx.callFn("set_current_screen", [hookSuffix]);
