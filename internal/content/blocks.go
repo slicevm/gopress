@@ -22,8 +22,9 @@ type BlockRenderFunc func(ctx context.Context, attrs map[string]any, innerHTML s
 
 // BlockRegistry holds dynamic Gutenberg block renderers.
 type BlockRegistry struct {
-	mu        sync.RWMutex
-	renderers map[string]BlockRenderFunc
+	mu               sync.RWMutex
+	renderers        map[string]BlockRenderFunc
+	PostRenderFilter func(ctx context.Context, blockName, html string, block Block) string
 }
 
 // NewBlockRegistry creates a BlockRegistry.
@@ -175,13 +176,22 @@ func (r *BlockRegistry) RenderBlock(ctx context.Context, b Block) (string, error
 		innerStr = b.InnerHTML
 	}
 
+	outHTML := innerStr
 	if b.BlockName != "" {
 		r.mu.RLock()
 		fn := r.renderers[b.BlockName]
+		postFilter := r.PostRenderFilter
 		r.mu.RUnlock()
 		if fn != nil {
-			return fn(ctx, b.Attrs, innerStr, b)
+			var err error
+			outHTML, err = fn(ctx, b.Attrs, innerStr, b)
+			if err != nil {
+				return "", err
+			}
+		}
+		if postFilter != nil {
+			outHTML = postFilter(ctx, b.BlockName, outHTML, b)
 		}
 	}
-	return innerStr, nil
+	return outHTML, nil
 }

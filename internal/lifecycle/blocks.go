@@ -742,22 +742,36 @@ func (e *Engine) registerCoreBlocks() {
 	})
 
 	e.Blocks.Register("core/navigation", func(ctx context.Context, attrs map[string]any, inner string, blk content.Block) (string, error) {
+		navCls := blockSupportClasses("wp-block-navigation", attrs)
+		if layout, ok := attrs["layout"].(map[string]any); ok {
+			if jc := attrStr(layout, "justifyContent", ""); jc != "" {
+				navCls += " items-justified-" + jc
+			}
+		}
 		if len(blk.InnerBlocks) > 0 {
-			return fmt.Sprintf(`<nav class="%s"><ul class="wp-block-navigation__container">%s</ul></nav>`,
-				content.EscAttr(blockSupportClasses("wp-block-navigation", attrs)), e.renderInnerBlocks(ctx, blk.InnerBlocks)), nil
+			return fmt.Sprintf(`<nav class="%s"><ul class="wp-block-navigation__container is-responsive wp-block-navigation">%s</ul></nav>`,
+				content.EscAttr(navCls), e.renderInnerBlocks(ctx, blk.InnerBlocks)), nil
 		}
 		if strings.TrimSpace(inner) != "" {
-			return fmt.Sprintf(`<nav class="%s">%s</nav>`, content.EscAttr(blockSupportClasses("wp-block-navigation", attrs)), inner), nil
+			return fmt.Sprintf(`<nav class="%s">%s</nav>`, content.EscAttr(navCls), inner), nil
 		}
 		wpq, err := e.Repo.Execute(ctx, query.QueryArgs{PostType: []string{"page"}, PostStatus: []string{"publish"}, PostsPerPage: 10, OrderBy: "menu_order", Order: "ASC"}, nil, false)
 		if err != nil {
 			return `<nav class="wp-block-navigation"></nav>`, nil
 		}
+		var frontPageID int64
+		if e.Options.GetString(ctx, "show_on_front", "posts") == "page" {
+			_, _ = fmt.Sscan(strings.TrimSpace(e.Options.GetString(ctx, "page_on_front", "0")), &frontPageID)
+		}
 		var b strings.Builder
-		fmt.Fprintf(&b, `<nav class="%s"><ul class="wp-block-navigation__container">`, content.EscAttr(blockSupportClasses("wp-block-navigation", attrs)))
+		fmt.Fprintf(&b, `<nav class="%s"><ul class="wp-block-navigation__container is-responsive wp-block-navigation">`, content.EscAttr(navCls))
 		for _, pg := range wpq.Posts {
-			b.WriteString(fmt.Sprintf(`<li class="wp-block-navigation-item"><a href="%s">%s</a></li>`,
-				content.EscURL(e.postPermalinkForBlock(ctx, pg)), content.EscHTML(pg.PostTitle)))
+			href := e.postPermalinkForBlock(ctx, pg)
+			if frontPageID > 0 && pg.ID == frontPageID {
+				href = strings.TrimRight(e.Cfg.HomeURL, "/") + "/"
+			}
+			b.WriteString(fmt.Sprintf(`<li class="wp-block-navigation-item wp-block-navigation-link"><a class="wp-block-navigation-item__content" href="%s"><span class="wp-block-navigation-item__label">%s</span></a></li>`,
+				content.EscURL(href), content.EscHTML(pg.PostTitle)))
 		}
 		b.WriteString(`</ul></nav>`)
 		return b.String(), nil
@@ -769,7 +783,7 @@ func (e *Engine) registerCoreBlocks() {
 		if label == "" {
 			return "", nil
 		}
-		return fmt.Sprintf(`<li class="wp-block-navigation-item"><a class="wp-block-navigation-item__content" href="%s">%s</a></li>`, content.EscURL(url), content.EscHTML(label)), nil
+		return fmt.Sprintf(`<li class="wp-block-navigation-item wp-block-navigation-link"><a class="wp-block-navigation-item__content" href="%s"><span class="wp-block-navigation-item__label">%s</span></a></li>`, content.EscURL(url), content.EscHTML(label)), nil
 	})
 
 	e.Blocks.Register("core/page-list", func(ctx context.Context, _ map[string]any, _ string, _ content.Block) (string, error) {
@@ -779,7 +793,7 @@ func (e *Engine) registerCoreBlocks() {
 		}
 		var b strings.Builder
 		for _, pg := range wpq.Posts {
-			fmt.Fprintf(&b, `<li class="wp-block-pages-list__item wp-block-navigation-item"><a class="wp-block-pages-list__item__link" href="%s">%s</a></li>`,
+			fmt.Fprintf(&b, `<li class="wp-block-pages-list__item wp-block-navigation-item"><a class="wp-block-pages-list__item__link wp-block-navigation-item__content" href="%s">%s</a></li>`,
 				content.EscURL(e.postPermalinkForBlock(ctx, pg)), content.EscHTML(pg.PostTitle))
 		}
 		return b.String(), nil
@@ -788,8 +802,35 @@ func (e *Engine) registerCoreBlocks() {
 	e.Blocks.Register("core/search", func(_ context.Context, attrs map[string]any, _ string, _ content.Block) (string, error) {
 		label := content.EscHTML(attrStr(attrs, "label", "Search"))
 		btn := content.EscHTML(attrStr(attrs, "buttonText", "Search"))
-		return fmt.Sprintf(`<form role="search" method="get" action="%s/" class="%s"><label class="wp-block-search__label">%s</label><input type="search" class="wp-block-search__input" name="s" /><button type="submit" class="wp-block-search__button">%s</button></form>`,
-			content.EscURL(e.Cfg.HomeURL), content.EscAttr(blockSupportClasses("wp-block-search", attrs)), label, btn), nil
+		placeholder := content.EscAttr(attrStr(attrs, "placeholder", ""))
+		showLabel := attrBool(attrs, "showLabel", true)
+		btnPos := attrStr(attrs, "buttonPosition", "button-outside")
+		useIcon := attrBool(attrs, "buttonUseIcon", false)
+
+		baseCls := "wp-block-search"
+		if btnPos == "button-only" {
+			baseCls += " wp-block-search__button-only wp-block-search__searchfield-hidden"
+		} else if btnPos == "button-inside" {
+			baseCls += " wp-block-search__button-inside"
+		} else {
+			baseCls += " wp-block-search__button-outside"
+		}
+		if useIcon {
+			baseCls += " wp-block-search__icon-button"
+		} else {
+			baseCls += " wp-block-search__text-button"
+		}
+		labelCls := "wp-block-search__label"
+		if !showLabel {
+			labelCls += " screen-reader-text"
+		}
+		btnHTML := fmt.Sprintf(`<button type="submit" class="wp-block-search__button">%s</button>`, btn)
+		if useIcon {
+			svg := `<svg class="search-icon" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M13 5c-3.3 0-6 2.7-6 6 0 1.4.5 2.7 1.3 3.7l-3.8 3.8 1.1 1.1 3.8-3.8c1 .8 2.3 1.3 3.7 1.3 3.3 0 6-2.7 6-6S16.3 5 13 5zm0 10.5c-2.5 0-4.5-2-4.5-4.5s2-4.5 4.5-4.5 4.5 2 4.5 4.5-2 4.5-4.5 4.5z"></path></svg>`
+			btnHTML = fmt.Sprintf(`<button type="submit" aria-label="%s" class="wp-block-search__button has-icon wp-element-button">%s</button>`, btn, svg)
+		}
+		return fmt.Sprintf(`<form role="search" method="get" action="%s/" class="%s"><label class="%s" for="wp-block-search__input-1">%s</label><div class="wp-block-search__inside-wrapper"><input class="wp-block-search__input" id="wp-block-search__input-1" placeholder="%s" type="search" name="s" required />%s</div></form>`,
+			content.EscURL(e.Cfg.HomeURL), content.EscAttr(blockSupportClasses(baseCls, attrs)), labelCls, label, placeholder, btnHTML), nil
 	})
 
 	for _, wrapDef := range []struct{ block, cls, defTag string }{
@@ -800,27 +841,31 @@ func (e *Engine) registerCoreBlocks() {
 	} {
 		wd := wrapDef
 		e.Blocks.Register(wd.block, func(_ context.Context, attrs map[string]any, inner string, _ content.Block) (string, error) {
-			if strings.Contains(inner, wd.cls) {
-				// Enhance existing static wrapper with FSE layout classes if missing (matching wp_render_layout_support_flag)
+			trimmed := strings.TrimSpace(inner)
+			openEnd := strings.IndexByte(trimmed, '>')
+			if openEnd > 0 && strings.Contains(trimmed[:openEnd], wd.cls) {
+				// Inspect ONLY the outer opening tag so nested child flex/grid groups never suppress parent layout classes!
+				openTag := trimmed[:openEnd]
 				if layout, ok := attrs["layout"].(map[string]any); ok {
 					var extra []string
-					if lt := attrStr(layout, "type", ""); lt != "" && !strings.Contains(inner, "is-layout-"+lt) {
+					if lt := attrStr(layout, "type", ""); lt != "" && !strings.Contains(openTag, "is-layout-"+lt) {
 						extra = append(extra, "is-layout-"+lt)
 					}
 					if cols := attrInt(layout, "columnCount", 0); cols > 0 {
 						cCls := fmt.Sprintf("columns-%d", cols)
-						if !strings.Contains(inner, cCls) {
+						if !strings.Contains(openTag, cCls) {
 							extra = append(extra, cCls)
 						}
 					}
-					if jc := attrStr(layout, "justifyContent", ""); jc != "" && !strings.Contains(inner, "is-content-justification-"+jc) {
+					if jc := attrStr(layout, "justifyContent", ""); jc != "" && !strings.Contains(openTag, "is-content-justification-"+jc) {
 						extra = append(extra, "is-content-justification-"+jc)
 					}
-					if fw := attrStr(layout, "flexWrap", ""); fw == "nowrap" && !strings.Contains(inner, "is-nowrap") {
+					if fw := attrStr(layout, "flexWrap", ""); fw == "nowrap" && !strings.Contains(openTag, "is-nowrap") {
 						extra = append(extra, "is-nowrap")
 					}
 					if len(extra) > 0 {
-						inner = strings.Replace(inner, wd.cls, wd.cls+" "+strings.Join(extra, " "), 1)
+						openTag = strings.Replace(openTag, wd.cls, wd.cls+" "+strings.Join(extra, " "), 1)
+						return openTag + trimmed[openEnd:], nil
 					}
 				}
 				return inner, nil
@@ -831,6 +876,23 @@ func (e *Engine) registerCoreBlocks() {
 			}
 			return fmt.Sprintf(`<%s class="%s">%s</%s>`, tag, content.EscAttr(blockSupportClasses(wd.cls, attrs)), inner, tag), nil
 		})
+	}
+
+	// WordPress Core render_block_{blockName} filter hook (only dispatched when a theme/plugin registered a listener)
+	e.Blocks.PostRenderFilter = func(ctx context.Context, blockName, html string, blk content.Block) string {
+		filterTag := "render_block_" + blockName
+		if !e.BaseHooks.HasFilter(filterTag) {
+			return html
+		}
+		blkMap := map[string]any{
+			"blockName": blockName,
+			"attrs":     blk.Attrs,
+			"innerHTML": blk.InnerHTML,
+		}
+		if res, err := e.BaseHooks.ApplyFilters(ctx, filterTag, html, blkMap); err == nil && res != nil {
+			return fmt.Sprint(res)
+		}
+		return html
 	}
 
 	// WordPress 6.5+ Block Bindings API (metadata.bindings.content) for paragraph & heading blocks
@@ -902,7 +964,7 @@ func (e *Engine) resolveBlockContentBinding(ctx context.Context, attrs map[strin
 		s := strings.TrimSpace(fmt.Sprint(raw))
 		if key == "new" {
 			if s == "1" || strings.EqualFold(s, "true") {
-				return "New", true
+				return " ", true
 			}
 			return "", true
 		}
@@ -912,7 +974,18 @@ func (e *Engine) resolveBlockContentBinding(ctx context.Context, attrs map[strin
 		if key == "price" {
 			var n int64
 			if _, scanErr := fmt.Sscan(s, &n); scanErr == nil && n > 0 {
-				return "$" + formatIntCommas(n), true
+				formatted := "$" + formatIntSpaces(n)
+				if entity != "" {
+					if terms, tErr := e.Repo.GetObjectTerms(ctx, p.ID, entity+"_status"); tErr == nil {
+						for _, tm := range terms {
+							if strings.EqualFold(tm.Slug, "rent") {
+								formatted += " /mo"
+								break
+							}
+						}
+					}
+				}
+				return formatted, true
 			}
 		}
 		if key == "area" {
@@ -924,6 +997,10 @@ func (e *Engine) resolveBlockContentBinding(ctx context.Context, attrs map[strin
 		return s, true
 	}
 	return "", false
+}
+
+func formatIntSpaces(n int64) string {
+	return strings.ReplaceAll(formatIntCommas(n), ",", " ")
 }
 
 func formatIntCommas(n int64) string {

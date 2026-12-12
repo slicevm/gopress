@@ -415,6 +415,9 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqHooks := e.BaseHooks.Clone()
 	reqHooks.EnableTrace(true)
 	reqAssets := assets.NewQueue()
+	siteBase := strings.TrimRight(e.Cfg.SiteURL, "/")
+	reqAssets.RegisterScript("jquery-core", siteBase+"/wp-includes/js/jquery/jquery.min.js", nil, "3.7.1", false)
+	reqAssets.RegisterScript("jquery", "", []string{"jquery-core"}, "3.7.1", false)
 
 	var qTraces []db.QueryTrace
 	var qMu sync.Mutex
@@ -806,8 +809,13 @@ func (e *Engine) renderFrontend(
 
 func (e *Engine) wrapHTMLDocument(ctx context.Context, wpq *query.WPQuery, body string, reqHooks *hooks.Registry, reqAssets *assets.Queue) string {
 	siteName := content.EscHTML(e.Options.GetString(ctx, "blogname", "GoPress"))
+	siteDesc := content.EscHTML(e.Options.GetString(ctx, "blogdescription", ""))
 	docTitle := siteName
-	if cur := wpq.CurrentPost(); cur != nil && (wpq.IsSingle || wpq.IsPage) {
+	if wpq.IsFrontPage || wpq.IsHome {
+		if siteDesc != "" {
+			docTitle = siteName + " &#8211; " + siteDesc
+		}
+	} else if cur := wpq.CurrentPost(); cur != nil && (wpq.IsSingle || wpq.IsPage) {
 		docTitle = content.EscHTML(cur.PostTitle) + " &#8211; " + siteName
 	}
 
@@ -891,7 +899,19 @@ figure{margin:0}
 .wp-block-cover__image-background,.wp-block-cover__video-background{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:0;margin:0;padding:0;border:none;max-width:none}
 .wp-block-cover__background{position:absolute;inset:0;z-index:1;opacity:.5}
 .wp-block-cover__background.has-background-dim-0{opacity:0}
+.wp-block-cover__background.has-background-dim-10{opacity:.1}
+.wp-block-cover__background.has-background-dim-20{opacity:.2}
+.wp-block-cover__background.has-background-dim-30{opacity:.3}
+.wp-block-cover__background.has-background-dim-40{opacity:.4}
+.wp-block-cover__background.has-background-dim-50{opacity:.5}
+.wp-block-cover__background.has-background-dim-60{opacity:.6}
+.wp-block-cover__background.has-background-dim-70{opacity:.7}
+.wp-block-cover__background.has-background-dim-80{opacity:.8}
+.wp-block-cover__background.has-background-dim-90{opacity:.9}
+.wp-block-cover__background.has-background-dim-100{opacity:1}
 .wp-block-cover__inner-container{position:relative;z-index:2;width:100%;color:inherit}
+.is-layout-constrained>:where(:not(.alignleft):not(.alignright):not(.alignfull)){max-width:var(--wp--style--global--content-size,1140px);margin-left:auto!important;margin-right:auto!important}
+.is-layout-constrained>.alignwide{max-width:var(--wp--style--global--wide-size,1280px);margin-left:auto!important;margin-right:auto!important}
 .is-layout-flex{display:flex;flex-wrap:wrap;align-items:center;gap:1rem}
 .is-layout-flex.is-nowrap{flex-wrap:nowrap}
 .is-layout-flex.is-content-justification-space-between{justify-content:space-between}
@@ -908,7 +928,13 @@ figure{margin:0}
 .wp-block-column{flex:1 1 0;min-width:0}
 @media (max-width:781px){.wp-block-columns{flex-wrap:wrap}.wp-block-column{flex-basis:100%}}
 .wp-block-post-featured-image img{width:100%;height:auto;display:block;object-fit:cover}
-.wp-block-navigation ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:1.25rem;align-items:center}
+.wp-block-navigation,.wp-block-navigation .wp-block-navigation__container{display:flex;flex-wrap:wrap;align-items:center;gap:1.5rem;list-style:none;margin:0;padding:0}
+.wp-block-navigation.items-justified-right{justify-content:flex-end}
+.wp-block-navigation-item__content{display:inline-flex;align-items:center;text-decoration:none}
+.wp-block-search__inside-wrapper{display:flex;align-items:center}
+.wp-block-search__button-only .wp-block-search__input{display:none}
+.wp-block-search__button.has-icon{display:inline-flex;align-items:center;justify-content:center;background:transparent;border:none;color:inherit;cursor:pointer;padding:6px;min-width:auto;min-height:auto}
+.wp-block-search__button.has-icon svg{fill:currentColor;width:20px;height:20px}
 .wp-block-buttons{display:flex;flex-wrap:wrap;gap:.75rem}
 .wp-block-button__link{display:inline-block;text-decoration:none;cursor:pointer}
 </style>

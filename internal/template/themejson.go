@@ -142,6 +142,12 @@ func emitStyleProps(styleMap map[string]any) []string {
 		if td, ok := t["textDecoration"].(string); ok && td != "" {
 			decls = append(decls, fmt.Sprintf("text-decoration: %s;", safeCSSVal(td)))
 		}
+		if tt, ok := t["textTransform"].(string); ok && tt != "" {
+			decls = append(decls, fmt.Sprintf("text-transform: %s;", safeCSSVal(tt)))
+		}
+		if fst, ok := t["fontStyle"].(string); ok && fst != "" {
+			decls = append(decls, fmt.Sprintf("font-style: %s;", safeCSSVal(fst)))
+		}
 	}
 	if sp, ok := styleMap["spacing"].(map[string]any); ok {
 		for _, prop := range []string{"padding", "margin"} {
@@ -412,8 +418,8 @@ func (tj *ThemeJSON) GenerateGlobalStylesCSS(themeBaseURL ...string) string {
 	// Core WordPress FSE Layout CSS (constrained / flex / grid / wide / full)
 	out.WriteString(`body { margin: 0; }
 .wp-site-blocks { min-height: 100vh; display: flex; flex-direction: column; }
-.is-layout-constrained > :where(:not(.alignleft):not(.alignright):not(.alignfull)) { max-width: var(--wp--style--global--content-size, 720px); margin-left: auto; margin-right: auto; }
-.is-layout-constrained > .alignwide { max-width: var(--wp--style--global--wide-size, 1280px); margin-left: auto; margin-right: auto; }
+.is-layout-constrained > :where(:not(.alignleft):not(.alignright):not(.alignfull)) { max-width: var(--wp--style--global--content-size, 720px); margin-left: auto !important; margin-right: auto !important; }
+.is-layout-constrained > .alignwide { max-width: var(--wp--style--global--wide-size, 1280px); margin-left: auto !important; margin-right: auto !important; }
 .is-layout-constrained > .alignfull { max-width: none; }
 .is-layout-flex { display: flex; flex-wrap: wrap; align-items: center; gap: var(--wp--preset--spacing--30, 1rem); }
 .is-layout-grid { display: grid; gap: var(--wp--preset--spacing--30, 1rem); }

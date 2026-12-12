@@ -547,7 +547,9 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   });
   ctx.defineFn("plugins_url", (path = "", plugin = "") => {
     let base = plugin ? ctx.normalizeVfsPath(phpStr(ctx.callFn("dirname", [plugin]))).replace(/^\/+/, "") : "plugins";
-    if (base && !base.startsWith("plugins/") && base !== "plugins" && !base.startsWith("mu-plugins/")) {
+    if (!base || base === ".") {
+      base = "plugins";
+    } else if (!base.startsWith("plugins/") && base !== "plugins" && !base.startsWith("mu-plugins/")) {
       base = "plugins/" + base;
     }
     const rel = phpStr(path).replace(/^\/+/, "");

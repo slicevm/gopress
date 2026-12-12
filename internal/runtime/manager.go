@@ -86,7 +86,8 @@ type SandboxManager struct {
 // pre_get_posts, rewrite_rules_array, plugin-internal hooks, etc.) execute natively in-process
 // inside each sandbox's bridge.hooks without reentrant Host-RPC <-> Sandbox bounces.
 func shouldRegisterEngineHook(tag string) bool {
-	if strings.HasPrefix(tag, "wp_ajax_") || strings.HasPrefix(tag, "activate_") || strings.HasPrefix(tag, "deactivate_") {
+	if strings.HasPrefix(tag, "wp_ajax_") || strings.HasPrefix(tag, "activate_") ||
+		strings.HasPrefix(tag, "deactivate_") || strings.HasPrefix(tag, "render_block_") {
 		return true
 	}
 	switch tag {
@@ -100,27 +101,27 @@ func shouldRegisterEngineHook(tag string) bool {
 	return false
 }
 
-// isCrossSandboxHook returns true for WordPress render/plugin-extension hooks that bridge across sandboxes,
-// filtering out noisy hot-path micro-filters (gettext, option_*, sanitize_*, etc.).
+// isCrossSandboxHook returns true for WordPress render/plugin/theme extension hooks that bridge
+// across sandboxes (otherHooks further restricts propagation strictly to tags listened to by a
+// different sandbox), filtering out high-frequency core micro-filters.
 func isCrossSandboxHook(tag string) bool {
-	if tag == "init" || tag == "wp_loaded" || tag == "shutdown" {
+	if tag == "" || tag == "init" || tag == "wp_loaded" || tag == "shutdown" ||
+		tag == "plugins_loaded" || tag == "after_setup_theme" || tag == "widgets_init" ||
+		tag == "admin_init" || tag == "rest_api_init" || tag == "locale" || tag == "determine_locale" {
 		return false
 	}
-	if strings.HasPrefix(tag, "option_") || strings.HasPrefix(tag, "pre_option_") ||
-		strings.HasPrefix(tag, "default_option_") || strings.HasPrefix(tag, "gettext") ||
-		strings.HasPrefix(tag, "sanitize_") || strings.HasPrefix(tag, "attribute_escape") ||
-		strings.HasPrefix(tag, "esc_") || strings.HasPrefix(tag, "pre_get_posts") ||
-		strings.HasPrefix(tag, "posts_") || strings.HasPrefix(tag, "query") {
-		return false
+	for _, pfx := range []string{
+		"option_", "pre_option_", "default_option_", "site_option_", "transient_",
+		"gettext", "ngettext", "sanitize_", "attribute_escape", "esc_",
+		"pre_get_posts", "posts_", "query", "map_meta_cap", "user_has_cap",
+		"get_post_metadata", "update_postmeta", "added_post_meta", "wp_insert_",
+		"rewrite_rules_", "clean_url",
+	} {
+		if strings.HasPrefix(tag, pfx) {
+			return false
+		}
 	}
-	switch tag {
-	case "the_content", "the_title", "wp_head", "wp_footer", "wp_body_open",
-		"body_class", "post_class", "comment_form", "comment_post",
-		"document_title_parts", "pre_get_document_title", "document_title_separator",
-		"wp_robots", "template_redirect":
-		return true
-	}
-	return strings.Contains(tag, "wpcf7_") || strings.Contains(tag, "akismet_") || strings.HasPrefix(tag, "acf/")
+	return true
 }
 
 // StartSandboxManager discovers built per-module .cas bundles, spawns & pre-warms active plugins

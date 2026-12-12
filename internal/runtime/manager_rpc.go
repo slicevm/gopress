@@ -308,7 +308,7 @@ func (m *SandboxManager) applyRemoteFilters(ctx context.Context, tag string, val
 		if hr.moduleSlug == excludeSlug {
 			continue
 		}
-		res, err := m.InvokeHook(ctx, tag, hr.callbackID, cur, args)
+		res, err := m.invokeHook(ctx, tag, hr.callbackID, false, cur, args)
 		if err == nil && res != nil {
 			cur = res
 		}
@@ -441,6 +441,10 @@ func (m *SandboxManager) doRemoteAction(ctx context.Context, tag string, args []
 // --- lifecycle.RuntimeBridge Implementation ---
 
 func (m *SandboxManager) InvokeHook(ctx context.Context, hookName, callbackID string, value any, args []any) (any, error) {
+	return m.invokeHook(ctx, hookName, callbackID, value == nil, value, args)
+}
+
+func (m *SandboxManager) invokeHook(ctx context.Context, hookName, callbackID string, isAction bool, value any, args []any) (any, error) {
 	m.mu.RLock()
 	batch, isBatch := m.hookBatchByCB[callbackID]
 	inst := m.hookByCB[callbackID]
@@ -464,7 +468,7 @@ func (m *SandboxManager) InvokeHook(ctx context.Context, hookName, callbackID st
 	} else {
 		payload["callback_id"] = callbackID
 	}
-	payload["is_action"] = value == nil
+	payload["is_action"] = isAction
 	payload["value"] = value
 	payload["args"] = args
 	var out struct {
