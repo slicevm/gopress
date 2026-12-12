@@ -2,44 +2,72 @@ name: GoPress CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
   pull_request:
-    branches: [main, master]
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
-  build-and-test:
-    name: Admin SPA + Go Core + Security + Transpiler
+  admin-spa:
+    name: React 19 Admin SPA (TypeScript + Vite)
     runs-on: ubuntu-latest
-
+    defaults:
+      run:
+        working-directory: web/admin
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: web/admin/package-lock.json
-
-      - name: Build React 19 Admin SPA (typecheck + bundle)
-        working-directory: web/admin
-        run: |
-          npm ci --no-audit --no-fund
-          npm run build
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
         with:
-          go-version-file: go.mod
+          name: admin-spa-dist
+          path: web/admin/dist
 
-      - name: Go vet
+  go-test-and-build:
+    name: Go 1.26 Vet, Unit Tests & Multi-Binary Build
+    needs: admin-spa
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: admin-spa-dist
+          path: web/admin/dist
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+      - name: Vet all packages
         run: go vet ./...
-
-      - name: Run Go unit, security, cache, cron, agent & transpiler tests
-        run: go test -race -count=1 ./internal/... ./transpiler/...
-
-      - name: Build production binaries
+      - name: Run Go core, admin, agent, security, transpiler & CLI unit tests
+        run: go test -race -count=1 ./internal/... ./transpiler/... ./cmd/...
+      - name: Build all release binaries
         run: |
-          go build -o bin/gopress ./cmd/gopress
-          go build -o bin/gopress-transpile ./cmd/gopress-transpile
+          mkdir -p bin
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/gopress ./cmd/gopress
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/gopress-transpile ./cmd/gopress-transpile
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/gopress-migrate ./cmd/gopress-migrate
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/gopress-bench ./cmd/gopress-bench
+          ls -lh bin/
+
+  docker-build:
+    name: Production Multi-Stage Docker Image
+    needs: go-test-and-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: gopress:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

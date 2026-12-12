@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-11T03:08:38Z",
+  "generated_at": "2026-12-12T03:59:55Z",
   "environment": {
     "os": "windows",
     "arch": "amd64",
@@ -29,27 +29,27 @@
       "gopress": {
         "ok_count": 100,
         "error_count": 0,
-        "warmup_ms": 867.84,
-        "p50_ms": 0.56,
-        "p95_ms": 2.1,
-        "p99_ms": 3.14,
-        "avg_ms": 0.91,
-        "rps": 8675.43,
+        "warmup_ms": 1109.96,
+        "p50_ms": 0.53,
+        "p95_ms": 2.21,
+        "p99_ms": 2.73,
+        "avg_ms": 0.86,
+        "rps": 9018.6,
         "cache_header": "HIT",
         "body_bytes": 10162
       },
       "oracle": {
         "ok_count": 20,
         "error_count": 0,
-        "warmup_ms": 4611.95,
-        "p50_ms": 425.79,
-        "p95_ms": 1324.07,
-        "p99_ms": 1356.81,
-        "avg_ms": 767.42,
-        "rps": 4.94,
+        "warmup_ms": 4586.15,
+        "p50_ms": 547.43,
+        "p95_ms": 1327.74,
+        "p99_ms": 1356.1,
+        "avg_ms": 769.93,
+        "rps": 4.99,
         "body_bytes": 50404
       },
-      "speedup": 1756.16
+      "speedup": 1807.33
     },
     {
       "name": "About Page (ACF + TSF SEO)",
@@ -58,27 +58,27 @@
       "gopress": {
         "ok_count": 100,
         "error_count": 0,
-        "warmup_ms": 710.14,
+        "warmup_ms": 806.28,
         "p50_ms": 0.53,
         "p95_ms": 1.57,
-        "p99_ms": 2.09,
-        "avg_ms": 0.76,
-        "rps": 10015.32,
+        "p99_ms": 2.1,
+        "avg_ms": 0.77,
+        "rps": 9984.92,
         "cache_header": "HIT",
-        "body_bytes": 7570
+        "body_bytes": 7637
       },
       "oracle": {
         "ok_count": 20,
         "error_count": 0,
-        "warmup_ms": 1441.37,
-        "p50_ms": 620.86,
-        "p95_ms": 1521.67,
-        "p99_ms": 1651.63,
-        "avg_ms": 816.41,
-        "rps": 4.43,
-        "body_bytes": 46687
+        "warmup_ms": 1384.05,
+        "p50_ms": 596.31,
+        "p95_ms": 1504.58,
+        "p99_ms": 1621.67,
+        "avg_ms": 756.47,
+        "rps": 4.84,
+        "body_bytes": 45104
       },
-      "speedup": 2260.79
+      "speedup": 2063
     },
     {
       "name": "Contact Page (CF7 Shortcode)",
@@ -87,27 +87,27 @@
       "gopress": {
         "ok_count": 100,
         "error_count": 0,
-        "warmup_ms": 788.21,
-        "p50_ms": 0.58,
-        "p95_ms": 4.68,
-        "p99_ms": 5.24,
-        "avg_ms": 1.24,
-        "rps": 6337.86,
+        "warmup_ms": 997.46,
+        "p50_ms": 0.54,
+        "p95_ms": 5.27,
+        "p99_ms": 6.29,
+        "avg_ms": 1.39,
+        "rps": 5611.42,
         "cache_header": "HIT",
-        "body_bytes": 9896
+        "body_bytes": 9963
       },
       "oracle": {
         "ok_count": 20,
         "error_count": 0,
-        "warmup_ms": 4511.41,
-        "p50_ms": 522.5,
-        "p95_ms": 1317.91,
-        "p99_ms": 1317.91,
-        "avg_ms": 754.21,
-        "rps": 4.68,
-        "body_bytes": 48838
+        "warmup_ms": 1404.57,
+        "p50_ms": 340.1,
+        "p95_ms": 1248.58,
+        "p99_ms": 1252.79,
+        "avg_ms": 626.05,
+        "rps": 5.43,
+        "body_bytes": 45104
       },
-      "speedup": 1354.24
+      "speedup": 1033.41
     },
     {
       "name": "WooCommerce Shop Catalog",
@@ -116,27 +116,27 @@
       "gopress": {
         "ok_count": 100,
         "error_count": 0,
-        "warmup_ms": 1288.56,
-        "p50_ms": 0.53,
-        "p95_ms": 1.55,
-        "p99_ms": 2.09,
-        "avg_ms": 0.78,
-        "rps": 10023.96,
+        "warmup_ms": 1544.48,
+        "p50_ms": 0.57,
+        "p95_ms": 2.1,
+        "p99_ms": 2.1,
+        "avg_ms": 0.82,
+        "rps": 9418.32,
         "cache_header": "HIT",
-        "body_bytes": 11199
+        "body_bytes": 11218
       },
       "oracle": {
         "ok_count": 20,
         "error_count": 0,
-        "warmup_ms": 2497.54,
-        "p50_ms": 328.18,
-        "p95_ms": 1249.76,
-        "p99_ms": 1252.47,
-        "avg_ms": 550.54,
-        "rps": 6.68,
-        "body_bytes": 48820
+        "warmup_ms": 767.31,
+        "p50_ms": 500.24,
+        "p95_ms": 1246.36,
+        "p99_ms": 1276.7,
+        "avg_ms": 694.89,
+        "rps": 5.36,
+        "body_bytes": 45104
       },
-      "speedup": 1500.59
+      "speedup": 1757.15
     },
     {
       "name": "WP Core REST API (/posts)",
@@ -145,27 +145,27 @@
       "gopress": {
         "ok_count": 100,
         "error_count": 0,
-        "warmup_ms": 369.94,
-        "p50_ms": 0.53,
-        "p95_ms": 1.56,
-        "p99_ms": 2.08,
-        "avg_ms": 0.78,
-        "rps": 9993.4,
+        "warmup_ms": 381,
+        "p50_ms": 1.04,
+        "p95_ms": 2.18,
+        "p99_ms": 2.18,
+        "avg_ms": 0.96,
+        "rps": 7823.75,
         "cache_header": "HIT",
         "body_bytes": 3016
       },
       "oracle": {
         "ok_count": 20,
         "error_count": 0,
-        "warmup_ms": 3107.8,
-        "p50_ms": 317.68,
-        "p95_ms": 1370,
-        "p99_ms": 1370.5,
-        "avg_ms": 557.65,
-        "rps": 6.82,
-        "body_bytes": 9743
+        "warmup_ms": 795.94,
+        "p50_ms": 337.08,
+        "p95_ms": 1254.97,
+        "p99_ms": 1350.01,
+        "avg_ms": 555.11,
+        "rps": 6.91,
+        "body_bytes": 45102
       },
-      "speedup": 1465.31
+      "speedup": 1132.24
     },
     {
       "name": "WooCommerce Store API (/products)",
@@ -174,27 +174,27 @@
       "gopress": {
         "ok_count": 100,
         "error_count": 0,
-        "warmup_ms": 565.35,
+        "warmup_ms": 520.78,
         "p50_ms": 0.53,
-        "p95_ms": 1.56,
-        "p99_ms": 1.59,
-        "avg_ms": 0.76,
-        "rps": 10073.94,
+        "p95_ms": 2.07,
+        "p99_ms": 2.07,
+        "avg_ms": 0.8,
+        "rps": 9591.22,
         "cache_header": "HIT",
         "body_bytes": 4320
       },
       "oracle": {
         "ok_count": 20,
         "error_count": 0,
-        "warmup_ms": 1943.65,
-        "p50_ms": 187.89,
-        "p95_ms": 787.12,
-        "p99_ms": 807.61,
-        "avg_ms": 342.56,
-        "rps": 10.91,
-        "body_bytes": 5618
+        "warmup_ms": 2153.05,
+        "p50_ms": 254.43,
+        "p95_ms": 857.66,
+        "p99_ms": 858.44,
+        "avg_ms": 364.7,
+        "rps": 10.39,
+        "body_bytes": 45102
       },
-      "speedup": 923.37
+      "speedup": 923.12
     }
   ],
   "uncached_routes": [
@@ -205,27 +205,27 @@
       "gopress": {
         "ok_count": 5,
         "error_count": 0,
-        "warmup_ms": 661.66,
-        "p50_ms": 683.27,
-        "p95_ms": 798.7,
-        "p99_ms": 798.7,
-        "avg_ms": 690.24,
-        "rps": 1.45,
+        "warmup_ms": 932.75,
+        "p50_ms": 685.31,
+        "p95_ms": 722.12,
+        "p99_ms": 722.12,
+        "avg_ms": 692.44,
+        "rps": 1.44,
         "cache_header": "BYPASS",
-        "body_bytes": 9932
+        "body_bytes": 10162
       },
       "oracle": {
         "ok_count": 5,
         "error_count": 0,
-        "warmup_ms": 2320.13,
-        "p50_ms": 2296.13,
-        "p95_ms": 2336.04,
-        "p99_ms": 2336.04,
-        "avg_ms": 1670.28,
-        "rps": 0.6,
-        "body_bytes": 50404
+        "warmup_ms": 2407.37,
+        "p50_ms": 2351.06,
+        "p95_ms": 2400.46,
+        "p99_ms": 2400.46,
+        "avg_ms": 1715.37,
+        "rps": 0.58,
+        "body_bytes": 50402
       },
-      "speedup": 2.42
+      "speedup": 2.48
     },
     {
       "name": "WooCommerce Shop (Uncached SSR)",
@@ -234,27 +234,27 @@
       "gopress": {
         "ok_count": 5,
         "error_count": 0,
-        "warmup_ms": 1407.88,
-        "p50_ms": 1129.95,
-        "p95_ms": 1308.7,
-        "p99_ms": 1308.7,
-        "avg_ms": 1168.26,
-        "rps": 0.86,
+        "warmup_ms": 1485.75,
+        "p50_ms": 1347.33,
+        "p95_ms": 1465.99,
+        "p99_ms": 1465.99,
+        "avg_ms": 1373.16,
+        "rps": 0.73,
         "cache_header": "BYPASS",
-        "body_bytes": 11199
+        "body_bytes": 11218
       },
       "oracle": {
         "ok_count": 5,
         "error_count": 0,
-        "warmup_ms": 2379.34,
-        "p50_ms": 655.6,
-        "p95_ms": 2318.57,
-        "p99_ms": 2318.57,
-        "avg_ms": 1318.29,
-        "rps": 0.76,
-        "body_bytes": 48822
+        "warmup_ms": 2394.18,
+        "p50_ms": 2309.16,
+        "p95_ms": 2428.95,
+        "p99_ms": 2428.95,
+        "avg_ms": 1682.31,
+        "rps": 0.59,
+        "body_bytes": 45104
       },
-      "speedup": 1.13
+      "speedup": 1.24
     },
     {
       "name": "WC Store API Cart (Uncached)",
@@ -263,39 +263,39 @@
       "gopress": {
         "ok_count": 5,
         "error_count": 0,
-        "warmup_ms": 702.66,
-        "p50_ms": 554.85,
-        "p95_ms": 566.1,
-        "p99_ms": 566.1,
-        "avg_ms": 552.61,
-        "rps": 1.81,
+        "warmup_ms": 783.14,
+        "p50_ms": 743.1,
+        "p95_ms": 770.35,
+        "p99_ms": 770.35,
+        "avg_ms": 727.07,
+        "rps": 1.38,
         "cache_header": "BYPASS",
         "body_bytes": 1027
       },
       "oracle": {
         "ok_count": 5,
         "error_count": 0,
-        "warmup_ms": 1773.24,
-        "p50_ms": 347.94,
-        "p95_ms": 1751.02,
-        "p99_ms": 1751.02,
-        "avg_ms": 626.12,
-        "rps": 1.6,
-        "body_bytes": 1008
+        "warmup_ms": 1663.75,
+        "p50_ms": 356.52,
+        "p95_ms": 1661.51,
+        "p99_ms": 1661.51,
+        "avg_ms": 616,
+        "rps": 1.62,
+        "body_bytes": 45102
       },
-      "speedup": 1.13
+      "speedup": 0.85
     }
   ],
   "memory": {
-    "gopress_core_rss_mb": 33.91,
-    "slice_pool_rss_mb": 544.24,
+    "gopress_core_rss_mb": 34.37,
+    "slice_pool_rss_mb": 555.13,
     "slice_process_count": 8,
-    "gopress_total_rss_mb": 578.15,
-    "total_cas_mb": 48.1,
-    "oracle_rss_mb": 275.8,
-    "oracle_mem_raw": "275.8MiB / 30.9GiB",
-    "mariadb_mem_raw": "211MiB / 30.9GiB",
-    "valkey_mem_raw": "7.051MiB / 30.9GiB"
+    "gopress_total_rss_mb": 589.5,
+    "total_cas_mb": 49.14,
+    "oracle_rss_mb": 258,
+    "oracle_mem_raw": "258MiB / 30.9GiB",
+    "mariadb_mem_raw": "216.6MiB / 30.9GiB",
+    "valkey_mem_raw": "7.004MiB / 30.9GiB"
   },
   "sandboxes": [
     {
@@ -306,8 +306,8 @@
       "status": "warm",
       "active": true,
       "warm_ready": true,
-      "boot_ms": 795,
-      "cas_bytes": 5476020,
+      "boot_ms": 859,
+      "cas_bytes": 5627636,
       "ts_files": 293,
       "exported_functions": 653,
       "shortcodes": [
@@ -330,8 +330,8 @@
       "status": "warm",
       "active": true,
       "warm_ready": true,
-      "boot_ms": 357,
-      "cas_bytes": 5151132,
+      "boot_ms": 375,
+      "cas_bytes": 5190044,
       "ts_files": 29,
       "exported_functions": 62,
       "shortcodes": [],
@@ -354,8 +354,8 @@
       "status": "warm",
       "active": true,
       "warm_ready": true,
-      "boot_ms": 375,
-      "cas_bytes": 5221993,
+      "boot_ms": 381,
+      "cas_bytes": 5276457,
       "ts_files": 276,
       "exported_functions": 35,
       "shortcodes": [
@@ -378,8 +378,8 @@
       "status": "warm",
       "active": true,
       "warm_ready": true,
-      "boot_ms": 522,
-      "cas_bytes": 5221218,
+      "boot_ms": 526,
+      "cas_bytes": 5269090,
       "ts_files": 171,
       "exported_functions": 279,
       "shortcodes": [
@@ -427,8 +427,8 @@
       "status": "warm",
       "active": true,
       "warm_ready": true,
-      "boot_ms": 333,
-      "cas_bytes": 5139638,
+      "boot_ms": 326,
+      "cas_bytes": 5174774,
       "ts_files": 1,
       "exported_functions": 3,
       "shortcodes": [],
@@ -449,8 +449,8 @@
       "status": "warm",
       "active": true,
       "warm_ready": true,
-      "boot_ms": 476,
-      "cas_bytes": 5242693,
+      "boot_ms": 497,
+      "cas_bytes": 5279877,
       "ts_files": 188,
       "exported_functions": 18,
       "shortcodes": [],
@@ -473,8 +473,8 @@
       "status": "warm",
       "active": true,
       "warm_ready": true,
-      "boot_ms": 4503,
-      "cas_bytes": 6619920,
+      "boot_ms": 4780,
+      "cas_bytes": 7254032,
       "ts_files": 3660,
       "exported_functions": 825,
       "shortcodes": [
@@ -531,7 +531,7 @@
       "active": false,
       "warm_ready": false,
       "boot_ms": 0,
-      "cas_bytes": 5230520,
+      "cas_bytes": 5276792,
       "ts_files": 48,
       "exported_functions": 0,
       "shortcodes": null,
@@ -552,8 +552,8 @@
       "status": "warm",
       "active": true,
       "warm_ready": true,
-      "boot_ms": 368,
-      "cas_bytes": 5242310,
+      "boot_ms": 357,
+      "cas_bytes": 5288710,
       "ts_files": 49,
       "exported_functions": 40,
       "shortcodes": [],
@@ -591,7 +591,7 @@
       "category": "AuthZ",
       "gopress_pass": true,
       "gopress_detail": "Blocked (HTTP 401)",
-      "oracle_detail": "Blocked (HTTP 401)"
+      "oracle_detail": "Blocked (HTTP 404)"
     },
     {
       "id": "php_source_block",
@@ -615,7 +615,7 @@
       "category": "Injection Defense",
       "gopress_pass": true,
       "gopress_detail": "Safe (HTTP 200, 0 SQL errors/hashes)",
-      "oracle_detail": "HTTP 200 (WP prepare)"
+      "oracle_detail": "HTTP 404 (WP prepare)"
     },
     {
       "id": "xss_escape",
@@ -653,10 +653,10 @@
   "security_passed": 9,
   "security_total": 9,
   "summary": {
-    "peak_gopress_rps": 10073.94,
-    "avg_cached_speedup": 1543.41,
+    "peak_gopress_rps": 9984.92,
+    "avg_cached_speedup": 1452.71,
     "best_p50_ms": 0.53,
-    "total_cas_mb": 48.1,
+    "total_cas_mb": 49.14,
     "warm_sandboxes": 8,
     "clean_php_files": 4665,
     "total_php_files": 4667,

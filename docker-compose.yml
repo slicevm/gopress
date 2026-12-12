@@ -1,0 +1,73 @@
+# One-Command GoPress Quickstart
+# Run:   docker compose up -d --build
+# Open:  http://localhost:8080/          (Live Site)
+#        http://localhost:8080/wp-admin/ (React 19 Admin SPA + Visual FSE + 4-Mode AI Agent)
+#        http://localhost:8080/_gopress/ (Live X-Ray Waterfall & Telemetry)
+#        http://localhost:8025/          (Mailpit Transactional Email Inbox)
+
+services:
+  db:
+    image: mariadb:11.4
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${GOPRESS_DB_NAME:-wordpress}
+      MARIADB_USER: ${GOPRESS_DB_USER:-wordpress}
+      MARIADB_PASSWORD: ${GOPRESS_DB_PASS:-gopress_local_pass}
+      MARIADB_ROOT_PASSWORD: ${GOPRESS_DB_ROOT_PASS:-gopress_root_pass}
+    volumes:
+      - gopress_quickstart_db:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+
+  gopress:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    ports:
+      - "${GOPRESS_PORT:-8080}:8080"
+    environment:
+      GOPRESS_ADDR: ":8080"
+      GOPRESS_SITE_URL: ${GOPRESS_SITE_URL:-http://localhost:8080}
+      GOPRESS_DB_DRIVER: "mysql"
+      GOPRESS_DB_DSN: "${GOPRESS_DB_USER:-wordpress}:${GOPRESS_DB_PASS:-gopress_local_pass}@tcp(db:3306)/${GOPRESS_DB_NAME:-wordpress}?parseTime=false"
+      GOPRESS_CACHE_URL: ${GOPRESS_CACHE_URL:-valkey://valkey:6379/0}
+      GOPRESS_PAGE_CACHE_TTL: ${GOPRESS_PAGE_CACHE_TTL:-60}
+      GOPRESS_MAIL_HOST: "mailpit"
+      GOPRESS_MAIL_PORT: "1025"
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-openai/gpt-4o-mini}
+    volumes:
+      - ./bundles:/app/bundles
+      - gopress_quickstart_uploads:/app/reference/wordpress/wp-content/uploads
+
+volumes:
+  gopress_quickstart_db:
+  gopress_quickstart_uploads:
