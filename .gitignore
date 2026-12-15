@@ -5,6 +5,10 @@ reference/
 !reference/.gitkeep
 .cache/
 
+# Local working plans, artifacts & archived leftovers
+plans/
+.archive/
+
 # Build outputs & binaries
 /bin/
 /dist/
@@ -31,11 +35,10 @@ bundles/
 env/data/
 env/.env
 
-# Node / TypeScript / Rust / Composer artifacts
+# Node / TypeScript / Composer artifacts
 node_modules/
 **/node_modules/
 *.tsbuildinfo
-runtime/slice-host/target/
 tools/php-ast-dump/vendor/
 
 # IDE & OS files

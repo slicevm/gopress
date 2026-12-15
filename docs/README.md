@@ -14,6 +14,7 @@ Welcome to **GoPress** — a WordPress-compatible Go `1.27` core paired with a P
 | **[4. Writing Native GoPress Themes](native-themes.md)** | Author zero-PHP Full Site Editing (FSE) Block Themes with `theme.json` v3, block style variations, templates, template parts, and patterns rendered natively in Go. |
 | **[5. Writing Native GoPress Plugins](native-plugins.md)** | Build native GoPress extensions in **TypeScript (SliceVM `.cas`)** or **Go Core modules** with explicit OCap capability manifests, hooks, shortcodes, blocks, and REST routes. |
 | **[6. Site Templates & Side-by-Side Comparison](site-templates.md)** | One-command boot, parity diff, and clean teardown of real multi-plugin GitHub WordPress sites (`realestate`, `community`) alongside Stock PHP 8.4 WordPress. |
+| **[7. Codebase Architecture & Repo Map](architecture.md)** | High-level map of `cmd/`, `internal/`, `transpiler/`, `runtime/`, `web/`, and local `plans/` & `.archive/` conventions. |
 
 ---
 
