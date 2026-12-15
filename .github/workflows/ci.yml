@@ -31,7 +31,7 @@ jobs:
           path: web/admin/dist
 
   go-test-and-build:
-    name: Go 1.26 Vet, Unit Tests & Multi-Binary Build
+    name: Go 1.27 Vet, Unit Tests & Multi-Binary Build
     needs: admin-spa
     runs-on: ubuntu-latest
     steps:
@@ -42,7 +42,7 @@ jobs:
           path: web/admin/dist
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26"
+          go-version: "1.27"
           cache: true
       - name: Vet all packages
         run: go vet ./...

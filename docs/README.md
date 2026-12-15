@@ -1,6 +1,6 @@
 # GoPress Documentation
 
-Welcome to **GoPress** — a WordPress-compatible Go `1.26` core paired with a PHP-to-TypeScript-to-SliceVM (`.cas`) transpiler that isolates every plugin and theme inside its own least-privilege, capability-sandboxed MicroVM.
+Welcome to **GoPress** — a WordPress-compatible Go `1.27` core paired with a PHP-to-TypeScript-to-SliceVM (`.cas`) transpiler that isolates every plugin and theme inside its own least-privilege, capability-sandboxed MicroVM.
 
 ---
 

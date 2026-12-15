@@ -7,7 +7,7 @@ COPY web/admin/ ./
 RUN npm run build
 
 # Stage 2: Build GoPress binaries (gopress, gopress-transpile, gopress-migrate)
-FROM golang:1.26-alpine AS go-builder
+FROM golang:1.27-alpine AS go-builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

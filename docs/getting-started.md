@@ -29,10 +29,10 @@ docker compose down -v
 
 ---
 
-## Option 2: Run From Source (Go 1.26 + Node 22)
+## Option 2: Run From Source (Go 1.27 + Node 22)
 
 ### Prerequisites
-- **Go `1.26+`**
+- **Go `1.27+`**
 - **Node.js `22+`** (only required when rebuilding the embedded Admin SPA in `web/admin/`)
 - **SliceVM CLI (`slice`)** on `PATH` (for running transpiled PHP/TS `.cas` plugin sandboxes)
 - **PHP `8.2+` CLI** (only required at transpile time by `gopress-transpile` for Nikic PHP-Parser AST extraction — **not** used at runtime)

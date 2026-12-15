@@ -7,7 +7,7 @@ GoPress gives plugin authors **three** clean paths — choose the one that fits 
 | Authoring Mode | Runtime | Isolation | Best For |
 | :--- | :--- | :--- | :--- |
 | **1. Native TypeScript SliceVM Plugin** *(Recommended)* | SliceVM `.cas` MicroVM | Full per-plugin OCap cage (CPU fuel, RAM, net allowlist, DB/mail gates) | Multi-tenant / user-installed plugins, zero PHP baggage, hot-swappable without recompiling GoPress |
-| **2. Native Go Core Plugin** | Compiled into GoPress binary | In-process Go `1.26` | Ultra-low-latency custom blocks, high-RPS REST endpoints, deep infrastructure integrations |
+| **2. Native Go Core Plugin** | Compiled into GoPress binary | In-process Go `1.27` | Ultra-low-latency custom blocks, high-RPS REST endpoints, deep infrastructure integrations |
 | **3. Standard WordPress PHP Plugin** | Transpiled to `.cas` | Full per-plugin OCap cage | Keeping 100% compatibility with existing WordPress.org plugins |
 
 ---
