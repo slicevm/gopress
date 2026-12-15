@@ -601,7 +601,11 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Stage 5: Render Template
-		_ = reqHooks.DoAction(ctx, "wp_enqueue_scripts", reqAssets)
+		// WordPress Core template-canvas.php order: for FSE block themes, blocks/shortcodes render FIRST
+		// so block-enqueued styles precede theme wp_enqueue_scripts (preserving theme CSS cascade priority).
+		if resolved.Kind == "php" {
+			_ = reqHooks.DoAction(ctx, "wp_enqueue_scripts", reqAssets)
+		}
 		htmlOut, err := e.renderFrontend(ctx, r, wpq, resolved, reqHooks, reqAssets, curUser)
 		if err != nil {
 			http.Error(statusCapture, "Render error: "+err.Error(), http.StatusInternalServerError)
@@ -818,6 +822,10 @@ func (e *Engine) renderFrontend(
 }
 
 func (e *Engine) wrapHTMLDocument(ctx context.Context, wpq *query.WPQuery, body string, reqHooks *hooks.Registry, reqAssets *assets.Queue) string {
+	// WordPress FSE template-canvas.php runs wp_enqueue_scripts AFTER block template rendering
+	// so theme stylesheets enqueued on wp_enqueue_scripts always cascade after plugin/block base CSS.
+	_ = reqHooks.DoAction(ctx, "wp_enqueue_scripts", reqAssets)
+
 	siteName := content.EscHTML(e.Options.GetString(ctx, "blogname", "GoPress"))
 	siteDesc := content.EscHTML(e.Options.GetString(ctx, "blogdescription", ""))
 	docTitle := siteName
@@ -833,6 +841,8 @@ func (e *Engine) wrapHTMLDocument(ctx context.Context, wpq *query.WPQuery, body 
 	e.mu.RLock()
 	tSlug, tDir, pDir := e.activeTheme, e.themeDir, e.parentThemeDir
 	e.mu.RUnlock()
+	// WordPress Core block-library layout primitives loaded BEFORE theme Global Styles (exact WP <head> cascade)
+	headExtra.WriteString(coreBlockLayoutCSS)
 	if tDir != "" || pDir != "" {
 		var userStylesJSON string
 		if gs, err := e.Repo.GetPostByPath(ctx, "wp-global-styles-"+tSlug, "wp_global_styles"); err == nil && gs != nil {
@@ -854,8 +864,6 @@ func (e *Engine) wrapHTMLDocument(ctx context.Context, wpq *query.WPQuery, body 
 			}
 		}
 	}
-	// WordPress Core block-library layout primitives so FSE covers, grids, flex groups, and responsive media never overflow
-	headExtra.WriteString(coreBlockLayoutCSS)
 	headExtra.WriteString(reqAssets.RenderStyles())
 	headExtra.WriteString(reqAssets.RenderScripts(false))
 	if filteredHead, err := reqHooks.ApplyFilters(ctx, "gopress_wp_head_buffer", ""); err == nil && filteredHead != nil {
@@ -922,7 +930,7 @@ figure{margin:0}
 .wp-block-cover__inner-container{position:relative;z-index:2;width:100%;color:inherit}
 .is-layout-constrained>:where(:not(.alignleft):not(.alignright):not(.alignfull)){max-width:var(--wp--style--global--content-size,1140px);margin-left:auto!important;margin-right:auto!important}
 .is-layout-constrained>.alignwide{max-width:var(--wp--style--global--wide-size,1280px);margin-left:auto!important;margin-right:auto!important}
-.is-layout-constrained>.alignfull{width:100%;max-width:none;margin-left:auto!important;margin-right:auto!important}
+.is-layout-constrained>.alignfull{max-width:none}
 .has-text-align-center{text-align:center}
 .has-text-align-right{text-align:right}
 .has-text-align-left{text-align:left}

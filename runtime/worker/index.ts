@@ -442,6 +442,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       }
     }
     try { ctx.callFn("do_action", ["plugins_loaded"]); } catch {}
+    try { ctx.callFn("do_action", ["wp_roles_init", ctx.callFn("wp_roles", [])]); } catch {}
 
     // 2. Load active child theme functions.php, then parent theme functions.php (exact WP order)
     if (bundle.themeFunctions) {
@@ -780,6 +781,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         }
       }
       try { aCtx.callFn("do_action", ["plugins_loaded"]); } catch {}
+      try { aCtx.callFn("do_action", ["wp_roles_init", aCtx.callFn("wp_roles", [])]); } catch {}
       try { aCtx.callFn("do_action", ["setup_theme"]); } catch {}
       try { aCtx.callFn("do_action", ["after_setup_theme"]); } catch {}
       aCtx.resetOutput();

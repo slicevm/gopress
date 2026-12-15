@@ -1058,7 +1058,7 @@ console.log(ctx.flushRootOutput());
 	gotStr := strings.TrimSpace(string(outBytes))
 	for _, want := range []string{
 		`"is_str":true`,
-		"SELECT * FROM `wp_products` WHERE slug = 'o\\\\'reilly' AND price > 19.95 AND qty = 3 AND note LIKE '%promo%' LIMIT 5",
+		"SELECT * FROM `wp_products` WHERE slug = 'o''reilly' AND price > 19.95 AND qty = 3 AND note LIKE '%promo%' LIMIT 5",
 		`Set-Cookie: wp_guest_cart=abc%7C123;`,
 		`HttpOnly; SameSite=Lax`,
 		`X-Store-Cache: HIT`,

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -272,8 +273,25 @@ func (w *WPDB) Prepare(format string, args ...any) (string, []any, error) {
 	return b.String(), bound, nil
 }
 
+var reSQLiteLikeBackslash = regexp.MustCompile(`(?i)(\bLIKE\s+'(?:[^']|'')*\\[_%\\](?:[^']|'')*')(\s+ESCAPE\b)?`)
+
+// normalizeSQLForDriver translates MySQL/WordPress-specific LIKE backslash escapes (from $wpdb->esc_like())
+// into ANSI SQLite `LIKE '...' ESCAPE '\'` syntax when running on SQLite.
+func (w *WPDB) normalizeSQLForDriver(query string) string {
+	if w.driver != "sqlite" || !strings.Contains(query, `\`) {
+		return query
+	}
+	return reSQLiteLikeBackslash.ReplaceAllStringFunc(query, func(m string) string {
+		if strings.Contains(strings.ToUpper(m), " ESCAPE") {
+			return m
+		}
+		return m + ` ESCAPE '\'`
+	})
+}
+
 // GetResults executes a parameterized query and returns all rows as maps.
 func (w *WPDB) GetResults(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
+	query = w.normalizeSQLForDriver(query)
 	start := time.Now()
 	var (
 		rows *sql.Rows
@@ -324,6 +342,7 @@ func (w *WPDB) GetRow(ctx context.Context, query string, args ...any) (map[strin
 
 // GetVar executes a query and returns the first column of the first row.
 func (w *WPDB) GetVar(ctx context.Context, query string, args ...any) (any, error) {
+	query = w.normalizeSQLForDriver(query)
 	start := time.Now()
 	var (
 		rows *sql.Rows

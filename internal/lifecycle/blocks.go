@@ -137,6 +137,9 @@ func blockSupportClasses(base string, attrs map[string]any) string {
 	}
 	if layout, ok := attrs["layout"].(map[string]any); ok {
 		if lt := attrStr(layout, "type", ""); lt != "" {
+			if lt == "constrained" {
+				cls = append(cls, "has-global-padding")
+			}
 			cls = append(cls, "is-layout-"+lt)
 		}
 		if cols := attrInt(layout, "columnCount", 0); cols > 0 {
@@ -865,6 +868,9 @@ func (e *Engine) registerCoreBlocks() {
 				if layout, ok := attrs["layout"].(map[string]any); ok {
 					var extra []string
 					if lt := attrStr(layout, "type", ""); lt != "" && !strings.Contains(openTag, "is-layout-"+lt) {
+						if lt == "constrained" && !strings.Contains(openTag, "has-global-padding") {
+							extra = append(extra, "has-global-padding")
+						}
 						extra = append(extra, "is-layout-"+lt)
 					}
 					if cols := attrInt(layout, "columnCount", 0); cols > 0 {

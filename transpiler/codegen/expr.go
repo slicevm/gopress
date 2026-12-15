@@ -339,6 +339,60 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 				args := e.emitArgs(argNodes)
 				return fmt.Sprintf("$ctx.extractInto(__ext, %s)", strings.Join(args, ", "))
 			}
+			// Special case: compact('a', 'b', ...) builds a PhpArray from local scope variables at compile time
+			if lowFn == "compact" && len(argNodes) >= 1 {
+				sc := e.curScope()
+				var stmts []string
+				var extractNames func(node astbridge.Node) bool
+				extractNames = func(node astbridge.Node) bool {
+					if node == nil {
+						return false
+					}
+					switch node.Type() {
+					case "Scalar_String":
+						vName, _ := node["value"].(string)
+						if vName == "" {
+							return true
+						}
+						ident := phpVarIdent(vName)
+						var readExpr string
+						switch {
+						case isSuperglobal(vName):
+							readExpr = fmt.Sprintf("$ctx.getGlobal(%s)", jsStr(vName))
+						case sc.globals[vName] || sc.statics[vName] || sc.refs[vName]:
+							readExpr = fmt.Sprintf("deref(%s)", ident)
+						case sc.params[vName] || sc.locals[vName]:
+							readExpr = fmt.Sprintf("(typeof %s !== \"undefined\" ? %s : undefined)", ident, ident)
+						case sc.hasExtract:
+							readExpr = fmt.Sprintf("(__ext[%s])", jsStr(vName))
+						default:
+							sc.locals[vName] = true
+							readExpr = fmt.Sprintf("(typeof %s !== \"undefined\" ? %s : undefined)", ident, ident)
+						}
+						stmts = append(stmts, fmt.Sprintf("{ const __cv = %s; if (__cv !== undefined) __ca.set(%s, __cv); }", readExpr, jsStr(vName)))
+						return true
+					case "Expr_Array":
+						for _, item := range asNodeSlice(node["items"]) {
+							if !extractNames(asNode(item["value"])) {
+								return false
+							}
+						}
+						return true
+					default:
+						return false
+					}
+				}
+				allStatic := true
+				for _, an := range argNodes {
+					if !extractNames(asNode(an["value"])) {
+						allStatic = false
+						break
+					}
+				}
+				if allStatic {
+					return fmt.Sprintf("(() => { const __ca = new PhpArray(); %s return __ca; })()", strings.Join(stmts, " "))
+				}
+			}
 			// Special case: preg_match / preg_match_all pass matches as 3rd ref arg (preserving optional 4th flags & 5th offset args!)
 			if (lowFn == "preg_match" || lowFn == "preg_match_all") && len(argNodes) >= 3 {
 				args := e.emitArgs(argNodes)

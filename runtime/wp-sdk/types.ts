@@ -5,6 +5,46 @@
 import { PhpArray, phpStr } from "../php-rt/context.ts";
 import { wpEscUrl } from "./kses.ts";
 
+export class WP_Post_Type {
+  static __php_meta = { n: "WP_Post_Type", p: "", i: [], f: 0, file: "", m: {}, pr: {} };
+  name = "";
+  label = "";
+  labels: Record<string, any> = {};
+  public = false;
+  publicly_queryable = false;
+  show_ui = false;
+  show_in_menu: boolean | string = false;
+  show_in_rest = false;
+  hierarchical = false;
+  has_archive: boolean | string = false;
+  rewrite: any = false;
+  menu_icon = "";
+  menu_position = 0;
+  _builtin = false;
+  [key: string]: any;
+  constructor(init?: Record<string, any>) {
+    if (init && typeof init === "object") Object.assign(this, init);
+  }
+}
+
+export class WP_Taxonomy {
+  static __php_meta = { n: "WP_Taxonomy", p: "", i: [], f: 0, file: "", m: {}, pr: {} };
+  name = "";
+  label = "";
+  labels: Record<string, any> = {};
+  object_type: PhpArray = new PhpArray();
+  public = true;
+  publicly_queryable = true;
+  hierarchical = false;
+  show_in_rest = false;
+  rewrite: any = false;
+  _builtin = false;
+  [key: string]: any;
+  constructor(init?: Record<string, any>) {
+    if (init && typeof init === "object") Object.assign(this, init);
+  }
+}
+
 export class WP_Error {
   errors: Record<string, string[]> = {};
   error_data: Record<string, any> = {};
@@ -266,14 +306,9 @@ export function normalizeQueryArgsForHost(plain: Record<string, any>): Record<st
 }
 
 export function escapeSqlString(s: string): string {
-  return s
-    .replace(/\\/g, "\\\\")
-    .replace(/\0/g, "\\0")
-    .replace(/\n/g, "\\n")
-    .replace(/\r/g, "\\r")
-    .replace(/'/g, "\\'")
-    .replace(/"/g, '\\"')
-    .replace(/\x1a/g, "\\Z");
+  // Standard ANSI SQL single-quote escaping works identically in both SQLite and MariaDB/MySQL
+  // without corrupting JSON/PHP-serialized double quotes (") inside LIKE queries.
+  return s.replace(/\0/g, "").replace(/'/g, "''");
 }
 
 /**

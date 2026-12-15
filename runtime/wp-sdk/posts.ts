@@ -5,7 +5,7 @@
 import { PhpArray, PhpContext, deref, phpBool, phpInt, phpStr } from "../php-rt/context.ts";
 import { HostBridge } from "./bridge.ts";
 import { formatPostPermalinkJS, formatTermLinkJS } from "./rewrite.ts";
-import { RequestState, WP_Post, WP_Term, escHtml, escUrl, normalizeQueryArgsForHost, wrapPost, wrapTerm } from "./types.ts";
+import { RequestState, WP_Post, WP_Post_Type, WP_Taxonomy, WP_Term, escHtml, escUrl, normalizeQueryArgsForHost, wrapPost, wrapTerm } from "./types.ts";
 
 export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: RequestState): void {
   // Canonical WordPress Core batch cache priming helpers (eliminates N+1 postmeta & term SQL queries!)
@@ -775,9 +775,9 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     let m = ctx.getGlobal("wp_post_types");
     if (!(m instanceof PhpArray)) {
       m = new PhpArray([
-        ["post", { name: "post", label: "Posts", public: true, publicly_queryable: true, hierarchical: false, has_archive: false, show_in_rest: true, _builtin: true }],
-        ["page", { name: "page", label: "Pages", public: true, publicly_queryable: false, hierarchical: true, has_archive: false, show_in_rest: true, _builtin: true }],
-        ["attachment", { name: "attachment", label: "Media", public: true, publicly_queryable: true, hierarchical: false, has_archive: false, show_in_rest: true, _builtin: true }],
+        ["post", new WP_Post_Type({ name: "post", label: "Posts", labels: { name: "Posts", singular_name: "Post" }, public: true, publicly_queryable: true, hierarchical: false, has_archive: false, show_in_rest: true, _builtin: true })],
+        ["page", new WP_Post_Type({ name: "page", label: "Pages", labels: { name: "Pages", singular_name: "Page" }, public: true, publicly_queryable: false, hierarchical: true, has_archive: false, show_in_rest: true, _builtin: true })],
+        ["attachment", new WP_Post_Type({ name: "attachment", label: "Media", labels: { name: "Media", singular_name: "Attachment" }, public: true, publicly_queryable: true, hierarchical: false, has_archive: false, show_in_rest: true, _builtin: true })],
       ]);
       ctx.setGlobal("wp_post_types", m);
     }
@@ -787,13 +787,33 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     let m = ctx.getGlobal("wp_taxonomies");
     if (!(m instanceof PhpArray)) {
       m = new PhpArray([
-        ["category", { name: "category", label: "Categories", public: true, publicly_queryable: true, hierarchical: true, object_type: PhpArray.from(["post"]), _builtin: true }],
-        ["post_tag", { name: "post_tag", label: "Tags", public: true, publicly_queryable: true, hierarchical: false, object_type: PhpArray.from(["post"]), _builtin: true }],
+        ["category", new WP_Taxonomy({ name: "category", label: "Categories", labels: { name: "Categories", singular_name: "Category" }, public: true, publicly_queryable: true, hierarchical: true, object_type: PhpArray.from(["post"]), _builtin: true })],
+        ["post_tag", new WP_Taxonomy({ name: "post_tag", label: "Tags", labels: { name: "Tags", singular_name: "Tag" }, public: true, publicly_queryable: true, hierarchical: false, object_type: PhpArray.from(["post"]), _builtin: true })],
       ]);
       ctx.setGlobal("wp_taxonomies", m);
     }
     return m;
   };
+  ctx.defineFn("get_page_by_path", (pagePath: string, output = "OBJECT", postType: any = "page") => {
+    const clean = phpStr(pagePath).replace(/^\/+|\/+$/g, "");
+    if (!clean) return null;
+    const leaf = clean.split("/").pop() || clean;
+    const wpdb = ctx.getGlobal("wpdb");
+    if (!wpdb || typeof wpdb.get_row !== "function") return null;
+    const types = postType instanceof PhpArray ? postType.values().map(phpStr) : [phpStr(postType || "page")];
+    const placeholders = types.map(() => "%s").join(", ");
+    const sql = wpdb.prepare(
+      `SELECT * FROM ${wpdb.posts} WHERE post_name = %s AND post_type IN (${placeholders}) AND post_status != 'trash' ORDER BY ID ASC LIMIT 1`,
+      leaf,
+      ...types
+    );
+    const row = wpdb.get_row(sql, "ARRAY_A");
+    if (!row) return null;
+    const plain = row instanceof PhpArray ? row.toPlain() : row;
+    if (phpStr(output) === "ARRAY_A") return PhpArray.from(plain);
+    if (phpStr(output) === "ARRAY_N") return PhpArray.from(Object.values(plain));
+    return new WP_Post(plain);
+  });
   getPostTypesMap();
   getTaxosMap();
   const builtinPostTypeSupports: Record<string, Set<string>> = {

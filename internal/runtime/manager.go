@@ -481,7 +481,16 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 	for _, inst := range m.instances {
 		allInsts = append(allInsts, inst)
 	}
-	sort.Slice(allInsts, func(i, j int) bool { return allInsts[i].Manifest.Slug < allInsts[j].Manifest.Slug })
+	// Canonical WordPress wp-settings.php load order: plugins ALWAYS register hooks before the active theme,
+	// so theme callbacks at equal priority (e.g. wp_enqueue_scripts at 10) cascade after plugin defaults.
+	sort.Slice(allInsts, func(i, j int) bool {
+		iTheme := allInsts[i].Manifest.Kind == "theme"
+		jTheme := allInsts[j].Manifest.Kind == "theme"
+		if iTheme != jTheme {
+			return !iTheme
+		}
+		return allInsts[i].Manifest.Slug < allInsts[j].Manifest.Slug
+	})
 
 	type batchKey struct {
 		tag      string

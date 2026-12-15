@@ -18,11 +18,20 @@ type ResolvedTemplate struct {
 	IsBlock    bool     `json:"is_block"`
 }
 
+// BlockStyleVariation represents a WordPress 6.6+ block style variation JSON (<theme>/styles/**/*.json).
+type BlockStyleVariation struct {
+	Slug       string         `json:"slug"`
+	Title      string         `json:"title"`
+	BlockTypes []string       `json:"blockTypes"`
+	Styles     map[string]any `json:"styles"`
+}
+
 // ThemeJSON represents a parsed WordPress block theme theme.json file.
 type ThemeJSON struct {
-	Version  int            `json:"version"`
-	Settings map[string]any `json:"settings"`
-	Styles   map[string]any `json:"styles"`
+	Version         int                   `json:"version"`
+	Settings        map[string]any        `json:"settings"`
+	Styles          map[string]any        `json:"styles"`
+	BlockVariations []BlockStyleVariation `json:"-"`
 }
 
 // IsBlockTheme reports whether themeDir contains a WordPress block theme (templates/index.html).

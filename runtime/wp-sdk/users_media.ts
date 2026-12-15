@@ -22,6 +22,74 @@ function deepPhpWrap(val: any): any {
 export function installUsersAndMediaAPI(ctx: PhpContext, bridge: HostBridge, state: RequestState): void {
   ctx.defineClass("WP_User", WP_User);
 
+  // Canonical WordPress Core WP_Role & WP_Roles (powers wp_roles(), wp_roles_init, add_role(), remove_role())
+  class WP_Role_RT {
+    static __php_meta = { n: "WP_Role", p: "", i: [], f: 0, file: "", m: {}, pr: {} };
+    name = "";
+    capabilities: PhpArray = new PhpArray();
+    constructor(role = "", caps?: any) {
+      this.name = phpStr(role);
+      this.capabilities = PhpArray.from(deref(caps));
+    }
+    add_cap(cap: string, grant = true) { this.capabilities.set(phpStr(cap), phpBool(grant)); }
+    remove_cap(cap: string) { this.capabilities.unset(phpStr(cap)); }
+    has_cap(cap: string) { return phpBool(this.capabilities.get(phpStr(cap))); }
+  }
+  class WP_Roles_RT {
+    static __php_meta = { n: "WP_Roles", p: "", i: [], f: 0, file: "", m: {}, pr: {} };
+    roles: PhpArray = new PhpArray();
+    role_objects: PhpArray = new PhpArray();
+    role_names: PhpArray = new PhpArray();
+    role_key = "wp_user_roles";
+    use_db = true;
+    constructor() {
+      const defaults: Array<[string, string, Record<string, boolean>]> = [
+        ["administrator", "Administrator", { manage_options: true, edit_posts: true, publish_posts: true, read: true }],
+        ["editor", "Editor", { edit_posts: true, publish_posts: true, read: true }],
+        ["author", "Author", { edit_posts: true, publish_posts: true, read: true }],
+        ["contributor", "Contributor", { edit_posts: true, read: true }],
+        ["subscriber", "Subscriber", { read: true }],
+      ];
+      for (const [slug, name, caps] of defaults) {
+        this.add_role(slug, name, PhpArray.from(caps));
+      }
+    }
+    add_role(role: string, displayName: string, capabilities?: any) {
+      const r = phpStr(role);
+      if (!r) return null;
+      const caps = PhpArray.from(deref(capabilities));
+      this.roles.set(r, PhpArray.from({ name: phpStr(displayName), capabilities: caps }));
+      const obj = new WP_Role_RT(r, caps);
+      this.role_objects.set(r, obj);
+      this.role_names.set(r, phpStr(displayName));
+      return obj;
+    }
+    remove_role(role: string) {
+      const r = phpStr(role);
+      this.roles.unset(r);
+      this.role_objects.unset(r);
+      this.role_names.unset(r);
+    }
+    get_role(role: string) { return this.role_objects.get(phpStr(role)) ?? null; }
+    is_role(role: string) { return this.role_names.has(phpStr(role)); }
+    get_names() { return this.role_names; }
+  }
+  ctx.defineClass("WP_Role", WP_Role_RT);
+  ctx.defineClass("WP_Roles", WP_Roles_RT);
+  const wpRolesInst = new WP_Roles_RT();
+  ctx.setGlobal("wp_roles", wpRolesInst);
+  ctx.defineFn("wp_roles", () => {
+    let cur = ctx.getGlobal("wp_roles");
+    if (!cur || !(cur instanceof WP_Roles_RT)) {
+      cur = wpRolesInst;
+      ctx.setGlobal("wp_roles", cur);
+    }
+    return cur;
+  });
+  ctx.defineFn("add_role", (role: string, displayName: string, caps?: any) => wpRolesInst.add_role(role, displayName, caps));
+  ctx.defineFn("remove_role", (role: string) => wpRolesInst.remove_role(role));
+  ctx.defineFn("get_role", (role: string) => wpRolesInst.get_role(role));
+
   const loadUserById = (uid: number): WP_User | null => {
     if (uid <= 0) return null;
     if (state.user && Number(state.user.id ?? state.user.ID) === uid) {

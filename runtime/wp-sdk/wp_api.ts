@@ -13,7 +13,7 @@ import { installRewriteAPI } from "./rewrite.ts";
 import { installSettingsAndMetaAPI } from "./settings_meta.ts";
 import { installTemplatesAndAssetsAPI } from "./templates_assets.ts";
 import { installUsersAndMediaAPI } from "./users_media.ts";
-import { RequestState, WP_Error, WP_Post, escapeSqlString, formatWpdbPrepare, unwrapPrepared } from "./types.ts";
+import { RequestState, WP_Error, WP_Post, WP_Post_Type, WP_Taxonomy, escapeSqlString, formatWpdbPrepare, unwrapPrepared } from "./types.ts";
 
 export { WP_Error, WP_Post, wrapPost, type RequestState } from "./types.ts";
 
@@ -49,9 +49,19 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.setGlobal("wp_version", "7.1.5");
   ctx.defineClass("WP_Error", WP_Error);
   ctx.defineClass("WP_Post", WP_Post);
+  ctx.defineClass("WP_Post_Type", WP_Post_Type);
+  ctx.defineClass("WP_Taxonomy", WP_Taxonomy);
 
-  // Global $wpdb proxy (strict parameterized SQL via GoPress Core)
-  const wpdb: Record<string, any> = {
+  // Global $wpdb proxy (strict parameterized SQL via GoPress Core, canonical `class wpdb` instance)
+  class WpdbProxy {
+    static __php_meta = { n: "wpdb", p: "", i: [], f: 0, file: "", m: {}, pr: {} };
+    [key: string]: any;
+    constructor(props: Record<string, any>) {
+      Object.assign(this, props);
+    }
+  }
+  ctx.defineClass("wpdb", WpdbProxy);
+  const wpdb: Record<string, any> = new WpdbProxy({
     prefix: "wp_",
     base_prefix: "wp_",
     blog_prefix: "wp_",
@@ -259,7 +269,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     hide_errors() { return false; },
     placeholder_escape() { return "{gopress_pct}"; },
     remove_placeholder_escape(q: string) { return phpStr(q).replace(/\{gopress_pct\}/g, "%"); },
-  };
+  });
   ctx.setGlobal("wpdb", wpdb);
 
   // WordPress dbDelta() schema installer + virtual wp-admin/includes/*.php core stubs
@@ -904,11 +914,11 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
           : "";
     const rawMenuPos = a.get("menu_position");
     const menuPosition = rawMenuPos !== null && rawMenuPos !== undefined && rawMenuPos !== "" ? Number(rawMenuPos) : 0;
-    const obj = {
+    const obj = new WP_Post_Type({
       name: n,
       label: resolvedLabel,
       singular_name: singularName,
-      labels: rawLabels instanceof PhpArray ? rawLabels.toPlain() : (rawLabels ?? {}),
+      labels: rawLabels instanceof PhpArray ? rawLabels.toPlain() : (rawLabels ?? { name: resolvedLabel, singular_name: singularName || resolvedLabel }),
       public: phpBool(a.get("public")),
       publicly_queryable: a.has("publicly_queryable") ? phpBool(a.get("publicly_queryable")) : phpBool(a.get("public")),
       show_ui: showUi,
@@ -920,7 +930,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       menu_icon: phpStr(a.get("menu_icon") || ""),
       menu_position: Number.isFinite(menuPosition) ? menuPosition : 0,
       _builtin: false,
-    };
+    });
     const ptMap = ctx.getGlobal("wp_post_types");
     if (ptMap instanceof PhpArray) ptMap.set(n, obj);
     bridge.callHostOnce(`cpt:${n}`, "register_post_type", {
@@ -950,10 +960,10 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       phpStr(labelsArr?.get?.("name") || "") ||
       phpStr(a.get("label") || "") ||
       n;
-    const obj = {
+    const obj = new WP_Taxonomy({
       name: n,
       label: resolvedLabel,
-      labels: rawLabels instanceof PhpArray ? rawLabels.toPlain() : (rawLabels ?? {}),
+      labels: rawLabels instanceof PhpArray ? rawLabels.toPlain() : (rawLabels ?? { name: resolvedLabel }),
       object_type: PhpArray.from(types),
       public: a.has("public") ? phpBool(a.get("public")) : true,
       publicly_queryable: a.has("publicly_queryable") ? phpBool(a.get("publicly_queryable")) : true,
@@ -961,7 +971,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       show_in_rest: phpBool(a.get("show_in_rest")),
       rewrite: a.get("rewrite") ?? false,
       _builtin: false,
-    };
+    });
     const txMap = ctx.getGlobal("wp_taxonomies");
     if (txMap instanceof PhpArray) txMap.set(n, obj);
     bridge.callHostOnce(`tax:${n}`, "register_taxonomy", {

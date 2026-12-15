@@ -87,7 +87,56 @@ func LoadThemeJSONMerged(themeDir, parentDir string, userStylesJSON string) (*Th
 	if merged == nil {
 		return nil, os.ErrNotExist
 	}
+	// Load WordPress 6.6+ block style variation JSON files from <parent>/styles/**/*.json and <theme>/styles/**/*.json
+	varMap := map[string]BlockStyleVariation{}
+	for _, dir := range []string{parentDir, themeDir} {
+		if dir == "" {
+			continue
+		}
+		for _, v := range LoadBlockStyleVariations(dir) {
+			key := strings.Join(v.BlockTypes, ",") + "::" + v.Slug
+			varMap[key] = v
+		}
+	}
+	if len(varMap) > 0 {
+		keys := make([]string, 0, len(varMap))
+		for k := range varMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			merged.BlockVariations = append(merged.BlockVariations, varMap[k])
+		}
+	}
 	return merged, nil
+}
+
+// LoadBlockStyleVariations recursively discovers WordPress 6.6+ block style variation JSON files
+// under <themeDir>/styles/**/*.json (files specifying both "slug" and "blockTypes").
+func LoadBlockStyleVariations(themeDir string) []BlockStyleVariation {
+	stylesDir, err := security.SafeJoin(themeDir, "styles")
+	if err != nil {
+		return nil
+	}
+	var out []BlockStyleVariation
+	_ = filepath.WalkDir(stylesDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		var v BlockStyleVariation
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil
+		}
+		if strings.TrimSpace(v.Slug) != "" && len(v.BlockTypes) > 0 && len(v.Styles) > 0 {
+			out = append(out, v)
+		}
+		return nil
+	})
+	return out
 }
 
 // LoadStyleVariations lists optional theme style variations in <themeDir>/styles/*.json.
@@ -351,8 +400,46 @@ func (tj *ThemeJSON) GenerateGlobalStylesCSS(themeBaseURL ...string) string {
 	}
 
 	// Root body styles, element styles, and block-level styles from theme.json `styles`
+	useRootPaddingAware := false
+	if tj.Settings != nil {
+		if b, ok := tj.Settings["useRootPaddingAwareAlignments"].(bool); ok && b {
+			useRootPaddingAware = true
+		}
+	}
 	if styles := tj.Styles; styles != nil {
-		bodyDecls = append(bodyDecls, emitStyleProps(styles)...)
+		// When useRootPaddingAwareAlignments is true, WordPress moves styles.spacing.padding off <body>
+		// into --wp--style--root--padding-* custom properties so .has-global-padding > .alignfull bleeds edge-to-edge.
+		rootStyles := styles
+		if useRootPaddingAware {
+			if sp, ok := styles["spacing"].(map[string]any); ok {
+				if pm, ok := sp["padding"].(map[string]any); ok {
+					for _, side := range []string{"top", "right", "bottom", "left"} {
+						if sv, ok := pm[side].(string); ok && sv != "" {
+							vars = append(vars, fmt.Sprintf("--wp--style--root--padding-%s: %s;", side, safeCSSVal(sv)))
+						}
+					}
+				} else if ps, ok := sp["padding"].(string); ok && ps != "" {
+					val := safeCSSVal(ps)
+					for _, side := range []string{"top", "right", "bottom", "left"} {
+						vars = append(vars, fmt.Sprintf("--wp--style--root--padding-%s: %s;", side, val))
+					}
+				}
+				// Clone styles without spacing.padding for <body>
+				cp := make(map[string]any, len(styles))
+				for k, v := range styles {
+					cp[k] = v
+				}
+				spCopy := make(map[string]any, len(sp))
+				for k, v := range sp {
+					if k != "padding" {
+						spCopy[k] = v
+					}
+				}
+				cp["spacing"] = spCopy
+				rootStyles = cp
+			}
+		}
+		bodyDecls = append(bodyDecls, emitStyleProps(rootStyles)...)
 
 		if elems, ok := styles["elements"].(map[string]any); ok {
 			elemSel := map[string]string{
@@ -401,7 +488,33 @@ func (tj *ThemeJSON) GenerateGlobalStylesCSS(themeBaseURL ...string) string {
 				if d := emitStyleProps(bm); len(d) > 0 {
 					extraRules = append(extraRules, fmt.Sprintf("%s { %s }", sel, strings.Join(d, " ")))
 				}
+				// Block-scoped variations inside theme.json styles.blocks.<name>.variations.<slug>
+				if varsMap, ok := bm["variations"].(map[string]any); ok {
+					vKeys := make([]string, 0, len(varsMap))
+					for k := range varsMap {
+						vKeys = append(vKeys, k)
+					}
+					sort.Strings(vKeys)
+					for _, vSlug := range vKeys {
+						if vm, ok := varsMap[vSlug].(map[string]any); ok {
+							if d := emitStyleProps(vm); len(d) > 0 {
+								extraRules = append(extraRules, formatBlockVariationRule(bName, vSlug, d))
+							}
+						}
+					}
+				}
 			}
+		}
+	}
+
+	// WordPress 6.6+ Block Style Variation JSON files (<theme>/styles/**/*.json)
+	for _, bv := range tj.BlockVariations {
+		d := emitStyleProps(bv.Styles)
+		if len(d) == 0 {
+			continue
+		}
+		for _, bt := range bv.BlockTypes {
+			extraRules = append(extraRules, formatBlockVariationRule(bt, bv.Slug, d))
 		}
 	}
 
@@ -415,7 +528,7 @@ func (tj *ThemeJSON) GenerateGlobalStylesCSS(themeBaseURL ...string) string {
 		out.WriteString(strings.Join(vars, " "))
 		out.WriteString(" }\n")
 	}
-	// Core WordPress FSE Layout CSS (constrained / flex / grid / wide / full)
+	// Core WordPress FSE Layout CSS (constrained / flex / grid / wide / full / root-padding-aware)
 	out.WriteString(`body { margin: 0; }
 .wp-site-blocks { min-height: 100vh; display: flex; flex-direction: column; }
 .is-layout-constrained > :where(:not(.alignleft):not(.alignright):not(.alignfull)) { max-width: var(--wp--style--global--content-size, 720px); margin-left: auto !important; margin-right: auto !important; }
@@ -429,6 +542,14 @@ func (tj *ThemeJSON) GenerateGlobalStylesCSS(themeBaseURL ...string) string {
 .wp-block-query-pagination-numbers { display: flex; gap: 0.5rem; }
 .wp-block-button__link { display: inline-block; padding: 0.65em 1.3em; text-decoration: none; border-radius: 4px; }
 `)
+	if useRootPaddingAware {
+		out.WriteString(`.wp-site-blocks { padding-top: var(--wp--style--root--padding-top, 0); padding-bottom: var(--wp--style--root--padding-bottom, 0); }
+.has-global-padding { padding-right: var(--wp--style--root--padding-right, 0); padding-left: var(--wp--style--root--padding-left, 0); }
+.has-global-padding > .alignfull { margin-right: calc(var(--wp--style--root--padding-right, 0px) * -1) !important; margin-left: calc(var(--wp--style--root--padding-left, 0px) * -1) !important; width: auto !important; max-width: none !important; }
+.has-global-padding :where(:not(.alignfull.is-layout-flow) > .has-global-padding:not(.wp-block-block, .alignfull)) { padding-right: 0; padding-left: 0; }
+.has-global-padding :where(:not(.alignfull.is-layout-flow) > .has-global-padding:not(.wp-block-block, .alignfull)) > .alignfull { margin-left: 0 !important; margin-right: 0 !important; }
+`)
+	}
 	if len(bodyDecls) > 0 {
 		out.WriteString("body { ")
 		out.WriteString(strings.Join(bodyDecls, " "))
@@ -443,4 +564,14 @@ func (tj *ThemeJSON) GenerateGlobalStylesCSS(themeBaseURL ...string) string {
 		out.WriteByte('\n')
 	}
 	return out.String()
+}
+
+func formatBlockVariationRule(blockName, slug string, decls []string) string {
+	short := cleanCSSSlug(strings.TrimPrefix(blockName, "core/"))
+	vSlug := cleanCSSSlug(slug)
+	body := strings.Join(decls, " ")
+	if blockName == "core/button" || short == "button" {
+		return fmt.Sprintf(".wp-block-button.is-style-%s .wp-block-button__link, .wp-block-button.is-style-%s .wp-element-button { %s }", vSlug, vSlug, body)
+	}
+	return fmt.Sprintf(".wp-block-%s.is-style-%s { %s }", short, vSlug, body)
 }

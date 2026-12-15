@@ -68,6 +68,12 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   });
   ctx.defineFn("safecss_filter_attr", (css: any) => safeCssFilterAttr(phpStr(css)));
   ctx.defineFn("wp_scrub_utf8", (s: any) => phpStr(s));
+  ctx.defineFn("number_format_i18n", (num: any, decimals: any = 0) => {
+    const n = Number(num) || 0;
+    const d = Math.max(0, phpInt(decimals));
+    const formatted = phpStr(ctx.callFn("number_format", [n, d, ".", ","]));
+    return phpStr(ctx.callFn("apply_filters", ["number_format_i18n", formatted, n, d]));
+  });
   ctx.defineFn("wp_check_invalid_utf8", (s: any) => phpStr(s));
   ctx.defineFn("wp_html_split", (s: any) => PhpArray.from(phpStr(s).split(/(<!--[\s\S]*?-->|<[^>]*>)/)));
   ctx.defineFn("force_balance_tags", (text: any) => {

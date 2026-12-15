@@ -156,6 +156,17 @@ func TestCommunityGitHubSiteEndToEndMigration(t *testing.T) {
 				t.Errorf("GET %s missing expected content %q (len=%d)", rt.Path, tok, len(body))
 			}
 		}
+		if rt.Path == "/forums/" {
+			// Verify [bbp-stats] renders real counts (3 registered users, 3 forums, 3 topics, 2 replies) and breadcrumb has Forums
+			if !strings.Contains(body, "Registered Users</dt>") || strings.Contains(body, "Registered Users</dt>\n\t<dd>\n\t\t<strong>0</strong>") {
+				t.Errorf("GET /forums/ expected non-zero Registered Users in [bbp-stats]")
+			}
+			for _, wantStat := range []string{"<strong>3</strong>", "<strong>2</strong>", "bbp-breadcrumb-current\">Forums</span>"} {
+				if !strings.Contains(body, wantStat) {
+					t.Errorf("GET /forums/ missing expected bbPress rendered markup %q", wantStat)
+				}
+			}
+		}
 		t.Logf("[HTTP] GET %-34s -> %d (%6d bytes) OK", rt.Path, rec.Code, len(body))
 	}
 }
