@@ -55,6 +55,7 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/gopress-transpile ./cmd/gopress-transpile
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/gopress-migrate ./cmd/gopress-migrate
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/gopress-bench ./cmd/gopress-bench
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/gopress-site ./cmd/gopress-site
           ls -lh bin/
 
   docker-build:

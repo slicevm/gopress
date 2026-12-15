@@ -122,6 +122,7 @@ export class PhpArray {
   readonly __isPhpArray = true;
   _dirty = false;
   _tracked = false;
+  _cursor = 0;
   private map: Map<PhpKey, any> = new Map();
   private nextInt = 0;
 

@@ -121,6 +121,16 @@ func isCrossSandboxHook(tag string) bool {
 			return false
 		}
 	}
+	for _, sfx := range []string{"_init", "_loaded", "_setup", "_activation", "_deactivation"} {
+		if strings.HasSuffix(tag, sfx) {
+			return false
+		}
+	}
+	for _, sub := range []string{"_setup_", "_register_"} {
+		if strings.Contains(tag, sub) {
+			return false
+		}
+	}
 	return true
 }
 

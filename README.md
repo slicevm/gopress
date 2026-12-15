@@ -155,6 +155,32 @@ go build -o .\bin\gopress-bench.exe ./cmd/gopress-bench
 .\bin\gopress-bench.exe --update-docs
 ```
 
+## Full Website Templates & Side-by-Side Comparison (`gopress-site`)
+
+Boot real multi-plugin GitHub WordPress websites (auto-cloned, migrated via `gopress-migrate`, transpiled into isolated `.cas` sandboxes) alongside a live **Stock PHP 8.4 WordPress Docker Oracle** in one command:
+
+| Template ID | Public GitHub Stack | PHP Files | GoPress / Oracle Ports |
+| :--- | :--- | :---: | :---: |
+| `realestate` | `south-wp` FSE + `south-listings` + `wpcasa` | `229` | `:8095` / `:8096` |
+| `community` | `OllieWP/ollie` FSE + `bbpress/bbPress` + `buddypress/BuddyPress-build` | `1,047` | `:8097` / `:8098` |
+
+```powershell
+# Build the site-template dev & comparison CLI
+go build -o .\bin\gopress-site.exe ./cmd/gopress-site
+
+# List available templates
+.\bin\gopress-site.exe list
+
+# Fetch, migrate, transpile, and boot GoPress + Stock PHP 8.4 WordPress Oracle side-by-side
+.\bin\gopress-site.exe up community --oracle
+
+# Run automated side-by-side HTTP, latency, stylesheet & content parity checks
+.\bin\gopress-site.exe compare community
+
+# Stop the PHP 8.4 WordPress Oracle container when finished
+.\bin\gopress-site.exe down community
+```
+
 ## Running Tests & Production Docker Build
 
 ```powershell

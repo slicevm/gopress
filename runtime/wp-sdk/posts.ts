@@ -59,6 +59,7 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     found_posts = 0;
     max_num_pages = 0;
     current_post = -1;
+    in_the_loop = false;
     post: WP_Post | null = null;
     query_vars: PhpArray = new PhpArray();
     queried_object: any = null;
@@ -100,6 +101,7 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
         this.found_posts = foundPosts;
         this.max_num_pages = maxNumPages;
         this.current_post = -1;
+        this.in_the_loop = false;
         this.post = null;
         return ids;
       }
@@ -111,6 +113,7 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
         this.found_posts = foundPosts;
         this.max_num_pages = maxNumPages;
         this.current_post = -1;
+        this.in_the_loop = false;
         this.post = null;
         return out;
       }
@@ -120,6 +123,7 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
       this.found_posts = foundPosts;
       this.max_num_pages = maxNumPages;
       this.current_post = -1;
+      this.in_the_loop = false;
       this.post = (wrapped.get(0) as WP_Post) ?? null;
       return wrapped;
     }
@@ -127,9 +131,21 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
       return this.posts;
     }
     have_posts(): boolean {
-      return this.current_post + 1 < this.post_count;
+      if (this.current_post + 1 < this.post_count) {
+        return true;
+      }
+      if (this.current_post + 1 === this.post_count && this.post_count > 0) {
+        ctx.callFn("do_action", ["loop_end", this]);
+        this.rewind_posts();
+      }
+      this.in_the_loop = false;
+      return false;
     }
     the_post(): WP_Post | null {
+      this.in_the_loop = true;
+      if (this.current_post === -1) {
+        ctx.callFn("do_action", ["loop_start", this]);
+      }
       if (this.current_post + 1 < this.post_count) {
         this.current_post++;
         this.post = this.posts.get(this.current_post) ?? null;
@@ -144,6 +160,7 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     }
     rewind_posts(): void {
       this.current_post = -1;
+      this.in_the_loop = false;
       this.post = this.posts.get(0) ?? null;
     }
     get(k: string, def: any = ""): any {
@@ -383,8 +400,17 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   });
   ctx.defineFn("the_excerpt", () => ctx.echo(`<p>${escHtml(ctx.callFn("get_the_excerpt"))}</p>`));
   ctx.defineFn("get_permalink", (p?: any) => {
-    const post = typeof p === "number" ? getPostRawCached(p) : (p || state.currentPost);
-    if (!post) return bridge.cfg.homeUrl + "/";
+    const rawP = deref(p);
+    let post: any;
+    if (typeof rawP === "number" || (typeof rawP === "string" && /^\d+$/.test(rawP.trim()))) {
+      const id = phpInt(rawP);
+      post = id > 0 ? getPostRawCached(id) : state.currentPost;
+    } else if (rawP && typeof rawP === "object") {
+      post = rawP;
+    } else {
+      post = state.currentPost;
+    }
+    if (!post || typeof post !== "object") return bridge.cfg.homeUrl + "/";
     const permStruct = phpStr(ctx.callFn("get_option", ["permalink_structure", "/%year%/%monthnum%/%postname%/"]));
     let primaryCat = "";
     if (post.post_type === "post" && permStruct.includes("%category%") && post.ID) {
@@ -393,10 +419,48 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
         primaryCat = phpStr(cats[0].slug);
       }
     }
-    let link = formatPostPermalinkJS(bridge.cfg.homeUrl, permStruct, post, primaryCat, "");
+    let cptSlug = "";
+    if (post.post_type && post.post_type !== "post" && post.post_type !== "page") {
+      const ptObj = getPostTypesMap().get(phpStr(post.post_type));
+      const rw = ptObj?.rewrite;
+      if (rw instanceof PhpArray && rw.has("slug")) {
+        cptSlug = phpStr(rw.get("slug"));
+      } else if (rw && typeof rw === "object" && typeof rw.slug === "string") {
+        cptSlug = rw.slug;
+      }
+    }
+    let link = formatPostPermalinkJS(bridge.cfg.homeUrl, permStruct, post, primaryCat, "", cptSlug);
     const filterName = post.post_type === "page" ? "page_link" : post.post_type === "post" ? "post_link" : "post_type_link";
     link = phpStr(ctx.callFn("apply_filters", [filterName, link, post, false]));
     return link;
+  });
+  ctx.defineFn("wp_count_posts", (type = "post", _perm = "") => {
+    const pt = phpStr(type || "post");
+    const counts: Record<string, number> = {
+      publish: 0, future: 0, draft: 0, pending: 0, private: 0, trash: 0,
+      "auto-draft": 0, inherit: 0, closed: 0, spam: 0, orphan: 0, hidden: 0,
+    };
+    const wpdb = ctx.getGlobal("wpdb");
+    if (wpdb && typeof wpdb.get_results === "function") {
+      const sql = wpdb.prepare(`SELECT post_status, COUNT(*) AS num_posts FROM ${wpdb.posts} WHERE post_type = %s GROUP BY post_status`, pt);
+      const rows = wpdb.get_results(sql, "ARRAY_A");
+      if (rows instanceof PhpArray) {
+        for (const row of rows.values()) {
+          const r = PhpArray.from(row);
+          const st = phpStr(r.get("post_status") || "");
+          if (st) counts[st] = phpInt(r.get("num_posts") ?? 0);
+        }
+      }
+    }
+    return ctx.callFn("apply_filters", ["wp_count_posts", counts, pt, phpStr(_perm)]);
+  });
+  ctx.defineFn("count_users", () => {
+    let total = 0;
+    const wpdb = ctx.getGlobal("wpdb");
+    if (wpdb && typeof wpdb.get_var === "function") {
+      total = phpInt(wpdb.get_var(`SELECT COUNT(*) FROM ${wpdb.users}`) ?? 0);
+    }
+    return PhpArray.from({ total_users: total, avail_roles: PhpArray.from({ administrator: total }) });
   });
   ctx.defineFn("the_permalink", () => ctx.echo(escUrl(ctx.callFn("get_permalink"))));
   ctx.defineFn("get_the_permalink", (p?: any) => ctx.callFn("get_permalink", [p]));

@@ -58,7 +58,11 @@ func (q *Queue) EnqueueStyle(handle, src string, deps []string, ver, media strin
 		if media == "" {
 			media = "all"
 		}
-		q.styles[handle] = &Asset{Handle: handle, Src: src, Deps: deps, Version: ver, Media: media}
+		var prevInline []string
+		if existing := q.styles[handle]; existing != nil {
+			prevInline = existing.Inline
+		}
+		q.styles[handle] = &Asset{Handle: handle, Src: src, Deps: deps, Version: ver, Media: media, Inline: prevInline}
 	}
 	for _, h := range q.enqueuedStyles {
 		if h == handle {
@@ -72,10 +76,19 @@ func (q *Queue) EnqueueStyle(handle, src string, deps []string, ver, media strin
 func (q *Queue) RegisterScript(handle, src string, deps []string, ver string, inFooter bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.scripts[handle] = &Asset{
+	prev := q.scripts[handle]
+	a := &Asset{
 		Handle: handle, Src: src, Deps: deps, Version: ver, InFooter: inFooter,
 		Localized: make(map[string]any),
 	}
+	if prev != nil {
+		a.InlineBefore = prev.InlineBefore
+		a.InlineAfter = prev.InlineAfter
+		for k, v := range prev.Localized {
+			a.Localized[k] = v
+		}
+	}
+	q.scripts[handle] = a
 }
 
 // EnqueueScript mimics wp_enqueue_script().
@@ -83,10 +96,19 @@ func (q *Queue) EnqueueScript(handle, src string, deps []string, ver string, inF
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if src != "" || q.scripts[handle] == nil {
-		q.scripts[handle] = &Asset{
+		prev := q.scripts[handle]
+		a := &Asset{
 			Handle: handle, Src: src, Deps: deps, Version: ver, InFooter: inFooter,
 			Localized: make(map[string]any),
 		}
+		if prev != nil {
+			a.InlineBefore = prev.InlineBefore
+			a.InlineAfter = prev.InlineAfter
+			for k, v := range prev.Localized {
+				a.Localized[k] = v
+			}
+		}
+		q.scripts[handle] = a
 	}
 	for _, h := range q.enqueuedScript {
 		if h == handle {
@@ -107,12 +129,12 @@ func (q *Queue) AddInlineStyle(handle, css string) {
 	if !ok {
 		st = &Asset{Handle: handle, Media: "all"}
 		q.styles[handle] = st
-		q.enqueuedStyles = append(q.enqueuedStyles, handle)
 	}
 	st.Inline = append(st.Inline, css)
 }
 
 // AddInlineScript mimics wp_add_inline_script($handle, $code, $position).
+// Matches WordPress core: attaches inline code to the handle without auto-enqueueing it.
 func (q *Queue) AddInlineScript(handle, code, position string) {
 	if handle == "" || strings.TrimSpace(code) == "" {
 		return
@@ -123,7 +145,6 @@ func (q *Queue) AddInlineScript(handle, code, position string) {
 	if !ok {
 		sc = &Asset{Handle: handle, Localized: make(map[string]any)}
 		q.scripts[handle] = sc
-		q.enqueuedScript = append(q.enqueuedScript, handle)
 	}
 	if strings.EqualFold(position, "before") {
 		sc.InlineBefore = append(sc.InlineBefore, code)

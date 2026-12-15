@@ -27,6 +27,21 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
         Boolean(d && typeof d === "object" && (typeof d.__m_count === "function" || typeof d.count === "function"))
       );
     },
+    is_iterable: (v) => {
+      const d = deref(v);
+      return (
+        d instanceof PhpArray ||
+        Array.isArray(d) ||
+        Boolean(
+          d &&
+            typeof d === "object" &&
+            (d.__isPhpGenerator ||
+              typeof d[Symbol.iterator] === "function" ||
+              typeof d.__m_rewind === "function" ||
+              typeof d.__m_getiterator === "function"),
+        )
+      );
+    },
     count,
     sizeof: count,
     in_array: (needle, hay, strict = false) => {
@@ -213,12 +228,65 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
       return out;
     },
     reset: (arrRef) => {
-      const entries = PhpArray.from(deref(arrRef)).entries();
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      arr._cursor = 0;
+      const entries = arr.entries();
       return entries.length > 0 ? entries[0][1] : false;
     },
     end: (arrRef) => {
-      const entries = PhpArray.from(deref(arrRef)).entries();
-      return entries.length > 0 ? entries[entries.length - 1][1] : false;
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      const entries = arr.entries();
+      if (entries.length === 0) {
+        arr._cursor = 0;
+        return false;
+      }
+      arr._cursor = entries.length - 1;
+      return entries[arr._cursor][1];
+    },
+    current: (arrRef) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      const entries = arr.entries();
+      if (arr._cursor < 0 || arr._cursor >= entries.length) return false;
+      return entries[arr._cursor][1];
+    },
+    pos: (arrRef) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      const entries = arr.entries();
+      if (arr._cursor < 0 || arr._cursor >= entries.length) return false;
+      return entries[arr._cursor][1];
+    },
+    key: (arrRef) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return null;
+      const entries = arr.entries();
+      if (arr._cursor < 0 || arr._cursor >= entries.length) return null;
+      return entries[arr._cursor][0];
+    },
+    next: (arrRef) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      const entries = arr.entries();
+      arr._cursor++;
+      if (arr._cursor < 0 || arr._cursor >= entries.length) {
+        arr._cursor = entries.length;
+        return false;
+      }
+      return entries[arr._cursor][1];
+    },
+    prev: (arrRef) => {
+      const arr = deref(arrRef);
+      if (!(arr instanceof PhpArray)) return false;
+      const entries = arr.entries();
+      arr._cursor--;
+      if (arr._cursor < 0 || arr._cursor >= entries.length) {
+        arr._cursor = -1;
+        return false;
+      }
+      return entries[arr._cursor][1];
     },
     sort: (arrRef) => {
       const arr = deref(arrRef);
@@ -414,14 +482,6 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
       return out;
     },
     array_sum: (arr) => PhpArray.from(deref(arr)).values().reduce((acc, v) => acc + (Number(v) || 0), 0),
-    current: (arrRef) => {
-      const entries = PhpArray.from(deref(arrRef)).entries();
-      return entries.length > 0 ? entries[0][1] : false;
-    },
-    key: (arrRef) => {
-      const entries = PhpArray.from(deref(arrRef)).entries();
-      return entries.length > 0 ? entries[0][0] : null;
-    },
     range: (start, end, step = 1) => {
       const out = new PhpArray();
       const s = phpInt(start);

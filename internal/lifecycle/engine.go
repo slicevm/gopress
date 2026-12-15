@@ -386,7 +386,11 @@ func (e *Engine) registerCoreContentFilters() {
 		return content.WPTexturize(fmt.Sprint(v)), nil
 	})
 	e.BaseHooks.AddFilter("the_content", "wpautop", 10, func(_ context.Context, v any, _ ...any) (any, error) {
-		return content.WPAutop(fmt.Sprint(v)), nil
+		s := fmt.Sprint(v)
+		if strings.Contains(s, "wp-block-") || strings.Contains(s, "<!-- wp:") {
+			return s, nil
+		}
+		return content.WPAutop(s), nil
 	})
 	e.BaseHooks.AddFilter("the_content", "do_shortcode", 11, func(ctx context.Context, v any, _ ...any) (any, error) {
 		return e.Shortcodes.DoShortcode(ctx, fmt.Sprint(v))
@@ -691,22 +695,28 @@ func (e *Engine) executeMainQuery(ctx context.Context, args query.QueryArgs, h *
 				}
 			}
 		} else {
-			// Generic Custom Post Type single permalink resolution: /{cpt_rewrite_slug}/{post_name}/
-			parts := strings.SplitN(strings.Trim(args.PageName, "/"), "/", 2)
-			if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
-				prefix, slug := parts[0], strings.Trim(parts[1], "/")
-				for _, pt := range e.Repo.PostTypes() {
-					if !pt.Public || pt.Name == "post" || pt.Name == "page" || pt.Name == "attachment" {
+			// Generic Custom Post Type single permalink resolution supporting both single-segment
+			// (/{cpt_slug}/{post_name}/) and multi-segment (/{base}/{cpt_slug}/{post_name}/) rewrite slugs
+			cleanPath := strings.Trim(args.PageName, "/")
+			for _, pt := range e.Repo.PostTypes() {
+				if !pt.Public || pt.Name == "post" || pt.Name == "page" || pt.Name == "attachment" {
+					continue
+				}
+				for _, pfx := range []string{pt.RewriteSlug, pt.Name, pt.RestBase} {
+					pfx = strings.Trim(pfx, "/")
+					if pfx == "" || !strings.HasPrefix(cleanPath, pfx+"/") {
 						continue
 					}
-					if pt.RewriteSlug == prefix || pt.Name == prefix || (pt.RestBase != "" && pt.RestBase == prefix) {
-						cptArgs := args
-						cptArgs.PageName = ""
-						cptArgs.Name = slug
-						cptArgs.PostType = []string{pt.Name}
-						if cptQ, err2 := e.Repo.Execute(ctx, cptArgs, h, true); err2 == nil && cptQ.PostCount > 0 {
-							return cptQ, nil
-						}
+					slug := strings.Trim(strings.TrimPrefix(cleanPath, pfx+"/"), "/")
+					if slug == "" || strings.Contains(slug, "/") {
+						continue
+					}
+					cptArgs := args
+					cptArgs.PageName = ""
+					cptArgs.Name = slug
+					cptArgs.PostType = []string{pt.Name}
+					if cptQ, err2 := e.Repo.Execute(ctx, cptArgs, h, true); err2 == nil && cptQ.PostCount > 0 {
+						return cptQ, nil
 					}
 				}
 			}
@@ -912,6 +922,18 @@ figure{margin:0}
 .wp-block-cover__inner-container{position:relative;z-index:2;width:100%;color:inherit}
 .is-layout-constrained>:where(:not(.alignleft):not(.alignright):not(.alignfull)){max-width:var(--wp--style--global--content-size,1140px);margin-left:auto!important;margin-right:auto!important}
 .is-layout-constrained>.alignwide{max-width:var(--wp--style--global--wide-size,1280px);margin-left:auto!important;margin-right:auto!important}
+.is-layout-constrained>.alignfull{width:100%;max-width:none;margin-left:auto!important;margin-right:auto!important}
+.has-text-align-center{text-align:center}
+.has-text-align-right{text-align:right}
+.has-text-align-left{text-align:left}
+.wp-block-site-title a{text-decoration:none;color:inherit}
+[style*="border-top-width"]{border-top-style:solid}
+[style*="border-bottom-width"]{border-bottom-style:solid}
+[style*="border-left-width"]{border-left-style:solid}
+[style*="border-right-width"]{border-right-style:solid}
+.wp-block-social-links{display:flex;flex-wrap:wrap;gap:.5rem;list-style:none;padding:0;margin:0}
+.wp-social-link a{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border-radius:9999px;background:#14111f;color:#fff;text-decoration:none}
+.wp-social-link svg{width:18px;height:18px;fill:currentColor}
 .is-layout-flex{display:flex;flex-wrap:wrap;align-items:center;gap:1rem}
 .is-layout-flex.is-nowrap{flex-wrap:nowrap}
 .is-layout-flex.is-content-justification-space-between{justify-content:space-between}

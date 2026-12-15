@@ -17,7 +17,8 @@ export function formatPostPermalinkJS(
   permalinkStructure: string,
   post: any,
   primaryCategory = "",
-  authorNicename = ""
+  authorNicename = "",
+  cptRewriteSlug = ""
 ): string {
   const base = homeUrl.replace(/\/+$/, "");
   const structStr = permalinkStructure.trim();
@@ -38,7 +39,8 @@ export function formatPostPermalinkJS(
     return `${base}/${postName}${trailingSlash}`;
   }
   if (postType !== "post") {
-    return `${base}/${postType}/${postName}${trailingSlash}`;
+    const slugPrefix = (cptRewriteSlug || postType).replace(/^\/+|\/+$/g, "");
+    return `${base}/${slugPrefix}/${postName}${trailingSlash}`;
   }
 
   const rawDate = phpStr(post?.post_date || "");

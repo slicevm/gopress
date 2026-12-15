@@ -594,6 +594,7 @@ func (m *SandboxManager) InvokeShortcode(ctx context.Context, tag string, atts m
 	inst.lastRoutingVer.Store(curRoutingVer)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
 	if !out.OK {
+		log.Printf("[gopress:sandbox] InvokeShortcode(%s, %s) FAILED: %s", inst.Manifest.Slug, tag, out.Error)
 		return "", fmt.Errorf("shortcode[%s] %s: %s", inst.Manifest.Slug, tag, out.Error)
 	}
 	return out.HTML, nil

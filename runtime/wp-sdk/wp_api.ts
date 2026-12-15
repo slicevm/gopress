@@ -294,9 +294,49 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("__return_empty_string", () => "");
   ctx.defineFn("__return_null", () => null);
 
-  // Hooks API (Local + O(1) Cross-Sandbox Bridge)
+  // Hooks API (Local + O(1) Cross-Sandbox Bridge + Canonical $GLOBALS['wp_filter'] / WP_Hook sync)
+  class WP_Hook {
+    callbacks: PhpArray = new PhpArray();
+    has_filters(): boolean { return this.callbacks.length > 0; }
+    __m_has_filters(): boolean { return this.callbacks.length > 0; }
+  }
+  if (!ctx.classes.has("wp_hook")) {
+    ctx.defineClass("WP_Hook", WP_Hook);
+  }
+  const wpFilterGlobal = new PhpArray();
+  ctx.setGlobal("wp_filter", wpFilterGlobal);
+  ctx.setGlobal("merged_filters", new PhpArray());
+  ctx.setGlobal("wp_current_filter", new PhpArray());
+
+  const syncWpFilter = (tag: string) => {
+    const list = bridge.hooks.get(tag);
+    if (!list || list.length === 0) {
+      wpFilterGlobal.unset(tag);
+      return;
+    }
+    let hookObj = wpFilterGlobal.get(tag);
+    if (!hookObj || !(hookObj instanceof WP_Hook)) {
+      hookObj = new WP_Hook();
+      wpFilterGlobal.set(tag, hookObj);
+    }
+    const cbs = new PhpArray();
+    for (const r of list) {
+      let bucket = cbs.get(r.priority);
+      if (!(bucket instanceof PhpArray)) {
+        bucket = new PhpArray();
+        cbs.set(r.priority, bucket);
+      }
+      bucket.set(r.id, PhpArray.from({ function: r.cb, accepted_args: r.acceptedArgs }));
+    }
+    hookObj.callbacks = cbs;
+  };
+
   const addHook = (tag: string, cb: any, priority = 10, acceptedArgs = 1) => {
-    bridge.registerHook(phpStr(tag), cb, phpInt(priority) || 10, phpInt(acceptedArgs) || 1);
+    const t = phpStr(tag);
+    const prio = priority === undefined || priority === null ? 10 : phpInt(priority);
+    const nargs = acceptedArgs === undefined || acceptedArgs === null ? 1 : phpInt(acceptedArgs);
+    bridge.registerHook(t, cb, prio, nargs);
+    syncWpFilter(t);
     return true;
   };
   ctx.defineFn("add_filter", addHook);
@@ -323,12 +363,14 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("doing_filter", (tag?: string) => (tag ? bridge.filterStack.includes(phpStr(tag)) : bridge.filterStack.length > 0));
   ctx.defineFn("doing_action", (tag?: string) => ctx.callFn("doing_filter", tag ? [tag] : []));
   ctx.defineFn("remove_filter", (tag: string, cb: any, priority = 10) => {
-    const list = bridge.hooks.get(phpStr(tag));
+    const t = phpStr(tag);
+    const list = bridge.hooks.get(t);
     if (!list) return false;
-    const prio = phpInt(priority) || 10;
+    const prio = priority === undefined || priority === null ? 10 : phpInt(priority);
     const idx = list.findIndex((r) => r.priority === prio && (matchCb(r.cb, cb) || String(r.cb) === String(cb)));
     if (idx < 0) return false;
     list.splice(idx, 1);
+    syncWpFilter(t);
     return true;
   });
   ctx.defineFn("remove_action", (tag: string, cb: any, priority = 10) => ctx.callFn("remove_filter", [tag, cb, priority]));
@@ -340,6 +382,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       const list = bridge.hooks.get(t);
       if (list) bridge.hooks.set(t, list.filter((r) => r.priority !== phpInt(priority)));
     }
+    syncWpFilter(t);
     return true;
   });
   ctx.defineFn("remove_all_actions", (tag: string, priority?: any) => ctx.callFn("remove_all_filters", [tag, priority]));
@@ -865,7 +908,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       name: n,
       label: resolvedLabel,
       singular_name: singularName,
-      labels: rawLabels ?? {},
+      labels: rawLabels instanceof PhpArray ? rawLabels.toPlain() : (rawLabels ?? {}),
       public: phpBool(a.get("public")),
       publicly_queryable: a.has("publicly_queryable") ? phpBool(a.get("publicly_queryable")) : phpBool(a.get("public")),
       show_ui: showUi,
@@ -910,7 +953,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     const obj = {
       name: n,
       label: resolvedLabel,
-      labels: rawLabels ?? {},
+      labels: rawLabels instanceof PhpArray ? rawLabels.toPlain() : (rawLabels ?? {}),
       object_type: PhpArray.from(types),
       public: a.has("public") ? phpBool(a.get("public")) : true,
       publicly_queryable: a.has("publicly_queryable") ? phpBool(a.get("publicly_queryable")) : true,

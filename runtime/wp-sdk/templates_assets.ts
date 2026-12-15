@@ -63,6 +63,8 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     }
     return located;
   });
+  if (!ctx.constants.has("WP_USE_THEMES")) ctx.constants.set("WP_USE_THEMES", true);
+  ctx.defineFn("wp_using_themes", () => !state.isAdmin && phpBool(ctx.constants.get("WP_USE_THEMES") ?? true));
   ctx.defineFn("load_template", (templateFile: string, requireOnce = true, args: any = new PhpArray()) => {
     const path = phpStr(templateFile);
     if (!path) return;
@@ -221,6 +223,17 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     if (!bridge.enqueuedStyles.some((e) => e.handle === h)) bridge.enqueuedStyles.push(rec);
   });
   ctx.defineFn("wp_style_add_data", () => true);
+  ctx.defineFn("wp_enqueue_block_style", (blockName: string, args: any) => {
+    const a = PhpArray.from(deref(args));
+    const handle = phpStr(a.get("handle") || `wp-block-${phpStr(blockName).replace(/[^a-z0-9_-]+/gi, "-")}`);
+    const src = phpStr(a.get("src") || "");
+    const deps = a.get("deps") ?? new PhpArray();
+    const ver = phpStr(a.get("ver") || "");
+    const media = phpStr(a.get("media") || "all");
+    if (!handle || !src) return;
+    ctx.callFn("wp_register_style", [handle, src, deps, ver, media]);
+    ctx.callFn("wp_enqueue_style", [handle, src, deps, ver, media]);
+  });
   ctx.defineFn("wp_add_inline_style", (handle: string, css: string) => {
     const h = phpStr(handle);
     const list = bridge.inlineStyles.get(h) ?? [];
@@ -285,7 +298,6 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     return true;
   });
   ctx.defineFn("wp_script_add_data", () => true);
-  ctx.defineFn("wp_style_add_data", () => true);
   ctx.defineFn("wp_set_script_translations", () => true);
   ctx.defineFn("wp_print_styles", () => true);
   ctx.defineFn("wp_print_scripts", () => true);

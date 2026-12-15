@@ -63,7 +63,15 @@ func CandidatesForQuery(q *query.WPQuery) []string {
 	case q.IsSearch:
 		c = append(c, "search")
 	case q.IsFrontPage:
-		c = append(c, "front-page", "home")
+		c = append(c, "front-page")
+		if q.IsPage && cur != nil {
+			if cur.PostName != "" {
+				c = append(c, "page-"+cur.PostName)
+			}
+			c = append(c, "page", "singular")
+		} else {
+			c = append(c, "home")
+		}
 	case q.IsHome:
 		c = append(c, "home")
 	case q.IsSingle && cur != nil:

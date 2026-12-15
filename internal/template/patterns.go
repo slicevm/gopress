@@ -142,7 +142,7 @@ func EvaluatePatternMarkup(raw, themeURL, homeURL string) string {
 			}
 		case strings.Contains(lower, "esc_html") || strings.Contains(lower, "esc_attr"):
 			if len(strs) > 0 {
-				return html.EscapeString(strs[0])
+				return escHTMLNoDoubleEncode(strs[0])
 			}
 		case strings.Contains(lower, "__(") || strings.Contains(lower, "_e(") || strings.Contains(lower, "_x("):
 			if len(strs) > 0 {
@@ -151,6 +151,25 @@ func EvaluatePatternMarkup(raw, themeURL, homeURL string) string {
 		}
 		return ""
 	})
+}
+
+var htmlEntityRe = regexp.MustCompile(`&(?:[a-zA-Z][a-zA-Z0-9]+|#\d+|#x[0-9a-fA-F]+);`)
+
+// escHTMLNoDoubleEncode mirrors PHP's htmlspecialchars(..., ENT_QUOTES, 'UTF-8', false) / WP esc_html(),
+// preserving already-encoded HTML entities like &nbsp; or &#8211;.
+func escHTMLNoDoubleEncode(s string) string {
+	if !strings.Contains(s, "&") {
+		return html.EscapeString(s)
+	}
+	var out strings.Builder
+	last := 0
+	for _, loc := range htmlEntityRe.FindAllStringIndex(s, -1) {
+		out.WriteString(html.EscapeString(s[last:loc[0]]))
+		out.WriteString(s[loc[0]:loc[1]])
+		last = loc[1]
+	}
+	out.WriteString(html.EscapeString(s[last:]))
+	return out.String()
 }
 
 func extractPHPStrings(code string) []string {
