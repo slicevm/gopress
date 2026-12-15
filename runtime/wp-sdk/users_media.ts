@@ -251,6 +251,77 @@ export function installUsersAndMediaAPI(ctx: PhpContext, bridge: HostBridge, sta
       ["error", false],
     ]);
   });
+  ctx.defineFn("wp_get_upload_dir", () => ctx.callFn("wp_upload_dir", []));
+  // Bridge static asset writes/reads under wp-content/uploads/ (e.g. Elementor post-N.css)
+  // to GoPress Core's zero-trust OCap uploads storage so compiled CSS is served directly at 0.1ms.
+  const uploadRelOf = (p: any): string => {
+    const norm = ctx.normalizeVfsPath(phpStr(p));
+    return norm.startsWith("uploads/") ? norm.slice("uploads/".length) : "";
+  };
+  const origPut = ctx.functions.get("file_put_contents");
+  ctx.defineFn("file_put_contents", (p: string, data: any) => {
+    const s = phpStr(data);
+    const rel = uploadRelOf(p);
+    if (rel) {
+      ctx.vfsFiles.set("uploads/" + rel, s);
+      const written = bridge.callHost("write_upload_file", { rel, content: s });
+      return typeof written === "number" ? written : s.length;
+    }
+    return origPut ? origPut(p, data) : s.length;
+  });
+  const origGet = ctx.functions.get("file_get_contents");
+  ctx.defineFn("file_get_contents", (p: string) => {
+    const rel = uploadRelOf(p);
+    if (rel) {
+      const cached = ctx.vfsFiles.get("uploads/" + rel);
+      if (cached !== undefined) return cached;
+      const raw = bridge.callHost("read_upload_file", { rel });
+      if (typeof raw === "string") {
+        ctx.vfsFiles.set("uploads/" + rel, raw);
+        return raw;
+      }
+      return false;
+    }
+    return origGet ? origGet(p) : false;
+  });
+  const origExists = ctx.functions.get("file_exists");
+  ctx.defineFn("file_exists", (p: string) => {
+    const rel = uploadRelOf(p);
+    if (rel) {
+      if (ctx.vfsFiles.has("uploads/" + rel)) return true;
+      const raw = bridge.callHost("read_upload_file", { rel });
+      if (typeof raw === "string") {
+        ctx.vfsFiles.set("uploads/" + rel, raw);
+        return true;
+      }
+      return false;
+    }
+    return origExists ? origExists(p) : false;
+  });
+  const origIsWritable = ctx.functions.get("is_writable");
+  ctx.defineFn("wp_mkdir_p", (p: any) => {
+    const norm = ctx.normalizeVfsPath(phpStr(p)).replace(/\/+$/, "");
+    if (norm) ctx.vfsDirs.add(norm);
+    return true;
+  });
+  ctx.defineFn("wp_is_writable", (p: string) => ctx.callFn("is_writable", [p]));
+  ctx.defineFn("wp_delete_file", (p: string) => { ctx.callFn("unlink", [p]); });
+  ctx.defineFn("is_writable", (p: string) => {
+    const norm = ctx.normalizeVfsPath(phpStr(p));
+    if (norm === "uploads" || norm.startsWith("uploads/")) return true;
+    return origIsWritable ? origIsWritable(p) : false;
+  });
+  ctx.defineFn("is_writeable", (p: string) => ctx.callFn("is_writable", [p]));
+  const origUnlink = ctx.functions.get("unlink");
+  ctx.defineFn("unlink", (p: string) => {
+    const rel = uploadRelOf(p);
+    if (rel) {
+      ctx.vfsFiles.delete("uploads/" + rel);
+      bridge.callHost("delete_upload_file", { rel });
+      return true;
+    }
+    return origUnlink ? origUnlink(p) : true;
+  });
   ctx.defineFn("get_site_icon_url", () => {
     const iconId = phpInt(ctx.callFn("get_option", ["site_icon", 0]));
     if (iconId > 0) {

@@ -183,11 +183,19 @@ func (q *Queue) LocalizeScript(handle, objectName string, data any) bool {
 
 // RenderStyles returns HTML <link> tags in dependency order for wp_head.
 func (q *Queue) RenderStyles() string {
+	return q.RenderStylesExcluding(nil)
+}
+
+// RenderStylesExcluding returns HTML <link> tags skipping any handles already rendered locally.
+func (q *Queue) RenderStylesExcluding(skip map[string]bool) string {
 	q.mu.RLock()
 	defer q.mu.RUnlock()
 	ordered := resolveOrder(q.enqueuedStyles, q.styles)
 	var b strings.Builder
 	for _, a := range ordered {
+		if skip[a.Handle] {
+			continue
+		}
 		if a.Src != "" {
 			href := withVersion(a.Src, a.Version)
 			fmt.Fprintf(&b, "<link rel='stylesheet' id='%s-css' href='%s' media='%s' />\n",
@@ -203,12 +211,17 @@ func (q *Queue) RenderStyles() string {
 
 // RenderScripts returns HTML <script> tags for header (inFooter=false) or footer (inFooter=true).
 func (q *Queue) RenderScripts(inFooter bool) string {
+	return q.RenderScriptsExcluding(inFooter, nil)
+}
+
+// RenderScriptsExcluding returns HTML <script> tags skipping handles already rendered locally.
+func (q *Queue) RenderScriptsExcluding(inFooter bool, skip map[string]bool) string {
 	q.mu.RLock()
 	defer q.mu.RUnlock()
 	ordered := resolveOrder(q.enqueuedScript, q.scripts)
 	var b strings.Builder
 	for _, a := range ordered {
-		if a.InFooter != inFooter {
+		if a.InFooter != inFooter || skip[a.Handle] {
 			continue
 		}
 		for objName, data := range a.Localized {

@@ -2,7 +2,7 @@
  * @gopress/wp-sdk — Theme Templates, Menus, Enqueued Assets & Admin Screens
  */
 
-import { PhpArray, PhpContext, deref, phpBool, phpStr } from "../php-rt/context.ts";
+import { PhpArray, PhpContext, deref, phpBool, phpInt, phpStr } from "../php-rt/context.ts";
 import { HostBridge } from "./bridge.ts";
 import { RequestState, escHtml, escUrl } from "./types.ts";
 
@@ -96,6 +96,19 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
       : siteName;
     ctx.echo(`<title>${title}</title>\n`);
     ctx.callFn("do_action", ["wp_head"]);
+    // Print cross-sandbox plugin stylesheets/scripts collected by Go Core BEFORE theme stylesheets
+    // so active theme CSS cascades after plugin defaults (canonical WordPress order).
+    const localStyleHandles = bridge.enqueuedStyles.map((s) => s.handle);
+    const localScriptHandles = bridge.enqueuedScripts.filter((s) => !s.inFooter).map((s) => s.handle);
+    const crossHead = bridge.callHost("render_enqueued_assets", {
+      in_footer: false,
+      exclude_styles: localStyleHandles,
+      exclude_scripts: localScriptHandles,
+    });
+    if (crossHead && typeof crossHead === "object") {
+      if (typeof crossHead.styles_html === "string" && crossHead.styles_html) ctx.echo(crossHead.styles_html);
+      if (typeof crossHead.scripts_html === "string" && crossHead.scripts_html) ctx.echo(crossHead.scripts_html);
+    }
     for (const s of bridge.enqueuedStyles) {
       if (s.src) {
         const href = s.ver ? `${s.src}${s.src.includes("?") ? "&" : "?"}ver=${encodeURIComponent(s.ver)}` : s.src;
@@ -114,6 +127,14 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
   });
   ctx.defineFn("wp_footer", () => {
     ctx.callFn("do_action", ["wp_footer"]);
+    const localFooterHandles = bridge.enqueuedScripts.filter((s) => s.inFooter).map((s) => s.handle);
+    const crossFoot = bridge.callHost("render_enqueued_assets", {
+      in_footer: true,
+      exclude_scripts: localFooterHandles,
+    });
+    if (crossFoot && typeof crossFoot === "object" && typeof crossFoot.scripts_html === "string" && crossFoot.scripts_html) {
+      ctx.echo(crossFoot.scripts_html);
+    }
     for (const loc of bridge.localizedScripts) {
       ctx.echo(`<script id='${escHtml(loc.handle)}-js-extra'>var ${loc.objectName} = ${JSON.stringify(loc.data)};</script>\n`);
     }
@@ -173,6 +194,18 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
   ctx.defineFn("has_nav_menu", (loc: string) => bridge.navMenus.has(phpStr(loc)));
   ctx.defineFn("wp_nav_menu", (args: any = new PhpArray()) => {
     const a = PhpArray.from(deref(args));
+    // Canonical WordPress Core behavior: when fallback_cb is explicitly false and no nav menu
+    // is assigned to the requested theme_location, return false instead of synthesizing a page list.
+    const fallbackCb = a.has("fallback_cb") ? deref(a.get("fallback_cb")) : "wp_page_menu";
+    const themeLoc = a.has("theme_location") ? phpStr(a.get("theme_location")) : "";
+    if (fallbackCb === false || fallbackCb === "" || fallbackCb === null) {
+      let hasAssigned = false;
+      if (themeLoc) {
+        const locs = ctx.callFn("get_theme_mod", ["nav_menu_locations", new PhpArray()]);
+        if (locs instanceof PhpArray && phpInt(locs.get(themeLoc)) > 0) hasAssigned = true;
+      }
+      if (!hasAssigned) return false;
+    }
     const menuClass = escHtml(phpStr(a.get("menu_class") || "menu-wrapper"));
     const containerVal = a.has("container") ? a.get("container") : "div";
     const containerClass = escHtml(phpStr(a.get("container_class") || "primary-menu-container"));
@@ -207,6 +240,16 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     });
     return true;
   });
+  const enqueueStyleWithDeps = (h: string, seen = new Set<string>()) => {
+    if (!h || seen.has(h)) return;
+    seen.add(h);
+    const rec = bridge.registeredStyles.get(h);
+    if (!rec) return;
+    for (const dep of rec.deps) {
+      if (dep && bridge.registeredStyles.has(dep)) enqueueStyleWithDeps(dep, seen);
+    }
+    if (!bridge.enqueuedStyles.some((e) => e.handle === h)) bridge.enqueuedStyles.push(rec);
+  };
   ctx.defineFn("wp_enqueue_style", (handle: string, src = "", deps: any = [], ver = "", media = "all") => {
     const h = phpStr(handle);
     let rec = bridge.registeredStyles.get(h);
@@ -220,7 +263,7 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
       };
       bridge.registeredStyles.set(h, rec);
     }
-    if (!bridge.enqueuedStyles.some((e) => e.handle === h)) bridge.enqueuedStyles.push(rec);
+    enqueueStyleWithDeps(h);
   });
   ctx.defineFn("wp_style_add_data", () => true);
   ctx.defineFn("wp_enqueue_block_style", (blockName: string, args: any) => {
@@ -256,6 +299,16 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     });
     return true;
   });
+  const enqueueScriptWithDeps = (h: string, seen = new Set<string>()) => {
+    if (!h || seen.has(h)) return;
+    seen.add(h);
+    const rec = bridge.registeredScripts.get(h);
+    if (!rec) return;
+    for (const dep of rec.deps) {
+      if (dep && bridge.registeredScripts.has(dep)) enqueueScriptWithDeps(dep, seen);
+    }
+    if (!bridge.enqueuedScripts.some((e) => e.handle === h)) bridge.enqueuedScripts.push(rec);
+  };
   ctx.defineFn("wp_enqueue_script", (handle: string, src = "", deps: any = [], ver = "", inFooter: any = false) => {
     const h = phpStr(handle);
     let rec = bridge.registeredScripts.get(h);
@@ -269,7 +322,7 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
       };
       bridge.registeredScripts.set(h, rec);
     }
-    if (!bridge.enqueuedScripts.some((e) => e.handle === h)) bridge.enqueuedScripts.push(rec);
+    enqueueScriptWithDeps(h);
   });
   ctx.defineFn("wp_add_inline_script", (handle: string, data: string, position = "after") => {
     const h = phpStr(handle);
@@ -287,8 +340,18 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     }
     return true;
   });
-  ctx.defineFn("wp_style_is", (handle: string) => bridge.enqueuedStyles.some((e) => e.handle === phpStr(handle)));
-  ctx.defineFn("wp_script_is", (handle: string) => bridge.enqueuedScripts.some((e) => e.handle === phpStr(handle)));
+  ctx.defineFn("wp_style_is", (handle: string, list = "enqueued") => {
+    const h = phpStr(handle);
+    const l = phpStr(list) || "enqueued";
+    if (l === "registered") return bridge.registeredStyles.has(h);
+    return bridge.enqueuedStyles.some((e) => e.handle === h);
+  });
+  ctx.defineFn("wp_script_is", (handle: string, list = "enqueued") => {
+    const h = phpStr(handle);
+    const l = phpStr(list) || "enqueued";
+    if (l === "registered") return bridge.registeredScripts.has(h);
+    return bridge.enqueuedScripts.some((e) => e.handle === h);
+  });
   ctx.defineFn("wp_localize_script", (handle: string, objName: string, data: any) => {
     bridge.localizedScripts.push({
       handle: phpStr(handle),

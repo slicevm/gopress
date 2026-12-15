@@ -12,6 +12,7 @@ GoPress includes **`gopress-site`** — a turnkey developer CLI that clones real
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`realestate`** | [`south-wp`](https://github.com/ColorlibHQ/south-wp) + `south-listings` + [`wpcasa`](https://github.com/wpsight/wpcasa) | `229` | `:8095` | `:8096` | FSE Block Theme, WP 6.5+ Block Bindings, 4-column property search form, WPCasa CPTs & shortcodes |
 | **`community`** | [`OllieWP/ollie`](https://github.com/OllieWP/ollie) + [`bbpress/bbPress`](https://github.com/bbpress/bbPress) + [`buddypress/BuddyPress-build`](https://github.com/buddypress/BuddyPress-build) | `1,047` | `:8097` | `:8098` | Flagship FSE theme (`theme.json` v3, 50+ patterns, WP 6.6+ block style variations), bbPress Forums/Topics/Replies (17 shortcodes), BuddyPress Social Network & REST API (`buddypress/v1`) |
+| **`commerce`** | [`hello-theme`](https://github.com/elementor/hello-theme) + [`elementor`](https://github.com/elementor/elementor) + WooCommerce 11 + [`woocommerce-gateway-stripe`](https://github.com/woocommerce/woocommerce-gateway-stripe) | `6,216` | `:8099` | `:8100` | Massive real-world commerce stack: Elementor Flexbox Container JSON + live compiled CSS (`post-*.css`), WooCommerce 11 catalog/cart/checkout/Store API, Stripe Payment Gateway co-located via `Requires Plugins:` with OCap `allow_net` isolation |
 
 All downloaded repos, SQLite databases, and `.cas` bundles live strictly inside `.cache/sites/<id>/` (git-ignored, never polluting the repository).
 
@@ -56,6 +57,7 @@ docker compose -f env\docker-compose.yml up -d db valkey mailpit
 In a second terminal while both servers are running:
 
 ```powershell
+.\bin\gopress-site.exe compare commerce
 .\bin\gopress-site.exe compare community
 .\bin\gopress-site.exe compare realestate
 ```
@@ -75,6 +77,7 @@ Always tear down Oracle containers when you're done testing to free ports & RAM:
 # 1. Stop GoPress foreground server: press Ctrl+C in its terminal
 
 # 2. Stop and remove the Stock PHP 8.4 WordPress Oracle Docker container for a template
+.\bin\gopress-site.exe down commerce
 .\bin\gopress-site.exe down community
 .\bin\gopress-site.exe down realestate
 
@@ -89,10 +92,10 @@ Remove-Item -Recurse -Force .\.cache\sites\community
 
 ## Running the Automated E2E Migration Tests
 
-Both templates are wired into Go's test runner (requires staging once via `gopress-site stage <id>`):
+All three templates are wired into Go's test runner (requires staging once via `gopress-site stage <id>`):
 
 ```powershell
-.\bin\gopress-site.exe stage community
+.\bin\gopress-site.exe stage commerce
 go test -v -count=1 ./tests/migration_e2e/...
 ```
 

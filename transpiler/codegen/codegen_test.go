@@ -1479,3 +1479,128 @@ console.log(ctx.flushRootOutput());
 		}
 	}
 }
+
+// TestLateStaticBindingAndCOWArrays verifies general PHP Late Static Binding (get_called_class,
+// 0-arg get_class, static::class, $obj::class, parent::class, instanceof static, instance static::
+// method/constant dispatch), namespace-scoped constant fallback, and O(1) Copy-on-Write PhpArray isolation.
+func TestLateStaticBindingAndCOWArrays(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs: %v", err)
+	}
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+namespace Acme\Widgets;
+
+define('GLOBAL_FALLBACK_CONST', 'global-ok');
+define('Acme\\Widgets\\NS_CONST', 'ns-ok');
+
+class BaseElement {
+    const KIND = 'base';
+    public static function tag() { return 'base-tag'; }
+    public function describe() {
+        return get_called_class() . '|' . get_class() . '|' . static::class . '|' . static::KIND . '|' . static::tag();
+    }
+    public function isSameStatic($other) {
+        return $other instanceof static;
+    }
+}
+
+class HeroWidget extends BaseElement {
+    const KIND = 'hero';
+    public static function tag() { return 'hero-tag'; }
+    public function parentName() { return parent::class; }
+}
+
+$hero = new HeroWidget();
+$base = new BaseElement();
+
+// O(1) Copy-on-Write PhpArray nested mutation isolation
+$orig = ['meta' => ['color' => 'navy', 'sizes' => ['sm', 'md']], 'count' => 1];
+$copy = $orig;
+$copy['meta']['color'] = 'indigo';
+$copy['meta']['sizes'][] = 'lg';
+$copy['count'] = 2;
+
+echo json_encode([
+    'desc' => $hero->describe(),
+    'obj_cls' => $hero::class,
+    'parent_cls' => $hero->parentName(),
+    'inst_hero_in_hero' => $hero->isSameStatic(new HeroWidget()),
+    'inst_base_in_hero' => $hero->isSameStatic($base),
+    'ns_const' => NS_CONST,
+    'global_const' => GLOBAL_FALLBACK_CONST,
+    'orig_color' => $orig['meta']['color'],
+    'copy_color' => $copy['meta']['color'],
+    'orig_sizes' => count($orig['meta']['sizes']),
+    'copy_sizes' => count($copy['meta']['sizes']),
+    'orig_count' => $orig['count'],
+    'copy_count' => $copy['count'],
+]);
+`
+	astFile, err := parser.ParseSource(ctx, "lsb_cow.php", phpCode)
+	if err != nil || len(astFile.Errors) > 0 {
+		t.Fatalf("parse php: err=%v errs=%v", err, astFile.Errors)
+	}
+
+	tmpDir := t.TempDir()
+	rtSrcDir := filepath.Join(repoRoot, "runtime", "php-rt")
+	entries, _ := os.ReadDir(rtSrcDir)
+	_ = os.MkdirAll(filepath.Join(tmpDir, "php-rt"), 0o755)
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+			data, _ := os.ReadFile(filepath.Join(rtSrcDir, ent.Name()))
+			_ = os.WriteFile(filepath.Join(tmpDir, "php-rt", ent.Name()), data, 0o644)
+		}
+	}
+
+	tsCode, rep := EmitFile(*astFile, "lsb_cow.php", "./php-rt/context.ts")
+	if len(rep.UnsupportedNodes) > 0 {
+		t.Fatalf("unexpected unsupported nodes: %v", rep.UnsupportedNodes)
+	}
+	_ = os.WriteFile(filepath.Join(tmpDir, "lsb_cow.ts"), []byte(tsCode), 0o644)
+
+	runner := `
+import { PhpContext } from "./php-rt/context.ts";
+import { register } from "./lsb_cow.ts";
+const ctx = new PhpContext();
+register(ctx);
+ctx.requireFile("lsb_cow.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "run.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s\n\ngenerated TS:\n%s", err, string(outBytes), tsCode)
+	}
+	gotStr := strings.TrimSpace(string(outBytes))
+	for _, want := range []string{
+		`"desc":"Acme\\Widgets\\HeroWidget|Acme\\Widgets\\BaseElement|Acme\\Widgets\\HeroWidget|hero|hero-tag"`,
+		`"obj_cls":"Acme\\Widgets\\HeroWidget"`,
+		`"parent_cls":"Acme\\Widgets\\BaseElement"`,
+		`"inst_hero_in_hero":true`,
+		`"inst_base_in_hero":false`,
+		`"ns_const":"ns-ok"`,
+		`"global_const":"global-ok"`,
+		`"orig_color":"navy"`,
+		`"copy_color":"indigo"`,
+		`"orig_sizes":2`,
+		`"copy_sizes":3`,
+		`"orig_count":1`,
+		`"copy_count":2`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing %s in output:\n%s", want, gotStr)
+		}
+	}
+}

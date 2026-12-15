@@ -81,7 +81,8 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 
 	// --- Constants & Variables ---
 	case "Expr_ConstFetch":
-		name := strings.TrimLeft(extractName(n["name"]), `\`)
+		nameNode := asNode(n["name"])
+		name := strings.TrimLeft(extractName(nameNode), `\`)
 		switch strings.ToLower(name) {
 		case "true":
 			return "true"
@@ -90,6 +91,10 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		case "null":
 			return "null"
 		default:
+			if e.curNamespace != "" && !strings.Contains(name, `\`) && (nameNode == nil || nameNode.Type() != "Name_FullyQualified") {
+				nsName := e.curNamespace + `\` + name
+				return fmt.Sprintf("($ctx.constants.has(%s) ? $ctx.constants.get(%s) : $ctx.getConst(%s))", jsStr(nsName), jsStr(nsName), jsStr(name))
+			}
 			return fmt.Sprintf("$ctx.getConst(%s)", jsStr(name))
 		}
 
@@ -393,6 +398,25 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 					return fmt.Sprintf("(() => { const __ca = new PhpArray(); %s return __ca; })()", strings.Join(stmts, " "))
 				}
 			}
+			// PHP compile-time Late Static Binding & class reflection built-ins:
+			// get_called_class() returns the runtime LSB class name; 0-arg get_class() returns enclosing class name.
+			if lowFn == "get_called_class" && len(argNodes) == 0 {
+				sc := e.curScope()
+				if sc.inClass != "" {
+					return fmt.Sprintf("((typeof __this === \"function\" ? __this : __this?.constructor)?.__php_meta?.n || (typeof __this === \"function\" ? __this?.name : __this?.constructor?.name) || %s)", jsStr(sc.inClass))
+				}
+				return "false"
+			}
+			if lowFn == "get_class" && len(argNodes) == 0 {
+				sc := e.curScope()
+				if sc.inClass != "" {
+					if sc.inTrait {
+						return fmt.Sprintf("((typeof __this === \"function\" ? __this : __this?.constructor)?.__php_meta?.n || %s)", jsStr(sc.inClass))
+					}
+					return jsStr(sc.inClass)
+				}
+				return "false"
+			}
 			// Special case: preg_match / preg_match_all pass matches as 3rd ref arg (preserving optional 4th flags & 5th offset args!)
 			if (lowFn == "preg_match" || lowFn == "preg_match_all") && len(argNodes) >= 3 {
 				args := e.emitArgs(argNodes)
@@ -476,14 +500,30 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 
 	case "Expr_ClassConstFetch":
 		cname := extractName(n["name"])
-		rawCls := strings.TrimLeft(extractName(n["class"]), `\`)
+		clsNode := asNode(n["class"])
 		if strings.EqualFold(cname, "class") {
-			if rawCls == "self" || rawCls == "static" {
-				return jsStr(e.curScope().inClass)
+			if clsNode != nil && !strings.HasPrefix(clsNode.Type(), "Name") {
+				return fmt.Sprintf("$ctx.callFn(\"get_class\", [%s])", e.emitExpr(clsNode))
+			}
+			rawCls := strings.TrimLeft(extractName(clsNode), `\`)
+			sc := e.curScope()
+			switch strings.ToLower(rawCls) {
+			case "self":
+				if sc.inTrait {
+					return fmt.Sprintf("((typeof __this === \"function\" ? __this : __this?.constructor)?.__php_meta?.n || %s)", jsStr(sc.inClass))
+				}
+				return jsStr(sc.inClass)
+			case "static":
+				if sc.inClass != "" {
+					return fmt.Sprintf("((typeof __this === \"function\" ? __this : __this?.constructor)?.__php_meta?.n || %s)", jsStr(sc.inClass))
+				}
+				return jsStr(sc.inClass)
+			case "parent":
+				return jsStr(sc.parentCls)
 			}
 			return jsStr(rawCls)
 		}
-		return fmt.Sprintf("(%s)?.[%s]", e.emitClassRef(asNode(n["class"])), jsStr(cname))
+		return fmt.Sprintf("(%s)?.[%s]", e.emitClassRef(clsNode), jsStr(cname))
 
 	case "Expr_New":
 		clsNode := asNode(n["class"])
@@ -502,10 +542,15 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		clsNode := asNode(n["class"])
 		if clsNode != nil && strings.HasPrefix(clsNode.Type(), "Name") {
 			rawCls := strings.TrimLeft(extractName(clsNode), `\`)
-			if rawCls == "self" || rawCls == "static" {
+			switch strings.ToLower(rawCls) {
+			case "self":
 				return fmt.Sprintf("$ctx.isInstanceOf(%s, %s)", lhs, jsStr(e.curScope().inClass))
-			}
-			if rawCls == "parent" {
+			case "static":
+				if e.curScope().inClass != "" {
+					return fmt.Sprintf("$ctx.isInstanceOf(%s, ((typeof __this === \"function\" ? __this : __this?.constructor)?.__php_meta?.n || %s))", lhs, jsStr(e.curScope().inClass))
+				}
+				return fmt.Sprintf("$ctx.isInstanceOf(%s, %s)", lhs, jsStr(e.curScope().inClass))
+			case "parent":
 				return fmt.Sprintf("$ctx.isInstanceOf(%s, %s)", lhs, jsStr(e.curScope().parentCls))
 			}
 			return fmt.Sprintf("$ctx.isInstanceOf(%s, %s)", lhs, jsStr(rawCls))
@@ -771,7 +816,7 @@ func (e *Emitter) emitClassRef(n astbridge.Node) string {
 				return "__this"
 			}
 			if sc.inClass != "" {
-				return fmt.Sprintf("$ctx.getClass(%s)", jsStr(sc.inClass))
+				return fmt.Sprintf("(typeof __this === \"function\" ? __this : (__this?.constructor || $ctx.getClass(%s)))", jsStr(sc.inClass))
 			}
 		case "parent":
 			if sc.parentCls != "" {

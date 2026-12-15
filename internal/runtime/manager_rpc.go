@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -119,7 +120,13 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 	if profileRPC {
 		profStart = time.Now()
 		defer func() {
-			log.Printf("[rpc-prof] mod=%s req=%s op=%s dur=%.2fms", caller.Manifest.Slug, req.ReqID, req.Op, float64(time.Since(profStart).Microseconds())/1000.0)
+			extra := ""
+			if req.Op == "load_lazy_module" {
+				extra = " path=" + fmt.Sprint(req.Params["path"])
+			} else if req.Op == "get_user_meta" || req.Op == "get_option" {
+				extra = " key=" + fmt.Sprint(req.Params["key"], req.Params["name"])
+			}
+			log.Printf("[rpc-prof] mod=%s req=%s op=%s%s dur=%.2fms", caller.Manifest.Slug, req.ReqID, req.Op, extra, float64(time.Since(profStart).Microseconds())/1000.0)
 		}()
 	}
 
@@ -135,6 +142,33 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Enforce per-module OCap Host RPC capability guards
+	if req.Op == "wp_remote_request" {
+		rawURL := fmt.Sprint(req.Params["url"])
+		host := ""
+		if u, err := url.Parse(rawURL); err == nil {
+			host = strings.ToLower(u.Hostname())
+		}
+		allowed := false
+		for _, pat := range caller.Manifest.OCap.AllowNet {
+			p := strings.ToLower(strings.TrimSpace(pat))
+			if p == "*" || (host != "" && (p == host || (strings.HasPrefix(p, "*.") && strings.HasSuffix(host, p[1:])))) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			security.DefaultAudit().Record(security.AuditEvent{
+				EventType:  "ocap_net",
+				PluginSlug: caller.Manifest.Slug,
+				Capability: "allow_net",
+				Target:     rawURL,
+				Action:     "blocked",
+				Detail:     "host not in module allow_net allowlist",
+			})
+			writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: "ocap denied: host not in allow_net allowlist"})
+			return
+		}
+	}
 	if req.Op == "wp_mail" && !caller.Manifest.OCap.AllowMail {
 		security.DefaultAudit().Record(security.AuditEvent{
 			EventType:  "ocap_mail",
@@ -150,7 +184,7 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 	isDBWrite := req.Op == "update_option" || req.Op == "add_option" || req.Op == "delete_option" ||
 		req.Op == "update_post_meta" || req.Op == "add_post_meta" || req.Op == "delete_post_meta" ||
 		req.Op == "wpdb_insert" || req.Op == "wpdb_replace" || req.Op == "wpdb_update" || req.Op == "wpdb_delete" ||
-		req.Op == "db_delta"
+		req.Op == "db_delta" || req.Op == "write_upload_file" || req.Op == "delete_upload_file"
 	if !isDBWrite && req.Op == "wpdb_query" && fmt.Sprint(req.Params["mode"]) == "exec" {
 		up := strings.ToUpper(strings.TrimSpace(fmt.Sprint(req.Params["sql"])))
 		if !strings.HasPrefix(up, "SELECT ") && !strings.HasPrefix(up, "SHOW ") && !strings.HasPrefix(up, "DESCRIBE ") && !strings.HasPrefix(up, "DESC ") && !strings.HasPrefix(up, "EXPLAIN ") {
@@ -303,9 +337,10 @@ func (m *SandboxManager) applyRemoteFilters(ctx context.Context, tag string, val
 	m.mu.RLock()
 	routes := m.hooksByTag[tag]
 	m.mu.RUnlock()
+	rc := lifecycle.RequestContextFrom(ctx)
 	cur := val
 	for _, hr := range routes {
-		if hr.moduleSlug == excludeSlug {
+		if hr.moduleSlug == excludeSlug || rc.IsSandboxActive(hr.moduleSlug) {
 			continue
 		}
 		res, err := m.invokeHook(ctx, tag, hr.callbackID, false, cur, args)
@@ -401,9 +436,10 @@ func (m *SandboxManager) doRemoteAction(ctx context.Context, tag string, args []
 	m.mu.RLock()
 	routes := m.hooksByTag[tag]
 	m.mu.RUnlock()
+	rc := lifecycle.RequestContextFrom(ctx)
 	var buf strings.Builder
 	for _, hr := range routes {
-		if hr.moduleSlug == excludeSlug {
+		if hr.moduleSlug == excludeSlug || rc.IsSandboxActive(hr.moduleSlug) {
 			continue
 		}
 		m.mu.RLock()
@@ -455,6 +491,9 @@ func (m *SandboxManager) invokeHook(ctx context.Context, hookName, callbackID st
 	if inst == nil {
 		return value, nil
 	}
+	if rc := lifecycle.RequestContextFrom(ctx); rc != nil && inst.Manifest != nil && rc.IsSandboxActive(inst.Manifest.Slug) {
+		return value, nil
+	}
 	op := "invoke_hook"
 	if isBatch {
 		op = "invoke_hook_batch"
@@ -483,8 +522,16 @@ func (m *SandboxManager) invokeHook(ctx context.Context, hookName, callbackID st
 		log.Printf("[gopress:sandbox] InvokeHook(%s, %s) FAILED: %v", hookName, callbackID, err)
 		return value, err
 	}
-	if len(out.Prof) > 0 && profileRPC {
-		log.Printf("[hook-prof] %s %s: %s", inst.Manifest.Slug, callbackID, strings.Join(out.Prof, " | "))
+	if len(out.Prof) > 0 {
+		if profileRPC {
+			log.Printf("[hook-prof] %s %s: %s", inst.Manifest.Slug, callbackID, strings.Join(out.Prof, " | "))
+		} else {
+			for _, p := range out.Prof {
+				if strings.HasPrefix(p, "ERR:") {
+					log.Printf("[gopress:sandbox] %s %s %s", inst.Manifest.Slug, callbackID, p)
+				}
+			}
+		}
 	}
 	markOptionsSynced(inst, payload)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, out.Output)
@@ -912,18 +959,35 @@ func (m *SandboxManager) InvokeAdminPage(ctx context.Context, pageSlug string) (
 
 // InvokeCronHook runs a due WP-Cron hook inside all warm plugin sandboxes with DOING_CRON=true.
 func (m *SandboxManager) InvokeCronHook(ctx context.Context, hookName string, args ...any) error {
+	// Never preempt an active user HTTP request's warm isolate state with a background WP-Cron tick;
+	// defer cleanly to the next idle tick when no dynamic HTTP requests are in flight.
+	if m.engine != nil && m.engine.InFlightRequests() > 0 {
+		return nil
+	}
 	m.mu.RLock()
-	var plugins []*SliceInstance
-	for _, inst := range m.instances {
-		if inst.Manifest.Kind == "plugin" {
-			plugins = append(plugins, inst)
+	var targets []*SliceInstance
+	seen := map[string]bool{}
+	for _, hr := range m.hooksByTag[hookName] {
+		if inst := m.bySlug[hr.moduleSlug]; inst != nil && inst.Manifest.Kind == "plugin" && !seen[inst.Manifest.Slug] {
+			seen[inst.Manifest.Slug] = true
+			targets = append(targets, inst)
+		}
+	}
+	if len(targets) == 0 {
+		for _, inst := range m.instances {
+			if inst.Manifest.Kind == "plugin" {
+				targets = append(targets, inst)
+			}
 		}
 	}
 	m.mu.RUnlock()
 
 	var firstErr error
-	for _, inst := range plugins {
+	for _, inst := range targets {
+		rc := lifecycle.NewRequestContext("CRON", "/wp-cron.php")
+		cronCtx := lifecycle.WithRequestContext(ctx, rc)
 		payload := m.basePayloadFor(inst, "invoke_cron")
+		cleanup := m.attachRequestContext(cronCtx, payload)
 		payload["is_cron"] = true
 		payload["hook"] = hookName
 		payload["args"] = args
@@ -931,7 +995,9 @@ func (m *SandboxManager) InvokeCronHook(ctx context.Context, hookName string, ar
 			OK    bool   `json:"ok"`
 			Error string `json:"error"`
 		}
-		if err := inst.call(ctx, payload, &out); err != nil {
+		err := inst.call(cronCtx, payload, &out)
+		cleanup()
+		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}

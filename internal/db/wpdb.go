@@ -273,20 +273,54 @@ func (w *WPDB) Prepare(format string, args ...any) (string, []any, error) {
 	return b.String(), bound, nil
 }
 
-var reSQLiteLikeBackslash = regexp.MustCompile(`(?i)(\bLIKE\s+'(?:[^']|'')*\\[_%\\](?:[^']|'')*')(\s+ESCAPE\b)?`)
+var (
+	reSQLiteLikeBackslash  = regexp.MustCompile(`(?i)(\bLIKE\s+'(?:[^']|'')*\\[_%\\](?:[^']|'')*')(\s+ESCAPE\b)?`)
+	reSQLiteInsertIgnore   = regexp.MustCompile(`(?i)^\s*INSERT\s+IGNORE\s+INTO\b`)
+	reSQLiteOnDupKey       = regexp.MustCompile(`(?is)\s+ON\s+DUPLICATE\s+KEY\s+UPDATE\s+.+$`)
+	reSQLiteInsertIntoHead = regexp.MustCompile(`(?i)^\s*INSERT\s+INTO\b`)
+	reSQLiteForUpdate      = regexp.MustCompile(`(?i)\s+FOR\s+UPDATE(?:\s+SKIP\s+LOCKED|\s+NOWAIT)?|\s+LOCK\s+IN\s+SHARE\s+MODE`)
+	reSQLiteUpdateJoin     = regexp.MustCompile(`(?is)^\s*UPDATE\s+(` + "`?" + `[a-zA-Z0-9_]+` + "`?" + `)\s+([a-zA-Z0-9_]+)\s+(?:INNER\s+)?JOIN\s*\(\s*(SELECT\s+([a-zA-Z0-9_` + "`" + `]+)\s+FROM\s+.+)\s*\)\s+([a-zA-Z0-9_]+)\s+ON\s+([a-zA-Z0-9_.` + "`" + `]+)\s*=\s*([a-zA-Z0-9_.` + "`" + `]+)\s+SET\s+(.+)$`)
+)
 
-// normalizeSQLForDriver translates MySQL/WordPress-specific LIKE backslash escapes (from $wpdb->esc_like())
-// into ANSI SQLite `LIKE '...' ESCAPE '\'` syntax when running on SQLite.
+// normalizeSQLForDriver translates standard MySQL/WordPress plugin SQL constructs into ANSI SQLite
+// equivalents when running on the embedded SQLite driver (no-op on MariaDB/MySQL).
 func (w *WPDB) normalizeSQLForDriver(query string) string {
-	if w.driver != "sqlite" || !strings.Contains(query, `\`) {
+	if w.driver != "sqlite" {
 		return query
 	}
-	return reSQLiteLikeBackslash.ReplaceAllStringFunc(query, func(m string) string {
-		if strings.Contains(strings.ToUpper(m), " ESCAPE") {
-			return m
+	q := query
+	if strings.Contains(q, `\`) {
+		q = reSQLiteLikeBackslash.ReplaceAllStringFunc(q, func(m string) string {
+			if strings.Contains(strings.ToUpper(m), " ESCAPE") {
+				return m
+			}
+			return m + ` ESCAPE '\'`
+		})
+	}
+	up := strings.ToUpper(q)
+	if strings.Contains(up, "FOR UPDATE") || strings.Contains(up, "LOCK IN SHARE MODE") {
+		q = reSQLiteForUpdate.ReplaceAllString(q, "")
+		up = strings.ToUpper(q)
+	}
+	if strings.Contains(up, "INSERT") && strings.Contains(up, "IGNORE") {
+		q = reSQLiteInsertIgnore.ReplaceAllString(q, "INSERT OR IGNORE INTO")
+		up = strings.ToUpper(q)
+	}
+	if strings.Contains(up, "ON DUPLICATE KEY UPDATE") {
+		q = reSQLiteOnDupKey.ReplaceAllString(q, "")
+		q = reSQLiteInsertIntoHead.ReplaceAllString(q, "INSERT OR REPLACE INTO")
+		up = strings.ToUpper(q)
+	}
+	if strings.HasPrefix(strings.TrimSpace(up), "UPDATE") && strings.Contains(up, " JOIN ") {
+		if m := reSQLiteUpdateJoin.FindStringSubmatch(q); m != nil {
+			table := m[1]
+			subquery := m[3]
+			selCol := m[4]
+			setClause := m[8]
+			q = fmt.Sprintf("UPDATE %s SET %s WHERE %s IN (%s)", table, setClause, selCol, subquery)
 		}
-		return m + ` ESCAPE '\'`
-	})
+	}
+	return q
 }
 
 // GetResults executes a parameterized query and returns all rows as maps.
@@ -370,6 +404,7 @@ func (w *WPDB) GetVar(ctx context.Context, query string, args ...any) (any, erro
 
 // GetCol executes a query and returns the first column of every row.
 func (w *WPDB) GetCol(ctx context.Context, query string, args ...any) ([]any, error) {
+	query = w.normalizeSQLForDriver(query)
 	start := time.Now()
 	var (
 		rows *sql.Rows
@@ -398,6 +433,7 @@ func (w *WPDB) GetCol(ctx context.Context, query string, args ...any) ([]any, er
 
 // Exec executes an INSERT/UPDATE/DELETE/DDL statement with bound parameters.
 func (w *WPDB) Exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	query = w.normalizeSQLForDriver(query)
 	start := time.Now()
 	var (
 		res sql.Result

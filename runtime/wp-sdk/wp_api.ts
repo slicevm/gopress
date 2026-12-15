@@ -47,6 +47,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.constants.set("LOGGED_IN_COOKIE", `wordpress_logged_in_${cookieHash}`);
 
   ctx.setGlobal("wp_version", "7.1.5");
+  ctx.setGlobal("blog_id", 1);
   ctx.defineClass("WP_Error", WP_Error);
   ctx.defineClass("WP_Post", WP_Post);
   ctx.defineClass("WP_Post_Type", WP_Post_Type);

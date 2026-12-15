@@ -16,9 +16,10 @@ import (
 
 // PluginSpec defines a WordPress plugin source directory (or single .php file) and its entry file.
 type PluginSpec struct {
-	Slug      string // e.g. "contact-form-7" or "hello"
-	Source    string // Directory or single .php file
-	EntryRel  string // Relative entry PHP path (e.g. "wp-contact-form-7.php" or "hello.php")
+	Slug       string       // e.g. "contact-form-7" or "hello"
+	Source     string       // Directory or single .php file
+	EntryRel   string       // Relative entry PHP path (e.g. "wp-contact-form-7.php" or "hello.php")
+	Extensions []PluginSpec // Dependent plugins declaring `Requires Plugins: <Slug>` co-located in this sandbox
 }
 
 // ThemeSpec defines a WordPress theme source directory.

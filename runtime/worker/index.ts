@@ -92,6 +92,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   interface HeapSnapshot {
     globalValues: Array<[string, any]>;
     globalKeys: Set<string>;
+    constants: Map<string, any>;
     bootClassNames: Set<string>;
     staticProps: Array<[any, string, any]>;
     objPropMap: Map<any, Array<[string, any]>>;
@@ -175,6 +176,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     const snap: HeapSnapshot = {
       globalValues: [],
       globalKeys: new Set(targetCtx.globals.keys()),
+      constants: new Map(targetCtx.constants),
       bootClassNames: new Set(targetCtx.classes.keys()),
       staticProps: [],
       objPropMap: new Map(),
@@ -223,7 +225,15 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   }
 
   function restoreBootHeap(snap: HeapSnapshot, targetCtx: PhpContext = ctx, targetBridge: HostBridge = bridge): void {
-    // 1. Delete any request-added globals & restore changed boot globals
+    // 1. Delete any request-added globals & restore changed boot globals + PHP constants
+    if (targetCtx.constants.size !== snap.constants.size) {
+      for (const k of Array.from(targetCtx.constants.keys())) {
+        if (!snap.constants.has(k)) targetCtx.constants.delete(k);
+      }
+    }
+    for (const [ck, cv] of snap.constants.entries()) {
+      if (targetCtx.constants.get(ck) !== cv) targetCtx.constants.set(ck, cv);
+    }
     if (targetCtx.globals.size !== snap.globalKeys.size) {
       for (const k of Array.from(targetCtx.globals.keys())) {
         if (!snap.globalKeys.has(k)) targetCtx.globals.delete(k);
@@ -1002,12 +1012,29 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
               }
               if (bridge.pendingRedirect) break;
             }
-            if (hookTag === "shutdown" && !reqFiredActions.has("__dyn_shutdown")) {
-              reqFiredActions.add("__dyn_shutdown");
+            // Also execute callbacks dynamically registered during this request (e.g. during template_redirect/wp)
+            const dynErrors: string[] = [];
+            if (
+              (hookTag === "shutdown" ||
+                hookTag === "wp_enqueue_scripts" ||
+                hookTag === "wp_head" ||
+                hookTag === "wp_footer" ||
+                hookTag === "body_class") &&
+              !reqFiredActions.has(`__dyn_${hookTag}`)
+            ) {
+              reqFiredActions.add(`__dyn_${hookTag}`);
               const bootIds = bootHeap?.callbackIds;
-              for (const dyn of (bridge.hooks.get("shutdown") ?? []).slice()) {
+              for (const dyn of (bridge.hooks.get(hookTag) ?? []).slice()) {
                 if (ranIds.has(dyn.id) || (bootIds && bootIds.has(dyn.id))) continue;
-                try { ctx.callCallable(dyn.cb, []); } catch {}
+                const callArgs = isAction ? baseArgs : [curVal, ...baseArgs];
+                try {
+                  const r = ctx.callCallable(dyn.cb, callArgs.slice(0, Math.max(isAction ? 0 : 1, dyn.acceptedArgs)));
+                  if (!isAction && r !== undefined) curVal = r;
+                } catch (e: any) {
+                  if (!(e instanceof PhpExitSignal)) {
+                    dynErrors.push(`ERR:${hookTag}:${callableSignature(dyn.cb) || dyn.id}:${e?.message ?? String(e)}`);
+                  }
+                }
               }
             }
             const plain = curVal !== undefined ? (curVal instanceof PhpArray ? curVal.toPlain() : curVal) : payload.value;
@@ -1024,6 +1051,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
               value: plain,
               output: outText,
               exited: didExit,
+              ...(dynErrors.length > 0 ? { prof: dynErrors } : {}),
               ...meta,
             });
           }
@@ -1065,14 +1093,31 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
                 throw e;
               }
             }
-            // When Go dispatches shutdown, also fire dynamically registered in-sandbox shutdown hooks
-            // (e.g. session/customer save callbacks added during init) once per request.
-            if (hookTag === "shutdown" && !reqFiredActions.has("__dyn_shutdown")) {
-              reqFiredActions.add("__dyn_shutdown");
+            // Also execute dynamically registered request-time hooks (e.g. shutdown, wp_enqueue_scripts, wp_head, wp_footer, body_class)
+            const dynErrors: string[] = [];
+            if (
+              (hookTag === "shutdown" ||
+                hookTag === "wp_enqueue_scripts" ||
+                hookTag === "wp_head" ||
+                hookTag === "wp_footer" ||
+                hookTag === "body_class") &&
+              !reqFiredActions.has(`__dyn_${hookTag}`)
+            ) {
+              reqFiredActions.add(`__dyn_${hookTag}`);
               const bootIds = bootHeap?.callbackIds;
-              for (const dyn of (bridge.hooks.get("shutdown") ?? []).slice()) {
+              for (const dyn of (bridge.hooks.get(hookTag) ?? []).slice()) {
                 if (dyn.id === liveRec.id || (bootIds && bootIds.has(dyn.id))) continue;
-                try { ctx.callCallable(dyn.cb, []); } catch {}
+                const dynArgs = payload.is_action
+                  ? (Array.isArray(payload.args) ? payload.args : [])
+                  : [res, ...(Array.isArray(payload.args) ? payload.args : [])];
+                try {
+                  const r = ctx.callCallable(dyn.cb, dynArgs.slice(0, Math.max(payload.is_action ? 0 : 1, dyn.acceptedArgs)));
+                  if (!payload.is_action && r !== undefined) res = r;
+                } catch (e: any) {
+                  if (!(e instanceof PhpExitSignal)) {
+                    dynErrors.push(`ERR:${hookTag}:${callableSignature(dyn.cb) || dyn.id}:${e?.message ?? String(e)}`);
+                  }
+                }
               }
             }
             const plain = res !== undefined ? (res instanceof PhpArray ? res.toPlain() : res) : payload.value;
@@ -1089,6 +1134,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
               value: plain,
               output: outText,
               exited: didExit,
+              ...(dynErrors.length > 0 ? { prof: dynErrors } : {}),
               ...meta,
             });
           }
@@ -1096,7 +1142,15 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           case "render_template": {
             resetPerRequest(payload);
             try {
-              ctx.callFn("do_action", ["wp_enqueue_scripts"]);
+              // Run ONLY local theme wp_enqueue_scripts callbacks if Go Core did not already run them
+              // for this request (Go Core already dispatched plugin wp_enqueue_scripts prior to render_template).
+              if (!reqFiredActions.has("wp_enqueue_scripts")) {
+                reqFiredActions.add("wp_enqueue_scripts");
+                bridge.didActionCounts.set("wp_enqueue_scripts", (bridge.didActionCounts.get("wp_enqueue_scripts") ?? 0) + 1);
+                for (const rec of (bridge.hooks.get("wp_enqueue_scripts") ?? []).slice()) {
+                  ctx.callCallable(rec.cb, []);
+                }
+              }
               // Child theme first, then parent theme fallback
               const slug = payload.theme_slug || bundle.themeSlug;
               const childRel = `themes/${slug}/${payload.template_rel}`;

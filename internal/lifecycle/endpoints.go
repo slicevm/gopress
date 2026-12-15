@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,8 +180,18 @@ func (e *Engine) serveStaticAsset(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/")
 	roots := []string{
 		".",
+		filepath.Dir(e.Cfg.ContentDir),
 		filepath.Join(e.Cfg.ContentDir, "wordpress"),
 		e.Cfg.ContentDir,
+	}
+	if strings.HasPrefix(rel, "wp-includes/") || strings.HasPrefix(rel, "wp-admin/") {
+		for up, dir := 0, "."; up <= 4; up, dir = up+1, filepath.Join(dir, "..") {
+			ref := filepath.Join(dir, "reference", "wordpress")
+			if st, err := os.Stat(ref); err == nil && st.IsDir() {
+				roots = append(roots, ref)
+				break
+			}
+		}
 	}
 	relAlt := strings.TrimPrefix(rel, "wp-content/")
 	for _, root := range roots {
@@ -251,7 +262,12 @@ func flattenHeaders(r *http.Request) map[string]string {
 func flattenCookies(r *http.Request) map[string]string {
 	out := make(map[string]string)
 	for _, c := range r.Cookies() {
-		out[c.Name] = c.Value
+		// Match PHP's $_COOKIE superglobal behavior: URL-decode cookie values (e.g. %7C -> | in WooCommerce sessions).
+		if dec, err := url.QueryUnescape(c.Value); err == nil {
+			out[c.Name] = dec
+		} else {
+			out[c.Name] = c.Value
+		}
 	}
 	return out
 }

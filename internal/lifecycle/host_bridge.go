@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/gopress/gopress/internal/httpapi"
 	"github.com/gopress/gopress/internal/query"
 	"github.com/gopress/gopress/internal/rest"
+	"github.com/gopress/gopress/internal/security"
 )
 
 // HostCallRequest represents a generic WordPress Core RPC invoked by a SliceVM plugin/theme isolate.
@@ -468,6 +471,34 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		e.Repo.RegisterTaxonomy(def)
 		return wrapResp(true, nil)
 
+	case "render_enqueued_assets":
+		rc := RequestContextFrom(ctx)
+		if rc == nil || rc.Assets == nil {
+			return wrapResp(map[string]any{"styles_html": "", "scripts_html": ""}, nil)
+		}
+		inFooter, _ := p["in_footer"].(bool)
+		skipStyles := map[string]bool{}
+		if raw, ok := p["exclude_styles"].([]any); ok {
+			for _, item := range raw {
+				skipStyles[fmt.Sprint(item)] = true
+			}
+		}
+		skipScripts := map[string]bool{}
+		if raw, ok := p["exclude_scripts"].([]any); ok {
+			for _, item := range raw {
+				skipScripts[fmt.Sprint(item)] = true
+			}
+		}
+		stylesHTML := ""
+		if !inFooter {
+			stylesHTML = rc.Assets.RenderStylesExcluding(skipStyles)
+		}
+		scriptsHTML := rc.Assets.RenderScriptsExcluding(inFooter, skipScripts)
+		return wrapResp(map[string]any{
+			"styles_html":  stylesHTML,
+			"scripts_html": scriptsHTML,
+		}, nil)
+
 	case "register_shortcode":
 		tag := strArg(p, "tag")
 		e.Shortcodes.Add(tag, func(scCtx context.Context, atts map[string]string, inner string, scTag string) (string, error) {
@@ -792,6 +823,64 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 			}, nil)
 		}
 		return wrapResp(map[string]any{"loaded": false, "entries": map[string]string{}}, nil)
+
+	case "write_upload_file":
+		// Zero-trust OCap static asset persistence inside wp-content/uploads/ (e.g. Elementor post-N.css)
+		rel := strings.TrimPrefix(strings.ReplaceAll(strArg(p, "rel"), `\`, "/"), "/")
+		ext := strings.ToLower(filepath.Ext(rel))
+		switch ext {
+		case ".css", ".js", ".json", ".svg", ".txt", ".xml", ".map", ".webp", ".png", ".jpg", ".jpeg", ".gif", ".woff", ".woff2":
+		default:
+			return HostCallResponse{OK: false, Error: "ocap denied: disallowed upload asset extension " + ext}
+		}
+		if e.Cfg.ContentDir == "" {
+			return HostCallResponse{OK: false, Error: "content dir not configured"}
+		}
+		uploadsRoot := filepath.Join(e.Cfg.ContentDir, "uploads")
+		dst, err := security.SafeJoin(uploadsRoot, rel)
+		if err != nil {
+			return HostCallResponse{OK: false, Error: "invalid upload path"}
+		}
+		data := strArg(p, "content")
+		if len(data) > 4<<20 {
+			return HostCallResponse{OK: false, Error: "upload asset exceeds 4MB limit"}
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return wrapResp(nil, err)
+		}
+		if err := os.WriteFile(dst, []byte(data), 0o644); err != nil {
+			return wrapResp(nil, err)
+		}
+		return wrapResp(len(data), nil)
+
+	case "read_upload_file":
+		rel := strings.TrimPrefix(strings.ReplaceAll(strArg(p, "rel"), `\`, "/"), "/")
+		if e.Cfg.ContentDir == "" || rel == "" {
+			return wrapResp(nil, nil)
+		}
+		uploadsRoot := filepath.Join(e.Cfg.ContentDir, "uploads")
+		dst, err := security.SafeJoin(uploadsRoot, rel)
+		if err != nil {
+			return wrapResp(nil, nil)
+		}
+		raw, err := os.ReadFile(dst)
+		if err != nil {
+			return wrapResp(nil, nil)
+		}
+		return wrapResp(string(raw), nil)
+
+	case "delete_upload_file":
+		rel := strings.TrimPrefix(strings.ReplaceAll(strArg(p, "rel"), `\`, "/"), "/")
+		if e.Cfg.ContentDir == "" || rel == "" {
+			return wrapResp(false, nil)
+		}
+		uploadsRoot := filepath.Join(e.Cfg.ContentDir, "uploads")
+		dst, err := security.SafeJoin(uploadsRoot, rel)
+		if err != nil {
+			return wrapResp(false, nil)
+		}
+		_ = os.Remove(dst)
+		return wrapResp(true, nil)
 
 	default:
 		return HostCallResponse{OK: false, Error: "unknown host op: " + req.Op}

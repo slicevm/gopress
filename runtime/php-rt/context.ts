@@ -236,6 +236,7 @@ export class PhpContext {
     this.defineFn("get_class", (obj?: any) => {
       obj = deref(obj);
       if (!obj || typeof obj !== "object") return false;
+      if (obj.constructor?.__php_meta?.n) return obj.constructor.__php_meta.n;
       for (const [k, c] of this.classes.entries()) {
         if (obj.constructor === c) return k;
       }

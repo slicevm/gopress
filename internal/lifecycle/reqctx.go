@@ -48,6 +48,7 @@ type RequestContext struct {
 	statusCode      int
 	earlyExit       bool
 	capturedOutput  strings.Builder
+	activeSandboxes map[string]int
 }
 
 var nextReqID atomic.Uint64
@@ -77,6 +78,46 @@ func (rc *RequestContext) Query() *query.WPQuery {
 	rc.mu.RLock()
 	defer rc.mu.RUnlock()
 	return rc.query
+}
+
+// EnterSandbox marks a sandbox slug as actively executing on this request's synchronous call stack
+// to prevent reentrant cross-sandbox deadlocks (e.g. theme -> elementor -> woocommerce -> elementor).
+func (rc *RequestContext) EnterSandbox(slug string) {
+	if rc == nil || slug == "" {
+		return
+	}
+	rc.mu.Lock()
+	if rc.activeSandboxes == nil {
+		rc.activeSandboxes = make(map[string]int, 4)
+	}
+	rc.activeSandboxes[slug]++
+	rc.mu.Unlock()
+}
+
+// LeaveSandbox pops a sandbox slug from this request's active call stack.
+func (rc *RequestContext) LeaveSandbox(slug string) {
+	if rc == nil || slug == "" {
+		return
+	}
+	rc.mu.Lock()
+	if rc.activeSandboxes != nil {
+		if rc.activeSandboxes[slug] <= 1 {
+			delete(rc.activeSandboxes, slug)
+		} else {
+			rc.activeSandboxes[slug]--
+		}
+	}
+	rc.mu.Unlock()
+}
+
+// IsSandboxActive reports whether slug is already executing synchronously on this request's call stack.
+func (rc *RequestContext) IsSandboxActive(slug string) bool {
+	if rc == nil || slug == "" {
+		return false
+	}
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	return rc.activeSandboxes[slug] > 0
 }
 
 func (rc *RequestContext) SetRedirect(r *RedirectInfo) {

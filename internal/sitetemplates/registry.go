@@ -6,12 +6,15 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/gopress/gopress/internal/phpser"
 )
 
-// RepoSource describes an upstream public GitHub WordPress theme or plugin repository.
+// RepoSource describes an upstream public GitHub WordPress theme or plugin repository or release ZIP.
 type RepoSource struct {
 	Slug       string // Local folder name inside upstream/ and wp-content/{themes,plugins}/
 	RepoURL    string // Public GitHub git URL
+	ZipURL     string // Optional production release ZIP URL (GitHub Release or WordPress.org mirror)
 	Subdir     string // Optional subdirectory inside cloned repo (e.g. "src" for bbPress or "plugin/south-listings")
 	FromTheme  string // Optional: copy from another cloned repo's slug instead of cloning separately
 	EntryRel   string // Plugin entry PHP file relative to plugin dir (unused for themes)
@@ -50,6 +53,7 @@ var registry = map[string]*TemplateSpec{}
 func init() {
 	registerRealEstate()
 	registerCommunity()
+	registerCommerceElementor()
 }
 
 // All returns all registered website templates sorted by ID.
@@ -368,6 +372,177 @@ INSERT INTO wp_term_relationships (object_id, term_taxonomy_id, term_order) VALU
 				adminHash, oldURL, adminHash, oldURL, adminHash, oldURL,
 				oldURL, oldURL, bpActiveComps, communityCfg,
 				oldURL,
+			)
+		},
+	}
+}
+
+func registerCommerceElementor() {
+	// Rich Elementor Flexbox Container JSON layouts rendered live by Elementor's frontend engine!
+	// Uses single quotes for HTML/shortcode attributes inside JSON strings so SQL dumps stay valid JSON across both MariaDB and SQLite.
+	homeElementorData := `[{"id":"e1a0001","elType":"container","isInner":false,"settings":{"content_width":"boxed","flex_direction":"column","align_items":"center","background_background":"classic","background_color":"#0f172a","padding":{"unit":"px","top":"88","right":"24","bottom":"88","left":"24","isLinked":false}},"elements":[{"id":"e1a0002","elType":"widget","widgetType":"heading","settings":{"title":"Build, Sandbox & Ship Modern Commerce","header_size":"h1","align":"center","title_color":"#ffffff"}},{"id":"e1a0003","elType":"widget","widgetType":"text-editor","settings":{"editor":"<p style='text-align:center;color:#cbd5e1;font-size:18px;max-width:680px;margin:0 auto;'>Atelier Studio runs unmodified <strong>Hello Elementor</strong>, <strong>Elementor</strong>, <strong>WooCommerce</strong>, and <strong>WooCommerce Stripe Payment Gateway</strong> inside isolated GoPress SliceVM MicroVMs.</p>"}},{"id":"e1a0004","elType":"widget","widgetType":"button","settings":{"text":"Browse Hardware & Kits","link":{"url":"/shop/"},"align":"center","background_color":"#6366f1"}}]},{"id":"e1b0001","elType":"container","isInner":false,"settings":{"content_width":"boxed","flex_direction":"row","flex_gap":{"size":24,"unit":"px"},"padding":{"unit":"px","top":"56","right":"24","bottom":"56","left":"24","isLinked":false}},"elements":[{"id":"e1b0002","elType":"widget","widgetType":"icon-box","settings":{"title_text":"Elementor Flexbox Engine","description_text":"Full JSON widget tree rendered live through Elementor PHP inside an isolated OCap MicroVM."}},{"id":"e1b0003","elType":"widget","widgetType":"icon-box","settings":{"title_text":"WooCommerce 11 Storefront","description_text":"Complete product catalog, cart, checkout, and Store API backed by GoPress Core."}},{"id":"e1b0004","elType":"widget","widgetType":"icon-box","settings":{"title_text":"Stripe Gateway Ready","description_text":"Official WooCommerce Stripe Gateway loaded with per-plugin OCap network allowlist controls."}}]},{"id":"e1c0001","elType":"container","isInner":false,"settings":{"content_width":"boxed","flex_direction":"column","padding":{"unit":"px","top":"24","right":"24","bottom":"72","left":"24","isLinked":false}},"elements":[{"id":"e1c0002","elType":"widget","widgetType":"heading","settings":{"title":"Featured Studio Releases","header_size":"h2","align":"center"}},{"id":"e1c0003","elType":"widget","widgetType":"shortcode","settings":{"shortcode":"[products limit='3' columns='3']"}}]}]`
+
+	servicesElementorData := `[{"id":"e2a0001","elType":"container","isInner":false,"settings":{"content_width":"boxed","flex_direction":"column","align_items":"center","background_background":"classic","background_color":"#1e1b4b","padding":{"unit":"px","top":"72","right":"24","bottom":"72","left":"24","isLinked":false}},"elements":[{"id":"e2a0002","elType":"widget","widgetType":"heading","settings":{"title":"Engineering Plans & Stripe Billing","header_size":"h1","align":"center","title_color":"#ffffff"}},{"id":"e2a0003","elType":"widget","widgetType":"text-editor","settings":{"editor":"<p style='text-align:center;color:#c7d2fe;'>Transparent tiers for high-throughput WordPress migrations on GoPress + SliceVM.</p>"}}]},{"id":"e2b0001","elType":"container","isInner":false,"settings":{"content_width":"boxed","flex_direction":"row","flex_gap":{"size":24,"unit":"px"},"padding":{"unit":"px","top":"56","right":"24","bottom":"72","left":"24","isLinked":false}},"elements":[{"id":"e2b0002","elType":"widget","widgetType":"icon-box","settings":{"title_text":"Starter — $49/mo","description_text":"Managed GoPress binary, SQLite or MariaDB, Valkey edge cache, and automatic .cas builds."}},{"id":"e2b0003","elType":"widget","widgetType":"icon-box","settings":{"title_text":"Scale — $199/mo","description_text":"Multi-replica WooCommerce + Elementor sandboxes, Stripe webhook audit trails, and 99.95% SLA."}},{"id":"e2b0004","elType":"widget","widgetType":"icon-box","settings":{"title_text":"Enterprise — Custom","description_text":"Dedicated OCap security policies, custom Go native extensions, and 24/7 engineering support."}}]}]`
+
+	registry["commerce"] = &TemplateSpec{
+		ID:          "commerce",
+		Name:        "Atelier Studio Commerce (Hello Elementor + Elementor + WooCommerce + Stripe)",
+		Category:    "Elementor + WooCommerce + Stripe · ~5,500+ PHP Files",
+		Description: "elementor/hello-theme (Hello Elementor) + elementor/elementor (Elementor Page Builder) + WooCommerce 11.3 + woocommerce/woocommerce-gateway-stripe (Official Stripe Payment Gateway).",
+		GoPressPort: 8099,
+		OraclePort:  8100,
+		OldSiteURL:  "https://old-atelier-commerce.example.com",
+		Theme: RepoSource{
+			Slug:       "hello-elementor",
+			ZipURL:     "https://downloads.wordpress.org/theme/hello-elementor.latest-stable.zip",
+			ExcludeDir: []string{".git", "tests"},
+		},
+		Plugins: []RepoSource{
+			{
+				Slug:       "elementor",
+				ZipURL:     "https://downloads.wordpress.org/plugin/elementor.latest-stable.zip",
+				EntryRel:   "elementor.php",
+				ExcludeDir: []string{".git", "tests"},
+			},
+			{
+				Slug:       "woocommerce",
+				ZipURL:     "https://downloads.wordpress.org/plugin/woocommerce.latest-stable.zip",
+				EntryRel:   "woocommerce.php",
+				ExcludeDir: []string{".git", "tests"},
+			},
+			{
+				Slug:       "woocommerce-gateway-stripe",
+				ZipURL:     "https://github.com/woocommerce/woocommerce-gateway-stripe/releases/download/11.3.0/woocommerce-gateway-stripe.zip",
+				EntryRel:   "woocommerce-gateway-stripe.php",
+				ExcludeDir: []string{".git", "tests"},
+			},
+		},
+		Routes: []RouteSpec{
+			{Path: "/", Label: "Homepage (Elementor Flexbox + WooCommerce)", MustContain: []string{"Atelier Studio", "Build, Sandbox"}},
+			{Path: "/services/", Label: "Elementor Services & Pricing Page", MustContain: []string{"Engineering Plans"}},
+			{Path: "/shop/", Label: "WooCommerce Product Catalog", MustContain: []string{"SliceVM Edge Dev Kit"}},
+			{Path: "/checkout/", Label: "WooCommerce + Stripe Checkout", MustContain: []string{"Checkout"}},
+			{Path: "/wp-json/wp/v2/posts", Label: "WP Core REST API (/posts)", MustContain: []string{"Atelier Studio"}},
+			{Path: "/wp-json/wc/store/v1/products", Label: "WooCommerce Store API (/products)", MustContain: []string{"SliceVM Edge Dev Kit"}},
+		},
+		SeedSQL: func(oldURL, adminHash string) string {
+			mustSer := func(v any) string { s, _ := phpser.Serialize(v); return s }
+			activePlugins := mustSer([]any{
+				"elementor/elementor.php",
+				"woocommerce/woocommerce.php",
+				"woocommerce-gateway-stripe/woocommerce-gateway-stripe.php",
+			})
+			stripeSettings := mustSer(map[string]any{
+				"enabled":                                   "yes",
+				"title":                                     "Credit / Debit Card (Stripe)",
+				"description":                               "Pay securely via Stripe Payment Intent.",
+				"testmode":                                  "yes",
+				"test_publishable_key":                      "pk_" + "test_demo_placeholder_only",
+				"test_secret_key":                           "sk_" + "test_demo_placeholder_only",
+				"capture":                                   "yes",
+				"upe_checkout_experience_enabled":           "yes",
+				"upe_checkout_experience_accepted_payments": []any{"card"},
+				"payment_request":                           "no",
+				"logging":                                   "no",
+			})
+			codSettings := mustSer(map[string]any{
+				"enabled":            "yes",
+				"title":              "Cash on delivery",
+				"description":        "Pay with cash upon delivery.",
+				"instructions":       "Pay with cash upon delivery.",
+				"enable_for_methods": []any{},
+				"enable_for_virtual": "yes",
+			})
+			bacsSettings := mustSer(map[string]any{
+				"enabled":      "yes",
+				"title":        "Direct bank transfer",
+				"description":  "Make your payment directly into our bank account.",
+				"instructions": "Include your Order ID as the payment reference.",
+			})
+			commerceCfg := mustSer(map[string]any{
+				"shop_url":     oldURL + "/shop/",
+				"checkout_url": oldURL + "/checkout/",
+			})
+			stripeAcctCache := mustSer(map[string]any{
+				"data": map[string]any{
+					"id":               "acct_gopress_test_demo",
+					"country":          "US",
+					"default_currency": "usd",
+					"charges_enabled":  true,
+					"payouts_enabled":  true,
+				},
+				"updated": 1893456000,
+				"ttl":     86400 * 365,
+			})
+			escSQL := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
+			return fmt.Sprintf(`
+DELETE FROM wp_users WHERE ID = 1;
+INSERT INTO wp_users (ID, user_login, user_pass, user_nicename, user_email, user_url, user_registered, user_status, display_name) VALUES
+(1, 'admin', '%s', 'admin', 'admin@atelier.example', '%s', '2026-01-15 09:00:00', 0, 'Atelier Admin');
+
+DELETE FROM wp_usermeta WHERE user_id = 1;
+INSERT INTO wp_usermeta (user_id, meta_key, meta_value) VALUES
+(1, 'wp_capabilities', 'a:1:{s:13:"administrator";b:1;}'),
+(1, 'wp_user_level', '10');
+
+DELETE FROM wp_options WHERE option_name IN ('siteurl','home','blogname','blogdescription','stylesheet','template','active_plugins','permalink_structure','show_on_front','page_on_front','woocommerce_shop_page_id','woocommerce_cart_page_id','woocommerce_checkout_page_id','woocommerce_currency','woocommerce_stripe_settings','woocommerce_cod_settings','woocommerce_bacs_settings','wcstripe_cache_test_account_data','elementor_experiment-container','elementor_active_kit','atelier_commerce_config');
+INSERT INTO wp_options (option_name, option_value, autoload) VALUES
+('siteurl', '%s', 'yes'),
+('home', '%s', 'yes'),
+('blogname', 'Atelier Studio', 'yes'),
+('blogdescription', 'Elementor + WooCommerce + Stripe Storefront on GoPress', 'yes'),
+('stylesheet', 'hello-elementor', 'yes'),
+('template', 'hello-elementor', 'yes'),
+('active_plugins', '%s', 'yes'),
+('permalink_structure', '/%%postname%%/', 'yes'),
+('show_on_front', 'page', 'yes'),
+('page_on_front', '100', 'yes'),
+('woocommerce_shop_page_id', '102', 'yes'),
+('woocommerce_cart_page_id', '103', 'yes'),
+('woocommerce_checkout_page_id', '104', 'yes'),
+('woocommerce_currency', 'USD', 'yes'),
+('woocommerce_stripe_settings', '%s', 'yes'),
+('woocommerce_cod_settings', '%s', 'yes'),
+('woocommerce_bacs_settings', '%s', 'yes'),
+('wcstripe_cache_test_account_data', '%s', 'yes'),
+('elementor_experiment-container', 'active', 'yes'),
+('elementor_active_kit', '99', 'yes'),
+('atelier_commerce_config', '%s', 'yes');
+
+DELETE FROM wp_posts WHERE ID BETWEEN 99 AND 310;
+DELETE FROM wp_postmeta WHERE post_id BETWEEN 99 AND 310;
+
+INSERT INTO wp_posts (ID, post_author, post_date, post_date_gmt, post_content, post_title, post_excerpt, post_status, comment_status, ping_status, post_name, post_modified, post_modified_gmt, post_type, menu_order) VALUES
+(99, 1, '2026-12-01 08:55:00', '2026-12-01 08:55:00', '', 'Default Kit', '', 'publish', 'closed', 'closed', 'default-kit', '2026-12-01 08:55:00', '2026-12-01 08:55:00', 'elementor_library', 0),
+(100, 1, '2026-12-01 09:00:00', '2026-12-01 09:00:00', '<h1>Build, Sandbox &amp; Ship Modern Commerce</h1><p>Atelier Studio powered by Elementor, WooCommerce &amp; Stripe.</p>', 'Home', 'Atelier Studio storefront built with Elementor, WooCommerce, and Stripe.', 'publish', 'closed', 'closed', 'home', '2026-12-01 09:00:00', '2026-12-01 09:00:00', 'page', 1),
+(101, 1, '2026-12-01 09:05:00', '2026-12-01 09:05:00', '<h1>Engineering Plans &amp; Stripe Billing</h1><p>Managed GoPress + SliceVM tiers.</p>', 'Services', 'Elementor-designed services and pricing page.', 'publish', 'closed', 'closed', 'services', '2026-12-01 09:05:00', '2026-12-01 09:05:00', 'page', 2),
+(102, 1, '2026-12-01 09:10:00', '2026-12-01 09:10:00', '<h1>Atelier Shop</h1>[products limit="4" columns="3"]', 'Shop', 'Browse Atelier hardware & developer kits.', 'publish', 'closed', 'closed', 'shop', '2026-12-01 09:10:00', '2026-12-01 09:10:00', 'page', 3),
+(103, 1, '2026-12-01 09:15:00', '2026-12-01 09:15:00', '[woocommerce_cart]', 'Cart', 'Shopping cart.', 'publish', 'closed', 'closed', 'cart', '2026-12-01 09:15:00', '2026-12-01 09:15:00', 'page', 4),
+(104, 1, '2026-12-01 09:20:00', '2026-12-01 09:20:00', '<h1>Checkout</h1>[woocommerce_checkout]', 'Checkout', 'Secure Stripe + WooCommerce Checkout.', 'publish', 'closed', 'closed', 'checkout', '2026-12-01 09:20:00', '2026-12-01 09:20:00', 'page', 5),
+(201, 1, '2026-12-10 10:00:00', '2026-12-10 10:00:00', '<p>Atelier Studio now runs Elementor, WooCommerce 11, and the official Stripe Payment Gateway inside isolated SliceVM MicroVMs.</p>', 'Launching Atelier Studio on GoPress', 'How we sandboxed 5,500+ PHP files across Elementor, WooCommerce, and Stripe.', 'publish', 'open', 'closed', 'launching-atelier-studio', '2026-12-10 10:00:00', '2026-12-10 10:00:00', 'post', 0),
+(301, 1, '2026-12-05 10:00:00', '2026-12-05 10:00:00', '<p>Turnkey edge appliance preloaded with GoPress Core, Valkey cache, and OCap sandbox telemetry.</p>', 'SliceVM Edge Dev Kit', 'Compact edge development workstation for GoPress.', 'publish', 'closed', 'closed', 'slice-edge-dev-kit', '2026-12-05 10:00:00', '2026-12-05 10:00:00', 'product', 1),
+(302, 1, '2026-12-05 10:05:00', '2026-12-05 10:05:00', '<p>Full-day architecture review, custom OCap capability hardening, and WooCommerce HPOS tuning.</p>', 'Zero-Trust Audit Pack', 'Enterprise security hardening & load testing.', 'publish', 'closed', 'closed', 'zero-trust-audit-pack', '2026-12-05 10:05:00', '2026-12-05 10:05:00', 'product', 2),
+(303, 1, '2026-12-05 10:10:00', '2026-12-05 10:10:00', '<p>Bespoke Elementor &amp; FSE design system kit with Stripe Checkout blocks and theme.json v3 tokens.</p>', 'Studio Design System Kit', 'Production-ready Elementor + FSE commerce kit.', 'publish', 'closed', 'closed', 'studio-design-system-kit', '2026-12-05 10:10:00', '2026-12-05 10:10:00', 'product', 3);
+
+INSERT INTO wp_postmeta (post_id, meta_key, meta_value) VALUES
+(99, '_elementor_edit_mode', 'builder'),
+(99, '_elementor_template_type', 'kit'),
+(99, '_elementor_page_settings', 'a:0:{}'),
+(100, '_elementor_edit_mode', 'builder'),
+(100, '_elementor_template_type', 'wp-page'),
+(100, '_elementor_version', '3.34.0'),
+(100, '_elementor_data', '%s'),
+(101, '_elementor_edit_mode', 'builder'),
+(101, '_elementor_template_type', 'wp-page'),
+(101, '_elementor_version', '3.34.0'),
+(101, '_elementor_data', '%s'),
+(301, '_sku', 'GP-EDGE-01'), (301, '_regular_price', '299'), (301, '_price', '299'), (301, '_stock_status', 'instock'), (301, '_virtual', 'no'), (301, '_downloadable', 'no'), (301, '_visibility', 'visible'),
+(302, '_sku', 'GP-AUDIT-02'), (302, '_regular_price', '499'), (302, '_price', '499'), (302, '_stock_status', 'instock'), (302, '_virtual', 'yes'), (302, '_downloadable', 'no'), (302, '_visibility', 'visible'),
+(303, '_sku', 'GP-KIT-03'), (303, '_regular_price', '149'), (303, '_price', '149'), (303, '_stock_status', 'instock'), (303, '_virtual', 'yes'), (303, '_downloadable', 'yes'), (303, '_visibility', 'visible');
+`,
+				adminHash, oldURL,
+				oldURL, oldURL, escSQL(activePlugins), escSQL(stripeSettings), escSQL(codSettings), escSQL(bacsSettings), escSQL(stripeAcctCache), escSQL(commerceCfg),
+				escSQL(homeElementorData), escSQL(servicesElementorData),
 			)
 		},
 	}

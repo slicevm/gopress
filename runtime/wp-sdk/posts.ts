@@ -386,9 +386,16 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   ctx.defineFn("get_the_content", () => state.currentPost?.post_content ?? "");
   ctx.defineFn("the_content", () => {
     let raw = phpStr(state.currentPost?.post_content ?? "");
-    raw = phpStr(ctx.callFn("wpautop", [raw]));
-    raw = phpStr(ctx.callFn("do_shortcode", [raw]));
+    // Canonical WordPress Core default-filters.php order:
+    // Priority 9: page builders (Elementor) & do_blocks; Priority 10: wpautop; Priority 11: do_shortcode.
+    const beforeFilter = raw;
     raw = phpStr(ctx.callFn("apply_filters", ["the_content", raw]));
+    if (raw === beforeFilter) {
+      raw = phpStr(ctx.callFn("wpautop", [raw]));
+    }
+    if (raw.includes("[")) {
+      raw = phpStr(ctx.callFn("do_shortcode", [raw]));
+    }
     ctx.echo(raw);
   });
   ctx.defineFn("get_the_excerpt", () => {
@@ -601,7 +608,7 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   };
   ctx.defineFn("get_post_meta", (postId: any, key = "", single = false) => {
     const res = getPostMetaRawCached(phpInt(postId), phpStr(key), phpBool(single));
-    if (Array.isArray(res) || (res && typeof res === "object" && !single)) return deepPhpWrap(res);
+    if (Array.isArray(res) || (res && typeof res === "object")) return deepPhpWrap(res);
     return res ?? (phpBool(single) ? "" : new PhpArray());
   });
   ctx.defineFn("metadata_exists", (metaType: string, objectId: any, metaKey: string) => {
@@ -899,6 +906,14 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
 
   // Search, Archive & Comments Helpers
   ctx.defineFn("post_password_required", () => false);
+  ctx.defineFn("wp_is_post_revision", (p: any) => {
+    const post = ctx.callFn("get_post", [p]);
+    return post && post.post_type === "revision" ? phpInt(post.post_parent) : false;
+  });
+  ctx.defineFn("wp_is_post_autosave", (p: any) => {
+    const post = ctx.callFn("get_post", [p]);
+    return post && post.post_type === "revision" && phpStr(post.post_name).includes("autosave") ? phpInt(post.post_parent) : false;
+  });
   ctx.defineFn("comments_open", () => state.currentPost?.comment_status === "open");
   ctx.defineFn("get_comments_number", () => state.currentPost?.comment_count ?? 0);
   ctx.defineFn("get_search_query", () => phpStr(state.query?.Args?.Search ?? ""));

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -121,9 +122,72 @@ func (cw *chunkedModWriter) flush() error {
 // on-demand SHA-256-verified lazy loading (eliminating 80%+ unused admin/CLI/legacy PHP files from Boa RAM).
 const lazyModuleThreshold = 25
 
-// BuildPluginModule transpiles ONE WordPress plugin into chunked TypeScript modules
-// (`<bundleDir>/plugins/<slug>/ts/`) AND standalone Zero-Stat BLAKE3 archive (`plugin.cas`),
-// plus optional SHA-256-verified `lazy_mods.bin`, `manifest.json`, and `report.json`.
+var reWPRequiresPlugins = regexp.MustCompile(`(?im)^\s*\*?\s*Requires\s+Plugins\s*:\s*(.+)$`)
+
+// ParseRequiresPlugins parses WordPress 6.5+'s standard `Requires Plugins:` plugin header
+// (e.g. `Requires Plugins: woocommerce`) and returns normalized parent plugin slugs.
+func ParseRequiresPlugins(source, entryRel string) []string {
+	entryPath := source
+	if st, err := os.Stat(source); err == nil && st.IsDir() {
+		entryPath = filepath.Join(source, filepath.FromSlash(entryRel))
+	}
+	f, err := os.Open(entryPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	buf := make([]byte, 8192)
+	n, _ := f.Read(buf)
+	m := reWPRequiresPlugins.FindStringSubmatch(string(buf[:n]))
+	if len(m) < 2 {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(m[1], ",") {
+		slug := strings.ToLower(strings.TrimSpace(part))
+		if slug != "" {
+			out = append(out, slug)
+		}
+	}
+	return out
+}
+
+// GroupPluginSpecsByRequires groups WordPress extension plugins declaring `Requires Plugins: <parent>`
+// into their parent plugin's SliceVM sandbox so PHP class inheritance (`extends WC_Payment_Gateway`,
+// `extends \Elementor\Widget_Base`) executes natively while keeping unrelated plugins isolated.
+func GroupPluginSpecsByRequires(plugins []PluginSpec) []PluginSpec {
+	bySlug := make(map[string]int, len(plugins))
+	for i, pl := range plugins {
+		bySlug[strings.ToLower(pl.Slug)] = i
+	}
+	attached := make(map[int]bool)
+	children := make(map[int][]PluginSpec)
+	for i, pl := range plugins {
+		reqs := ParseRequiresPlugins(pl.Source, pl.EntryRel)
+		for _, parentSlug := range reqs {
+			if pIdx, ok := bySlug[parentSlug]; ok && pIdx != i {
+				children[pIdx] = append(children[pIdx], pl)
+				attached[i] = true
+				break
+			}
+		}
+	}
+	out := make([]PluginSpec, 0, len(plugins))
+	for i, pl := range plugins {
+		if attached[i] {
+			continue
+		}
+		if exts := children[i]; len(exts) > 0 {
+			pl.Extensions = append(append([]PluginSpec{}, pl.Extensions...), exts...)
+		}
+		out = append(out, pl)
+	}
+	return out
+}
+
+// BuildPluginModule transpiles ONE WordPress plugin (plus any co-located `Requires Plugins:` extensions)
+// into chunked TypeScript modules (`<bundleDir>/plugins/<slug>/ts/`) AND standalone Zero-Stat BLAKE3 archive
+// (`plugin.cas`), plus optional SHA-256-verified `lazy_mods.bin`, `manifest.json`, and `report.json`.
 func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl PluginSpec, sliceBin string) (*ModuleManifest, *report.BundleReport, error) {
 	modRoot := filepath.Join(bundleDir, "plugins", pl.Slug)
 	tsDir := filepath.Join(modRoot, "ts")
@@ -148,54 +212,84 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	}
 
 	parser := astbridge.NewNikicParser(repoRoot)
-	var rootDir, vfsPrefix, entryVFS, entryWPFile string
+	var entryWPFile string
 	if st.IsDir() {
-		rootDir = pl.Source
-		vfsPrefix = "plugins/" + pl.Slug
-		entryVFS = filepath.ToSlash(filepath.Join("plugins", pl.Slug, pl.EntryRel))
 		entryWPFile = filepath.ToSlash(filepath.Join(pl.Slug, pl.EntryRel))
 	} else {
-		rootDir = filepath.Dir(pl.Source)
-		vfsPrefix = "plugins"
-		entryVFS = "plugins/" + filepath.Base(pl.Source)
 		entryWPFile = filepath.Base(pl.Source)
 	}
 
-	dump, err := parser.ParsePath(ctx, pl.Source, rootDir)
-	if err != nil {
-		return nil, nil, fmt.Errorf("module packer: parse plugin %s: %w", pl.Slug, err)
+	type parsedUnit struct {
+		slug      string
+		source    string
+		vfsPrefix string
+		entryVFS  string
+		files     []astbridge.FileAST
+	}
+	group := append([]PluginSpec{pl}, pl.Extensions...)
+	var units []parsedUnit
+	var allDumpFiles []astbridge.FileAST
+	for _, sub := range group {
+		subSt, statErr := os.Stat(sub.Source)
+		if statErr != nil {
+			return nil, nil, fmt.Errorf("module packer: stat plugin %s: %w", sub.Slug, statErr)
+		}
+		var subRoot, subPrefix, subEntryVFS string
+		if subSt.IsDir() {
+			subRoot = sub.Source
+			subPrefix = "plugins/" + sub.Slug
+			subEntryVFS = filepath.ToSlash(filepath.Join("plugins", sub.Slug, sub.EntryRel))
+		} else {
+			subRoot = filepath.Dir(sub.Source)
+			subPrefix = "plugins"
+			subEntryVFS = "plugins/" + filepath.Base(sub.Source)
+		}
+		subDump, pErr := parser.ParsePath(ctx, sub.Source, subRoot)
+		if pErr != nil {
+			return nil, nil, fmt.Errorf("module packer: parse plugin %s: %w", sub.Slug, pErr)
+		}
+		units = append(units, parsedUnit{
+			slug:      sub.Slug,
+			source:    sub.Source,
+			vfsPrefix: subPrefix,
+			entryVFS:  subEntryVFS,
+			files:     subDump.Files,
+		})
+		allDumpFiles = append(allDumpFiles, subDump.Files...)
 	}
 
-	byRefFns, byRefMethods := codegen.CollectByRefTargets(dump.Files)
+	byRefFns, byRefMethods := codegen.CollectByRefTargets(allDumpFiles)
 	var allReports []report.FileReport
 	cw := newChunkedModWriter(tsDir)
-	useLazy := len(dump.Files) > lazyModuleThreshold
+	useLazy := len(allDumpFiles) > lazyModuleThreshold
 	var lazyMods map[string]string
 	var vfsPaths []string
 	if useLazy {
-		lazyMods = make(map[string]string, len(dump.Files))
-		vfsPaths = make([]string, 0, len(dump.Files))
+		lazyMods = make(map[string]string, len(allDumpFiles))
+		vfsPaths = make([]string, 0, len(allDumpFiles))
 	}
-	for _, f := range dump.Files {
-		vfsPath := filepath.ToSlash(filepath.Join(vfsPrefix, f.Path))
-		if useLazy && vfsPath != entryVFS {
-			body, frep := codegen.EmitModuleBodyJS(f, vfsPath, byRefFns, byRefMethods)
-			lazyMods[vfsPath] = body
-			vfsPaths = append(vfsPaths, vfsPath)
+	for _, u := range units {
+		for _, f := range u.files {
+			vfsPath := filepath.ToSlash(filepath.Join(u.vfsPrefix, f.Path))
+			if useLazy && vfsPath != u.entryVFS {
+				body, frep := codegen.EmitModuleBodyJS(f, vfsPath, byRefFns, byRefMethods)
+				lazyMods[vfsPath] = body
+				vfsPaths = append(vfsPaths, vfsPath)
+				allReports = append(allReports, frep)
+				continue
+			}
+			stmt, frep := codegen.EmitModuleStmtWithByRef(f, vfsPath, byRefFns, byRefMethods)
+			if err := cw.add(stmt); err != nil {
+				return nil, nil, err
+			}
 			allReports = append(allReports, frep)
-			continue
 		}
-		stmt, frep := codegen.EmitModuleStmtWithByRef(f, vfsPath, byRefFns, byRefMethods)
-		if err := cw.add(stmt); err != nil {
-			return nil, nil, err
+		if subSt, statErr := os.Stat(u.source); statErr == nil && subSt.IsDir() {
+			vfsPaths = append(vfsPaths, collectStaticAssetVFSPaths(u.source, u.vfsPrefix)...)
 		}
-		allReports = append(allReports, frep)
 	}
 	if err := cw.flush(); err != nil {
 		return nil, nil, err
-	}
-	if st, statErr := os.Stat(pl.Source); statErr == nil && st.IsDir() {
-		vfsPaths = append(vfsPaths, collectStaticAssetVFSPaths(pl.Source, vfsPrefix)...)
 	}
 	imports := cw.imports
 	registrations := cw.registrations
@@ -225,7 +319,9 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	entry.WriteString(`  moduleKind: "plugin",` + "\n")
 	entry.WriteString(`  themeSlug: "",` + "\n")
 	entry.WriteString("  pluginEntries: [\n")
-	fmt.Fprintf(&entry, "    { slug: %q, entry: %q },\n", pl.Slug, entryVFS)
+	for _, u := range units {
+		fmt.Fprintf(&entry, "    { slug: %q, entry: %q },\n", u.slug, u.entryVFS)
+	}
 	entry.WriteString("  ],\n")
 	if len(vfsPaths) > 0 {
 		rawPaths, _ := json.Marshal(vfsPaths)
@@ -256,7 +352,7 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	}
 
 	// Preserve existing custom OCap policy if manifest.json already existed!
-	ocap := DefaultOCapForModule("plugin", len(dump.Files))
+	ocap := DefaultOCapForModule("plugin", len(allDumpFiles))
 	if existing, err := os.ReadFile(manPath); err == nil {
 		var prev ModuleManifest
 		if json.Unmarshal(existing, &prev) == nil && prev.OCap.FuelLimit > 0 {
@@ -277,7 +373,7 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 		LazyModsFile:   lazyFile,
 		LazyModsBytes:  lazyBytes,
 		LazyModsSHA256: lazySHA,
-		TSFiles:        len(dump.Files),
+		TSFiles:        len(allDumpFiles),
 		PHPFiles:       bundleRep.TotalFiles,
 		ParseErrors:    bundleRep.FilesWithParseErr,
 		BuiltAt:        time.Now().UTC(),

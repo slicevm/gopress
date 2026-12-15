@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/gopress/gopress/internal/lifecycle"
 )
 
 // SliceInstance represents ONE dedicated, pre-warmed SliceVM MicroVM process serving ONE standalone .cas
@@ -166,6 +168,10 @@ func (inst *SliceInstance) call(ctx context.Context, payload map[string]any, dst
 		if picked := inst.pool.Pick(reqID); picked != nil {
 			target = picked
 		}
+	}
+	if rc := lifecycle.RequestContextFrom(ctx); rc != nil && target.Manifest != nil {
+		rc.EnterSandbox(target.Manifest.Slug)
+		defer rc.LeaveSandbox(target.Manifest.Slug)
 	}
 	return target.callDirect(ctx, payload, dst)
 }

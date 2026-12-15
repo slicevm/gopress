@@ -227,6 +227,17 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   ctx.defineFn("ent2ncr", (s: any) => phpStr(s));
   ctx.defineFn("convert_chars", (s: any) => phpStr(s));
   ctx.defineFn("capital_P_dangit", (s: any) => phpStr(s));
+  ctx.defineFn("convert_smilies", (s: any) => phpStr(s));
+  ctx.defineFn("wp_filter_content_tags", (s: any) => phpStr(s));
+  ctx.defineFn("wp_img_tag_add_loading_attr", (img: any) => phpStr(img));
+  // Canonical WordPress Core shortcode_unautop(): strips wrapping <p>...</p> around standalone shortcodes
+  ctx.defineFn("shortcode_unautop", (pee: any) => {
+    let s = phpStr(pee);
+    if (!s || !s.includes("[")) return s;
+    s = s.replace(/<p>\s*(\[[^\]]+\])\s*<\/p>/gi, "$1");
+    s = s.replace(/<p>\s*(\[[^\]]+\][\s\S]*?\[\/[^\]]+\])\s*<\/p>/gi, "$1");
+    return s;
+  });
   ctx.defineFn("sanitize_option", (_opt: any, val: any) => val);
   ctx.defineFn("wp_list_filter", (list: any, args: any = new PhpArray(), operator = "AND") => {
     const out = new PhpArray();
@@ -528,6 +539,14 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
     return struct.endsWith("/") ? str.replace(/\/+$/, "") + "/" : str.replace(/\/+$/, "");
   });
   ctx.defineFn("wp_make_link_relative", (link: any) => phpStr(link).replace(/^https?:\/\/[^/]+/i, ""));
+  ctx.defineFn("set_url_scheme", (url: any, scheme?: any) => {
+    const u = phpStr(url);
+    if (!u) return u;
+    const sc = phpStr(scheme ?? "").toLowerCase();
+    if (sc === "relative") return u.replace(/^https?:\/\/[^/]+/i, "");
+    if (sc === "http" || sc === "https") return u.replace(/^https?:/i, `${sc}:`);
+    return u;
+  });
   ctx.defineFn("get_template_directory", () => `themes/${state.parentThemeSlug || state.themeSlug}`);
   ctx.defineFn("get_stylesheet_directory", () => `themes/${state.themeSlug}`);
   ctx.defineFn("get_template_directory_uri", () => `${bridge.cfg.siteUrl}/wp-content/themes/${state.parentThemeSlug || state.themeSlug}`);
@@ -558,8 +577,10 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
     } else if (!base.startsWith("plugins/") && base !== "plugins" && !base.startsWith("mu-plugins/")) {
       base = "plugins/" + base;
     }
-    const rel = phpStr(path).replace(/^\/+/, "");
-    return `${bridge.cfg.siteUrl}/wp-content/${base}${rel ? "/" + rel : ""}`;
+    const rawPath = phpStr(path);
+    const rel = rawPath.replace(/^\/+/, "");
+    const suffix = rel ? "/" + rel : (rawPath.startsWith("/") ? "/" : "");
+    return `${bridge.cfg.siteUrl}/wp-content/${base}${suffix}`;
   });
   ctx.defineFn("plugin_basename", (f: string) => ctx.normalizeVfsPath(f).replace(/^plugins\//, ""));
   ctx.defineFn("get_bloginfo", (show = "name") => {

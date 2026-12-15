@@ -1,6 +1,7 @@
 package sitetemplates
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gopress/gopress/internal/db"
 	"github.com/gopress/gopress/internal/importer"
+	"github.com/gopress/gopress/internal/security"
 	"github.com/gopress/gopress/transpiler/packer"
 	"github.com/gopress/gopress/transpiler/report"
 )
@@ -60,21 +62,23 @@ func Fetch(ctx context.Context, spec *TemplateSpec, repoRoot string) error {
 	sources = append(sources, spec.Plugins...)
 
 	for _, src := range sources {
-		if src.FromTheme != "" || src.RepoURL == "" {
+		if src.FromTheme != "" || (src.RepoURL == "" && src.ZipURL == "") {
 			continue
 		}
 		dst := filepath.Join(p.UpstreamDir, src.Slug)
 		if st, err := os.Stat(dst); err == nil && st.IsDir() {
 			continue
 		}
-		// Reuse legacy realestate cache if already cloned on disk
+		// Reuse cached local reference/ or legacy realestate cache if already present on disk
 		reused := false
 		for _, legacy := range []string{
+			filepath.Join(repoRoot, "reference", "wp-content", "themes", src.Slug),
+			filepath.Join(repoRoot, "reference", "wp-content", "plugins", src.Slug),
 			filepath.Join(repoRoot, ".cache", "e2e-realestate-wp", "wp-content", "themes", src.Slug),
 			filepath.Join(repoRoot, ".cache", "e2e-realestate-wp", "wp-content", "plugins", src.Slug),
 		} {
 			if st, err := os.Stat(legacy); err == nil && st.IsDir() {
-				fmt.Printf("[gopress-site] Reusing cached repo %s -> %s\n", legacy, dst)
+				fmt.Printf("[gopress-site] Reusing cached package %s -> %s\n", legacy, dst)
 				if err := copyTree(legacy, dst, []string{".git"}); err != nil {
 					return err
 				}
@@ -85,12 +89,118 @@ func Fetch(ctx context.Context, spec *TemplateSpec, repoRoot string) error {
 		if reused {
 			continue
 		}
+		if src.ZipURL != "" {
+			fmt.Printf("[gopress-site] Downloading release ZIP %s -> %s ...\n", src.ZipURL, dst)
+			if err := downloadAndExtractZip(ctx, src.ZipURL, dst); err != nil {
+				return fmt.Errorf("download zip %s: %w", src.ZipURL, err)
+			}
+			continue
+		}
 		fmt.Printf("[gopress-site] Cloning %s -> %s ...\n", src.RepoURL, dst)
 		cmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", src.RepoURL, dst)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("git clone %s: %w", src.RepoURL, err)
+		}
+	}
+	return nil
+}
+
+func downloadAndExtractZip(ctx context.Context, zipURL, dst string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, zipURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "GoPress-SiteRunner/1.0")
+	client := &http.Client{Timeout: 5 * time.Minute}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, zipURL)
+	}
+	tmpFile, err := os.CreateTemp("", "gopress-site-*.zip")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	zr, err := zip.OpenReader(tmpPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	// Detect common single top-level directory prefix inside archive so files land cleanly in dst/
+	commonTop := ""
+	allShareTop := true
+	for _, f := range zr.File {
+		name := filepath.ToSlash(strings.TrimLeft(f.Name, "/"))
+		if name == "" {
+			continue
+		}
+		parts := strings.SplitN(name, "/", 2)
+		if len(parts) < 2 && !f.FileInfo().IsDir() {
+			allShareTop = false
+			break
+		}
+		if commonTop == "" {
+			commonTop = parts[0]
+		} else if parts[0] != commonTop {
+			allShareTop = false
+			break
+		}
+	}
+
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	for _, f := range zr.File {
+		rel := filepath.ToSlash(strings.TrimLeft(f.Name, "/"))
+		if allShareTop && commonTop != "" {
+			rel = strings.TrimPrefix(rel, commonTop+"/")
+			if rel == commonTop || rel == "" {
+				continue
+			}
+		}
+		if rel == "" {
+			continue
+		}
+		target, err := security.SafeJoin(dst, rel)
+		if err != nil {
+			continue
+		}
+		if f.FileInfo().IsDir() {
+			_ = os.MkdirAll(target, 0o755)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		if err != nil {
+			_ = rc.Close()
+			return err
+		}
+		_, copyErr := io.Copy(out, rc)
+		_ = out.Close()
+		_ = rc.Close()
+		if copyErr != nil {
+			return copyErr
 		}
 	}
 	return nil
@@ -206,20 +316,32 @@ func Transpile(ctx context.Context, spec *TemplateSpec, repoRoot string) (*Trans
 	res.Modules = append(res.Modules, fmt.Sprintf("theme:%s (%d/%d clean, %d KB .cas)", spec.Theme.Slug, thRep.CleanFiles, thRep.TotalFiles, thMan.CASBytes/1024))
 	allFiles = append(allFiles, thRep.Files...)
 
+	rawSpecs := make([]packer.PluginSpec, 0, len(spec.Plugins))
 	for _, pl := range spec.Plugins {
-		plDir := filepath.Join(p.WPContentDir, "plugins", pl.Slug)
-		plMan, plRep, err := packer.BuildPluginModule(ctx, repoRoot, p.BundlesDir, packer.PluginSpec{
+		rawSpecs = append(rawSpecs, packer.PluginSpec{
 			Slug:     pl.Slug,
-			Source:   plDir,
+			Source:   filepath.Join(p.WPContentDir, "plugins", pl.Slug),
 			EntryRel: pl.EntryRel,
-		}, "")
+		})
+	}
+	groupedSpecs := packer.GroupPluginSpecsByRequires(rawSpecs)
+	for _, plSpec := range groupedSpecs {
+		plMan, plRep, err := packer.BuildPluginModule(ctx, repoRoot, p.BundlesDir, plSpec, "")
 		if err != nil {
-			return nil, fmt.Errorf("transpile plugin %s: %w", pl.Slug, err)
+			return nil, fmt.Errorf("transpile plugin %s: %w", plSpec.Slug, err)
 		}
 		res.TotalFiles += plRep.TotalFiles
 		res.CleanFiles += plRep.CleanFiles
 		res.ParseErrs += plRep.FilesWithParseErr
-		res.Modules = append(res.Modules, fmt.Sprintf("plugin:%s (%d/%d clean, %d KB .cas)", pl.Slug, plRep.CleanFiles, plRep.TotalFiles, plMan.CASBytes/1024))
+		label := "plugin:" + plSpec.Slug
+		if len(plSpec.Extensions) > 0 {
+			extSlugs := make([]string, len(plSpec.Extensions))
+			for i, ex := range plSpec.Extensions {
+				extSlugs[i] = ex.Slug
+			}
+			label += "+" + strings.Join(extSlugs, "+")
+		}
+		res.Modules = append(res.Modules, fmt.Sprintf("%s (%d/%d clean, %d KB .cas)", label, plRep.CleanFiles, plRep.TotalFiles, plMan.CASBytes/1024))
 		allFiles = append(allFiles, plRep.Files...)
 	}
 
@@ -352,7 +474,7 @@ var (
 
 // Compare hits every route on both GoPress and the PHP 8.4 WordPress Oracle and returns a structured comparison.
 func Compare(ctx context.Context, spec *TemplateSpec) []RouteComparison {
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := &http.Client{Timeout: 60 * time.Second}
 	fetch := func(fullURL string) (int, float64, string) {
 		t0 := time.Now()
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)

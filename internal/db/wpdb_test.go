@@ -58,3 +58,61 @@ func TestWPDBPrepareAndSQLiteCRUD(t *testing.T) {
 		t.Fatalf("delete failed: affected=%d err=%v", affected, err)
 	}
 }
+
+func TestWPDBSQLiteMySQLNormalization(t *testing.T) {
+	ctx := context.Background()
+	w, err := Open("sqlite", ":memory:", "wp_")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer w.Close()
+
+	// Create a minimal session-like table to test MySQL-dialect upsert, INSERT IGNORE, FOR UPDATE, and UPDATE JOIN.
+	_, err = w.Exec(ctx, `CREATE TABLE wp_test_sessions (
+		session_id INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_key TEXT UNIQUE NOT NULL,
+		session_value TEXT NOT NULL,
+		claim_id INTEGER DEFAULT 0
+	)`)
+	if err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+
+	// 1. INSERT INTO ... ON DUPLICATE KEY UPDATE -> INSERT OR REPLACE INTO
+	upsertSQL := "INSERT INTO wp_test_sessions (`session_key`, `session_value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `session_value` = VALUES(`session_value`)"
+	if _, err := w.Exec(ctx, upsertSQL, "sess_abc", "cart_v1"); err != nil {
+		t.Fatalf("first upsert failed: %v", err)
+	}
+	if _, err := w.Exec(ctx, upsertSQL, "sess_abc", "cart_v2"); err != nil {
+		t.Fatalf("second upsert failed: %v", err)
+	}
+	got, err := w.GetVar(ctx, "SELECT session_value FROM wp_test_sessions WHERE session_key = ?", "sess_abc")
+	if err != nil || got != "cart_v2" {
+		t.Fatalf("expected upserted value cart_v2, got %v (err=%v)", got, err)
+	}
+
+	// 2. INSERT IGNORE INTO -> INSERT OR IGNORE INTO
+	if _, err := w.Exec(ctx, "INSERT IGNORE INTO wp_test_sessions (`session_key`, `session_value`) VALUES (?, ?)", "sess_abc", "ignored"); err != nil {
+		t.Fatalf("INSERT IGNORE failed: %v", err)
+	}
+	got, _ = w.GetVar(ctx, "SELECT session_value FROM wp_test_sessions WHERE session_key = ?", "sess_abc")
+	if got != "cart_v2" {
+		t.Fatalf("INSERT IGNORE overwrote existing row: got %v", got)
+	}
+
+	// 3. SELECT ... FOR UPDATE SKIP LOCKED -> stripped cleanly on SQLite
+	col, err := w.GetCol(ctx, "SELECT session_key FROM wp_test_sessions WHERE claim_id = 0 LIMIT 5 FOR UPDATE SKIP LOCKED")
+	if err != nil || len(col) != 1 || col[0] != "sess_abc" {
+		t.Fatalf("FOR UPDATE SKIP LOCKED failed: col=%v err=%v", col, err)
+	}
+
+	// 4. UPDATE t1 JOIN (SELECT ...) t2 ON t1.id = t2.id SET ... -> UPDATE ... SET ... WHERE id IN (SELECT ...)
+	updJoin := "UPDATE wp_test_sessions t1 JOIN ( SELECT session_id FROM wp_test_sessions WHERE claim_id = 0 LIMIT 5 FOR UPDATE SKIP LOCKED ) t2 ON t1.session_id = t2.session_id SET claim_id = 99"
+	if _, err := w.Exec(ctx, updJoin); err != nil {
+		t.Fatalf("UPDATE JOIN normalization failed: %v", err)
+	}
+	claim, err := w.GetVar(ctx, "SELECT claim_id FROM wp_test_sessions WHERE session_key = ?", "sess_abc")
+	if err != nil || claim != int64(99) {
+		t.Fatalf("expected claim_id=99 after UPDATE JOIN, got %v (err=%v)", claim, err)
+	}
+}

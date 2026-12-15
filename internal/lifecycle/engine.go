@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gopress/gopress/internal/assets"
@@ -92,6 +93,7 @@ type Engine struct {
 	Runtime    RuntimeBridge
 
 	mu                 sync.RWMutex
+	inFlightReqs       atomic.Int32
 	activeTheme        string
 	themeDir           string
 	parentTheme        string
@@ -400,6 +402,11 @@ func (e *Engine) registerCoreContentFilters() {
 	})
 }
 
+// InFlightRequests returns the number of active dynamic HTTP requests currently executing.
+func (e *Engine) InFlightRequests() int32 {
+	return e.inFlightReqs.Load()
+}
+
 // ServeHTTP executes the full WordPress request lifecycle for every incoming HTTP request.
 func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
@@ -414,6 +421,9 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.serveStaticAsset(w, r)
 		return
 	}
+
+	e.inFlightReqs.Add(1)
+	defer e.inFlightReqs.Add(-1)
 
 	// Clone per-request hook registry and enable tracing
 	reqHooks := e.BaseHooks.Clone()

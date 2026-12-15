@@ -240,6 +240,7 @@ export function phpSetPath(target: any, dims: any[], val: any): any {
   for (let i = 0; i < dims.length - 1; i++) {
     const k = deref(dims[i]);
     if (cur instanceof PhpArray) {
+      cur.detach();
       let next = k === null || k === undefined ? null : cur.get(k);
       if (next === null || next === undefined || next === false || next === "") {
         next = new PhpArray();

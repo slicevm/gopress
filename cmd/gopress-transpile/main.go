@@ -132,8 +132,9 @@ func main() {
 			man.Slug, man.TSFiles, man.CASBytes/1024, time.Since(t0).Milliseconds())
 	}
 
-	// 2. Build each plugin into its own isolated directory (ts/ + plugin.cas + manifest.json + report.json)
-	for _, pl := range plugins {
+	// 2. Build each plugin into its own isolated directory (co-locating WP 6.5+ `Requires Plugins:` extensions)
+	groupedPlugins := packer.GroupPluginSpecsByRequires(plugins)
+	for _, pl := range groupedPlugins {
 		t0 := time.Now()
 		man, rep, err := packer.BuildPluginModule(ctx, absRepo, absBundleDir, pl, "")
 		if err != nil {

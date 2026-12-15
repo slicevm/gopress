@@ -123,10 +123,24 @@ export class PhpArray {
   _dirty = false;
   _tracked = false;
   _cursor = 0;
+  private _shared = false;
   private map: Map<PhpKey, any> = new Map();
   private nextInt = 0;
 
+  // Zend-Engine Copy-on-Write detach: performs a 1-level shallow copy of the backing Map
+  // and O(1) COW-clones child PhpArrays so mutations never alias shared snapshots or copies.
+  detach(): void {
+    if (!this._shared) return;
+    const next = new Map<PhpKey, any>();
+    for (const [k, v] of this.map.entries()) {
+      next.set(k, v instanceof PhpArray ? v.clone() : v);
+    }
+    this.map = next;
+    this._shared = false;
+  }
+
   private markDirty(): void {
+    if (this._shared) this.detach();
     if (!this._dirty) {
       this._dirty = true;
       if (this._tracked) {
@@ -255,13 +269,24 @@ export class PhpArray {
   snapshotRaw(): { entries: Array<[PhpKey, any]>; nextInt: number } {
     this._tracked = true;
     this._dirty = false;
-    return { entries: Array.from(this.map.entries()), nextInt: this.nextInt };
+    this._shared = true;
+    const entries: Array<[PhpKey, any]> = [];
+    for (const [k, v] of this.map.entries()) {
+      entries.push([k, v instanceof PhpArray ? v.clone() : v]);
+    }
+    return { entries, nextInt: this.nextInt };
   }
 
   restoreRaw(entries: Array<[PhpKey, any]>, nextInt: number): void {
-    this.map.clear();
+    if (this._shared) {
+      this.map = new Map();
+      this._shared = false;
+    } else {
+      this.map.clear();
+    }
     for (let i = 0; i < entries.length; i++) {
-      this.map.set(entries[i][0], entries[i][1]);
+      const v = entries[i][1];
+      this.map.set(entries[i][0], v instanceof PhpArray ? v.clone() : v);
     }
     this.nextInt = nextInt;
     this._dirty = false;
@@ -279,15 +304,12 @@ export class PhpArray {
     return Array.from(this.map.entries());
   }
 
-  clone(seen?: WeakMap<PhpArray, PhpArray>): PhpArray {
-    if (seen?.has(this)) return seen.get(this)!;
-    const map = seen ?? new WeakMap<PhpArray, PhpArray>();
+  clone(): PhpArray {
+    this._shared = true;
     const copy = new PhpArray();
-    map.set(this, copy);
+    copy.map = this.map;
     copy.nextInt = this.nextInt;
-    for (const [k, v] of this.map.entries()) {
-      copy.map.set(k, v instanceof PhpArray ? v.clone(map) : v);
-    }
+    copy._shared = true;
     return copy;
   }
 

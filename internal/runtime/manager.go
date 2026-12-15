@@ -544,6 +544,28 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 			m.hookBatchByCB[batchID] = hookBatch{inst: inst, callbackIDs: ids}
 			m.engine.BaseHooks.AddExternalFilter(bk.tag, list[0].source, batchID, bk.priority, maxArgs)
 		}
+		// If a sandbox hooks template_redirect/wp, plugins like Elementor & WooCommerce dynamically register
+		// wp_enqueue_scripts/wp_head/wp_footer/body_class callbacks at request time during template_redirect.
+		// Ensure those lifecycle hooks invoke a lightweight dynamic pass-through batch on this sandbox.
+		hasLateSetup := false
+		registeredTags := map[string]bool{}
+		for _, bk := range groupOrder {
+			registeredTags[bk.tag] = true
+			if bk.tag == "template_redirect" || bk.tag == "wp" {
+				hasLateSetup = true
+			}
+		}
+		if hasLateSetup {
+			srcLabel := fmt.Sprintf("slicevm:%s:%s", inst.Manifest.Kind, inst.Manifest.Slug)
+			for _, dynTag := range []string{"wp_enqueue_scripts", "wp_head", "wp_footer", "body_class"} {
+				if registeredTags[dynTag] {
+					continue
+				}
+				batchID := fmt.Sprintf("batch:%s:%s:dyn", inst.Manifest.Slug, dynTag)
+				m.hookBatchByCB[batchID] = hookBatch{inst: inst, callbackIDs: nil}
+				m.engine.BaseHooks.AddExternalFilter(dynTag, srcLabel, batchID, 10, 1)
+			}
+		}
 		for _, scTag := range bm.Shortcodes {
 			tag := scTag
 			m.shortcodeOwner[tag] = inst

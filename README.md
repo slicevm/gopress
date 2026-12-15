@@ -2,9 +2,9 @@
 
 **WordPress reimagined in Go `1.27` + Zero-Trust SliceVM MicroVMs.**
 
-Keep the WordPress ecosystem you already rely on — FSE block themes, Gutenberg blocks, WooCommerce, BuddyPress, bbPress, ACF, Contact Form 7, Redirection, The SEO Framework — while replacing PHP-FPM bottlenecks, shared-process plugin RCEs, and legacy admin reloads with a single Go binary, per-plugin capability sandboxes, a React 19 Admin SPA, and native AI/MCP tooling.
+Keep the WordPress ecosystem you already rely on — FSE block themes, Gutenberg blocks, Elementor, WooCommerce, Stripe Payment Gateway, BuddyPress, bbPress, ACF, Contact Form 7, Redirection, The SEO Framework — while replacing PHP-FPM bottlenecks, shared-process plugin RCEs, and legacy admin reloads with a single Go binary, per-plugin capability sandboxes, a React 19 Admin SPA, and native AI/MCP tooling.
 
-> **New here?** Jump straight into the **[GoPress Documentation Hub (`docs/`)](docs/README.md)** or boot a real 1,047-file WordPress site in 30 seconds below.
+> **New here?** Jump straight into the **[GoPress Documentation Hub (`docs/`)](docs/README.md)** or boot a real 6,216-file Elementor + WooCommerce + Stripe WordPress site in 30 seconds below.
 
 ---
 
@@ -83,6 +83,7 @@ GoPress ships with **`gopress-site`**, a one-command dev & parity harness that c
 | :--- | :--- | :---: | :---: |
 | **`realestate`** | Colorlib `south-wp` FSE + `south-listings` + `wpcasa` | `229` | `:8095` / `:8096` |
 | **`community`** | `OllieWP/ollie` FSE + `bbpress/bbPress` + `buddypress/BuddyPress-build` | `1,047` | `:8097` / `:8098` |
+| **`commerce`** | `elementor/hello-theme` + `elementor/elementor` + WooCommerce 11 + `woocommerce-gateway-stripe` | `6,216` | `:8099` / `:8100` |
 
 ### Boot & Compare Side-by-Side
 
@@ -91,15 +92,16 @@ GoPress ships with **`gopress-site`**, a one-command dev & parity harness that c
 .\bin\gopress-site.exe list
 
 # 2. Boot GoPress only (zero Docker required, uses SQLite under .cache/sites/<id>/)
-.\bin\gopress-site.exe up community
+.\bin\gopress-site.exe up commerce
 
 # 3. OR boot GoPress + Stock PHP 8.4 WordPress Oracle side-by-side (requires Docker)
 docker compose -f env\docker-compose.yml up -d db valkey mailpit
-.\bin\gopress-site.exe up community --oracle    # GoPress :8097  vs  PHP 8.4 WP :8098
+.\bin\gopress-site.exe up commerce --oracle     # GoPress :8099  vs  PHP 8.4 WP :8100
+# (or: .\bin\gopress-site.exe up community --oracle   ->  :8097  vs  :8098)
 # (or: .\bin\gopress-site.exe up realestate --oracle  ->  :8095  vs  :8096)
 
 # 4. In a second terminal, run the automated side-by-side HTTP / latency / CSS / parity check
-.\bin\gopress-site.exe compare community
+.\bin\gopress-site.exe compare commerce
 ```
 
 ### Clean Teardown (Free Ports, Containers & Cache)
@@ -108,6 +110,7 @@ docker compose -f env\docker-compose.yml up -d db valkey mailpit
 # 1. Press Ctrl+C in the `gopress-site up` terminal to stop the GoPress server
 
 # 2. Stop & remove the Stock PHP 8.4 WordPress Oracle Docker container(s)
+.\bin\gopress-site.exe down commerce
 .\bin\gopress-site.exe down community
 .\bin\gopress-site.exe down realestate
 
