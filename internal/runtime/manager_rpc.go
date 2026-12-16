@@ -248,6 +248,18 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch req.Op {
+	case "get_bundle_descriptor":
+		if caller.bootDesc == nil {
+			writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: "no bundle_descriptor for module"})
+			return
+		}
+		respData := map[string]any{"bundle_descriptor": caller.bootDesc}
+		if len(caller.bootInlineMods) > 0 {
+			respData["inline_mods"] = caller.bootInlineMods
+		}
+		writeJSON(w, lifecycle.HostCallResponse{OK: true, Data: respData})
+		return
+
 	case "load_lazy_module":
 		vfsPath := fmt.Sprint(req.Params["path"])
 		if caller.lazyStore == nil || vfsPath == "" {

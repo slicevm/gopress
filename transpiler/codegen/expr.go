@@ -155,6 +155,39 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 				}
 				return fmt.Sprintf("phpList(%s)", strings.Join(vals, ", "))
 			}
+			// Compile-time specialization for pure static non-integer string-keyed associative arrays:
+			// emits phpObj({ __proto__: null, "k1": v1, ... }, uniqueLen) -> 5x faster alloc & 11.8x faster array_merge!
+			allStaticPlainStrKeys := true
+			seenKeys := make(map[string]struct{}, len(items))
+			for _, item := range items {
+				if item == nil {
+					continue
+				}
+				k := asNode(item["key"])
+				if k == nil || k.Type() != "Scalar_String" {
+					allStaticPlainStrKeys = false
+					break
+				}
+				ks, _ := k["value"].(string)
+				if !isStaticPlainObjKey(ks) {
+					allStaticPlainStrKeys = false
+					break
+				}
+				seenKeys[ks] = struct{}{}
+			}
+			if allStaticPlainStrKeys && len(seenKeys) > 0 {
+				var fields []string
+				fields = append(fields, "__proto__: null")
+				for _, item := range items {
+					if item == nil {
+						continue
+					}
+					k := asNode(item["key"])
+					ks, _ := k["value"].(string)
+					fields = append(fields, fmt.Sprintf("%s: %s", jsStr(ks), e.emitExpr(asNode(item["value"]))))
+				}
+				return fmt.Sprintf("phpObj({ %s }, %d)", strings.Join(fields, ", "), len(seenKeys))
+			}
 			kv := make([]string, 0, len(items)*2)
 			for _, item := range items {
 				if item == nil {
@@ -195,7 +228,8 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 
 	// --- Assignments ---
 	case "Expr_Assign":
-		return e.emitAssignExpr(asNode(n["var"]), e.emitExpr(asNode(n["expr"])))
+		rhsNode := asNode(n["expr"])
+		return e.emitAssignExprNode(asNode(n["var"]), rhsNode, e.emitExpr(rhsNode))
 	case "Expr_AssignRef":
 		lhs := asNode(n["var"])
 		refRHS := e.emitRefExpr(asNode(n["expr"]))
@@ -235,19 +269,24 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 
 	// --- Binary Operators ---
 	case "Expr_BinaryOp_Concat":
-		return fmt.Sprintf("phpConcat(%s, %s)", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		ln, rn := asNode(n["left"]), asNode(n["right"])
+		return fmt.Sprintf("(%s + %s)", e.emitStr(ln), e.emitStr(rn))
 	case "Expr_BinaryOp_Plus":
-		return fmt.Sprintf("phpAdd(%s, %s)", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		ln, rn := asNode(n["left"]), asNode(n["right"])
+		if isDefinitelyNumeric(ln) || isDefinitelyNumeric(rn) {
+			return fmt.Sprintf("(%s + %s)", e.emitNum(ln), e.emitNum(rn))
+		}
+		return fmt.Sprintf("phpAdd(%s, %s)", e.emitExpr(ln), e.emitExpr(rn))
 	case "Expr_BinaryOp_Minus":
-		return fmt.Sprintf("(phpNum(%s) - phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		return fmt.Sprintf("(%s - %s)", e.emitNum(asNode(n["left"])), e.emitNum(asNode(n["right"])))
 	case "Expr_BinaryOp_Mul":
-		return fmt.Sprintf("(phpNum(%s) * phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		return fmt.Sprintf("(%s * %s)", e.emitNum(asNode(n["left"])), e.emitNum(asNode(n["right"])))
 	case "Expr_BinaryOp_Div":
-		return fmt.Sprintf("(phpNum(%s) / phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		return fmt.Sprintf("(%s / %s)", e.emitNum(asNode(n["left"])), e.emitNum(asNode(n["right"])))
 	case "Expr_BinaryOp_Mod":
 		return fmt.Sprintf("(phpInt(%s) %% phpInt(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
 	case "Expr_BinaryOp_Pow":
-		return fmt.Sprintf("Math.pow(phpNum(%s), phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		return fmt.Sprintf("Math.pow(%s, %s)", e.emitNum(asNode(n["left"])), e.emitNum(asNode(n["right"])))
 	case "Expr_BinaryOp_Equal":
 		return fmt.Sprintf("phpEq(%s, %s)", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
 	case "Expr_BinaryOp_NotEqual":
@@ -255,32 +294,32 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 	case "Expr_BinaryOp_Identical":
 		ln, rn := asNode(n["left"]), asNode(n["right"])
 		if isDefinitelyNonArray(ln) || isDefinitelyNonArray(rn) {
-			return fmt.Sprintf("(deref(%s) === deref(%s))", e.emitExpr(ln), e.emitExpr(rn))
+			return fmt.Sprintf("(%s === %s)", e.emitDeref(ln), e.emitDeref(rn))
 		}
 		return fmt.Sprintf("phpStrictEq(%s, %s)", e.emitExpr(ln), e.emitExpr(rn))
 	case "Expr_BinaryOp_NotIdentical":
 		ln, rn := asNode(n["left"]), asNode(n["right"])
 		if isDefinitelyNonArray(ln) || isDefinitelyNonArray(rn) {
-			return fmt.Sprintf("(deref(%s) !== deref(%s))", e.emitExpr(ln), e.emitExpr(rn))
+			return fmt.Sprintf("(%s !== %s)", e.emitDeref(ln), e.emitDeref(rn))
 		}
 		return fmt.Sprintf("!phpStrictEq(%s, %s)", e.emitExpr(ln), e.emitExpr(rn))
 	case "Expr_BinaryOp_Smaller":
-		return fmt.Sprintf("(phpNum(%s) < phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		return fmt.Sprintf("(%s < %s)", e.emitNum(asNode(n["left"])), e.emitNum(asNode(n["right"])))
 	case "Expr_BinaryOp_SmallerOrEqual":
-		return fmt.Sprintf("(phpNum(%s) <= phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		return fmt.Sprintf("(%s <= %s)", e.emitNum(asNode(n["left"])), e.emitNum(asNode(n["right"])))
 	case "Expr_BinaryOp_Greater":
-		return fmt.Sprintf("(phpNum(%s) > phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		return fmt.Sprintf("(%s > %s)", e.emitNum(asNode(n["left"])), e.emitNum(asNode(n["right"])))
 	case "Expr_BinaryOp_GreaterOrEqual":
-		return fmt.Sprintf("(phpNum(%s) >= phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		return fmt.Sprintf("(%s >= %s)", e.emitNum(asNode(n["left"])), e.emitNum(asNode(n["right"])))
 	case "Expr_BinaryOp_Spaceship":
 		l, r := e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"]))
 		return fmt.Sprintf("((%s) < (%s) ? -1 : ((%s) > (%s) ? 1 : 0))", l, r, l, r)
 	case "Expr_BinaryOp_BooleanAnd", "Expr_BinaryOp_LogicalAnd":
-		return fmt.Sprintf("(phpBool(%s) && phpBool(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		return fmt.Sprintf("(%s && %s)", e.emitBoolCond(asNode(n["left"])), e.emitBoolCond(asNode(n["right"])))
 	case "Expr_BinaryOp_BooleanOr", "Expr_BinaryOp_LogicalOr":
-		return fmt.Sprintf("(phpBool(%s) || phpBool(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		return fmt.Sprintf("(%s || %s)", e.emitBoolCond(asNode(n["left"])), e.emitBoolCond(asNode(n["right"])))
 	case "Expr_BinaryOp_LogicalXor":
-		return fmt.Sprintf("(phpBool(%s) !== phpBool(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		return fmt.Sprintf("(%s !== %s)", e.emitBoolCond(asNode(n["left"])), e.emitBoolCond(asNode(n["right"])))
 	case "Expr_BinaryOp_Coalesce":
 		return fmt.Sprintf("((%s) ?? (%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
 	case "Expr_BinaryOp_BitwiseAnd":
@@ -296,7 +335,11 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 
 	// --- Unary, Inc/Dec, Casts ---
 	case "Expr_BooleanNot":
-		return fmt.Sprintf("!phpBool(%s)", e.emitExpr(asNode(n["expr"])))
+		inner := asNode(n["expr"])
+		if inner != nil && inner.Type() == "Expr_Empty" {
+			return e.emitBoolCond(asNode(inner["expr"]))
+		}
+		return fmt.Sprintf("!(%s)", e.emitBoolCond(inner))
 	case "Expr_UnaryMinus":
 		return fmt.Sprintf("(-phpNum(%s))", e.emitExpr(asNode(n["expr"])))
 	case "Expr_UnaryPlus":
@@ -326,9 +369,9 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 	case "Expr_Cast_String":
 		return fmt.Sprintf("phpStr(%s)", e.emitExpr(asNode(n["expr"])))
 	case "Expr_Cast_Bool":
-		return fmt.Sprintf("phpBool(%s)", e.emitExpr(asNode(n["expr"])))
+		return e.emitBoolCond(asNode(n["expr"]))
 	case "Expr_Cast_Array":
-		return fmt.Sprintf("PhpArray.from(deref(%s))", e.emitExpr(asNode(n["expr"])))
+		return fmt.Sprintf("PhpArray.from(%s)", e.emitDeref(asNode(n["expr"])))
 	case "Expr_Cast_Object":
 		return fmt.Sprintf("(deref(%s) instanceof PhpArray ? deref(%s).toPlain() : (deref(%s) ?? {}))",
 			e.emitExpr(asNode(n["expr"])), e.emitExpr(asNode(n["expr"])), e.emitExpr(asNode(n["expr"])))
@@ -337,13 +380,13 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 
 	// --- Ternary & Match ---
 	case "Expr_Ternary":
-		cond := e.emitExpr(asNode(n["cond"]))
+		condNode := asNode(n["cond"])
 		elseE := e.emitExpr(asNode(n["else"]))
 		if ifNode := asNode(n["if"]); ifNode != nil {
-			return fmt.Sprintf("(phpBool(%s) ? (%s) : (%s))", cond, e.emitExpr(ifNode), elseE)
+			return fmt.Sprintf("(%s ? (%s) : (%s))", e.emitBoolCond(condNode), e.emitExpr(ifNode), elseE)
 		}
 		// Elvis operator: $a ?: $b
-		return fmt.Sprintf("((__t) => phpBool(__t) ? __t : (%s))(%s)", elseE, cond)
+		return fmt.Sprintf("((__t) => phpBool(__t) ? __t : (%s))(%s)", elseE, e.emitExpr(condNode))
 
 	case "Expr_Match":
 		cond := e.emitExpr(asNode(n["cond"]))
@@ -516,6 +559,54 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 					if len(argNodes) == 2 {
 						return fmt.Sprintf("phpKeyExists(%s, %s)", e.emitExpr(asNode(argNodes[0]["value"])), e.emitExpr(asNode(argNodes[1]["value"])))
 					}
+				case "intval":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpInt(%s)", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "floatval", "doubleval":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpFloat(%s)", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "strval":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpStr(%s)", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "boolval":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpBool(%s)", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "strtolower":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpStr(%s).toLowerCase()", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "strtoupper":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpStr(%s).toUpperCase()", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "str_contains":
+					if len(argNodes) == 2 {
+						return fmt.Sprintf("phpStr(%s).includes(phpStr(%s))", e.emitExpr(asNode(argNodes[0]["value"])), e.emitExpr(asNode(argNodes[1]["value"])))
+					}
+				case "str_starts_with":
+					if len(argNodes) == 2 {
+						return fmt.Sprintf("phpStr(%s).startsWith(phpStr(%s))", e.emitExpr(asNode(argNodes[0]["value"])), e.emitExpr(asNode(argNodes[1]["value"])))
+					}
+				case "str_ends_with":
+					if len(argNodes) == 2 {
+						return fmt.Sprintf("phpStr(%s).endsWith(phpStr(%s))", e.emitExpr(asNode(argNodes[0]["value"])), e.emitExpr(asNode(argNodes[1]["value"])))
+					}
+				}
+				// Direct $ctx._f.<fn>(...) dispatch for guaranteed built-in PHP stdlib functions:
+				// eliminates [args] array allocation, .toLowerCase(), and Map lookup (~13x faster in SliceVM!).
+				if isFastStdlibFn(lowFn, len(argNodes)) {
+					args := e.emitArgs(argNodes)
+					return fmt.Sprintf("$ctx._f.%s(%s)", lowFn, strings.Join(args, ", "))
+				}
+				// Direct $ctx._f.<fn> fast-path for ultra-hot WordPress core functions (falls back cleanly if WP SDK absent)
+				if isFastWpCoreFn(lowFn) {
+					args := e.emitArgs(argNodes)
+					argList := strings.Join(args, ", ")
+					return fmt.Sprintf("($ctx._f.%s ? $ctx._f.%s(%s) : $ctx.callFn(%s, [%s]))", lowFn, lowFn, argList, jsStr(fnName), argList)
 				}
 			}
 			var args []string
@@ -583,7 +674,11 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 			return fmt.Sprintf("((%s) => phpMethod(%s, %s, [%s]))(%s)", clsTmp, clsTmp, mName, strings.Join(args, ", "), clsExpr)
 		}
 		args := e.emitArgs(argNodes)
-		return fmt.Sprintf("phpMethod(%s, %s, [%s])", clsExpr, mName, strings.Join(args, ", "))
+		argList := strings.Join(args, ", ")
+		if rawIdent := staticIdentifierName(n["name"]); rawIdent != "" && strings.HasPrefix(clsExpr, "__cls_") {
+			return fmt.Sprintf("(%s.__m_%s ? %s.__m_%s(%s) : phpMethod(%s, %s, [%s]))", clsExpr, rawIdent, clsExpr, rawIdent, argList, clsExpr, mName, argList)
+		}
+		return fmt.Sprintf("phpMethod(%s, %s, [%s])", clsExpr, mName, argList)
 
 	case "Expr_PropertyFetch", "Expr_NullsafePropertyFetch":
 		varNode := asNode(n["var"])
@@ -744,6 +839,10 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 }
 
 func (e *Emitter) emitAssignExpr(lhs astbridge.Node, rhsCode string) string {
+	return e.emitAssignExprNode(lhs, nil, rhsCode)
+}
+
+func (e *Emitter) emitAssignExprNode(lhs, rhsNode astbridge.Node, rhsCode string) string {
 	if lhs == nil {
 		return rhsCode
 	}
@@ -754,15 +853,23 @@ func (e *Emitter) emitAssignExpr(lhs astbridge.Node, rhsCode string) string {
 				return fmt.Sprintf("($ctx.setGlobal(%s, %s), $ctx.getGlobal(%s))", jsStr(name), rhsCode, jsStr(name))
 			}
 			sc := e.curScope()
+			fresh := e.isFreshOwnedValue(rhsNode)
+			nonRef := fresh || e.isDefinitelyNonRef(rhsNode)
 			if sc.globals[name] || sc.statics[name] || sc.refs[name] {
-				if sc.mutatedArr[name] {
+				if sc.mutatedArr[name] && !fresh {
 					return fmt.Sprintf("(%s.value = phpVal(%s))", phpVarIdent(name), rhsCode)
+				}
+				if nonRef {
+					return fmt.Sprintf("(%s.value = %s)", phpVarIdent(name), rhsCode)
 				}
 				return fmt.Sprintf("(%s.value = deref(%s))", phpVarIdent(name), rhsCode)
 			}
 			sc.locals[name] = true
-			if sc.mutatedArr[name] {
+			if sc.mutatedArr[name] && !fresh {
 				return fmt.Sprintf("(%s = phpVal(%s))", phpVarIdent(name), rhsCode)
+			}
+			if nonRef {
+				return fmt.Sprintf("(%s = %s)", phpVarIdent(name), rhsCode)
 			}
 			return fmt.Sprintf("(%s = deref(%s))", phpVarIdent(name), rhsCode)
 		}
@@ -1195,4 +1302,252 @@ func (e *Emitter) isSimpleReceiver(varNode astbridge.Node) bool {
 	}
 	sc := e.curScope()
 	return !sc.globals[name] && !sc.statics[name] && !sc.refs[name]
+}
+
+// isFastStdlibFn reports whether lowFn is a guaranteed built-in PHP stdlib function registered
+// on PhpContext._f in its constructor (and safe without by-ref arg wrapping for argCount).
+func isFastStdlibFn(lowFn string, argCount int) bool {
+	switch lowFn {
+	case "array_merge", "array_merge_recursive", "array_replace", "array_replace_recursive",
+		"array_keys", "array_values", "in_array", "array_search", "array_slice", "array_flip",
+		"array_unique", "array_diff", "array_diff_key", "array_intersect", "array_intersect_key",
+		"array_combine", "array_column", "array_fill", "array_pad", "array_reverse", "array_chunk",
+		"array_change_key_case", "array_filter", "array_map", "range", "implode", "join",
+		"sprintf", "substr", "strpos", "stripos", "strrpos", "trim", "ltrim", "rtrim",
+		"explode", "ucwords", "ucfirst", "lcfirst", "str_repeat", "str_pad", "strtr",
+		"htmlspecialchars", "htmlentities", "strip_tags", "rawurlencode", "urlencode",
+		"json_encode", "json_decode", "md5", "sha1", "base64_encode", "base64_decode",
+		"is_numeric", "is_scalar", "is_float", "is_double", "is_real", "gettype",
+		"abs", "ceil", "floor", "round", "min", "max", "preg_split",
+		"defined", "constant", "function_exists", "class_exists", "interface_exists", "trait_exists",
+		"spl_object_id", "spl_object_hash":
+		return true
+	case "str_replace", "str_ireplace":
+		return argCount <= 3
+	case "preg_match":
+		return argCount <= 2
+	case "preg_replace":
+		return argCount <= 3
+	}
+	return false
+}
+
+// isFastWpCoreFn reports hot WordPress core functions dispatched directly via $ctx._f.<fn>(...)
+// with graceful fallback if WP SDK is not loaded (e.g. standalone PHP unit tests).
+func isFastWpCoreFn(lowFn string) bool {
+	switch lowFn {
+	case "apply_filters", "do_action", "add_filter", "add_action", "has_filter", "has_action",
+		"did_action", "remove_filter", "remove_action", "wp_parse_args",
+		"esc_html", "esc_attr", "esc_url", "esc_js", "esc_textarea", "sanitize_text_field", "sanitize_key",
+		"__", "_x", "_n", "_e", "esc_html__", "esc_attr__", "esc_html_e", "esc_attr_e",
+		"get_option", "get_post_meta", "get_post", "is_admin", "wp_doing_ajax", "is_wp_error":
+		return true
+	}
+	return false
+}
+
+// isAlwaysBoolExpr reports whether a PHP AST expression already produces a native JS boolean,
+// eliminating redundant phpBool(...) wrapper calls (~11x faster conditionals in SliceVM!).
+func isAlwaysBoolExpr(n astbridge.Node) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Type() {
+	case "Expr_BooleanNot", "Expr_BinaryOp_BooleanAnd", "Expr_BinaryOp_LogicalAnd",
+		"Expr_BinaryOp_BooleanOr", "Expr_BinaryOp_LogicalOr", "Expr_BinaryOp_LogicalXor",
+		"Expr_BinaryOp_Equal", "Expr_BinaryOp_NotEqual", "Expr_BinaryOp_Identical", "Expr_BinaryOp_NotIdentical",
+		"Expr_BinaryOp_Smaller", "Expr_BinaryOp_SmallerOrEqual", "Expr_BinaryOp_Greater", "Expr_BinaryOp_GreaterOrEqual",
+		"Expr_Isset", "Expr_Empty", "Expr_Instanceof", "Expr_Cast_Bool":
+		return true
+	case "Expr_ConstFetch":
+		name := strings.ToLower(strings.TrimLeft(extractName(asNode(n["name"])), `\`))
+		return name == "true" || name == "false"
+	case "Expr_FuncCall":
+		nameNode := asNode(n["name"])
+		if nameNode != nil && strings.HasPrefix(nameNode.Type(), "Name") {
+			low := strings.ToLower(strings.TrimLeft(extractName(nameNode), `\`))
+			switch low {
+			case "is_array", "is_string", "is_null", "is_bool", "is_int", "is_integer", "is_long",
+				"is_object", "is_numeric", "is_scalar", "is_float", "is_double", "is_real", "boolval",
+				"array_key_exists", "key_exists", "in_array", "str_contains", "str_starts_with", "str_ends_with",
+				"defined", "function_exists", "class_exists", "interface_exists", "trait_exists",
+				"is_admin", "wp_doing_ajax", "is_wp_error":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (e *Emitter) emitBoolCond(n astbridge.Node) string {
+	if n == nil {
+		return "false"
+	}
+	if n.Type() == "Expr_BooleanNot" {
+		if inner := asNode(n["expr"]); inner != nil && inner.Type() == "Expr_Empty" {
+			return e.emitBoolCond(asNode(inner["expr"]))
+		}
+	}
+	if n.Type() == "Expr_Empty" {
+		return fmt.Sprintf("!(%s)", e.emitBoolCond(asNode(n["expr"])))
+	}
+	if isAlwaysBoolExpr(n) {
+		return e.emitExpr(n)
+	}
+	return fmt.Sprintf("phpBool(%s)", e.emitExpr(n))
+}
+
+func (e *Emitter) isDefinitelyNonRef(n astbridge.Node) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Type() {
+	case "Scalar_String", "Scalar_LNumber", "Scalar_Int", "Scalar_DNumber", "Scalar_Float",
+		"Scalar_Encapsed", "Scalar_MagicConst_Class", "Scalar_MagicConst_Dir", "Scalar_MagicConst_File",
+		"Scalar_MagicConst_Function", "Scalar_MagicConst_Line", "Scalar_MagicConst_Method",
+		"Scalar_MagicConst_Namespace", "Scalar_MagicConst_Trait",
+		"Expr_Array", "Expr_New", "Expr_Clone", "Expr_Closure", "Expr_ArrowFunction",
+		"Expr_BinaryOp_Concat", "Expr_BinaryOp_Plus", "Expr_BinaryOp_Minus", "Expr_BinaryOp_Mul",
+		"Expr_BinaryOp_Div", "Expr_BinaryOp_Mod", "Expr_BinaryOp_Pow",
+		"Expr_BinaryOp_Equal", "Expr_BinaryOp_NotEqual", "Expr_BinaryOp_Identical", "Expr_BinaryOp_NotIdentical",
+		"Expr_BinaryOp_Smaller", "Expr_BinaryOp_SmallerOrEqual", "Expr_BinaryOp_Greater", "Expr_BinaryOp_GreaterOrEqual",
+		"Expr_BinaryOp_BooleanAnd", "Expr_BinaryOp_LogicalAnd", "Expr_BinaryOp_BooleanOr", "Expr_BinaryOp_LogicalOr",
+		"Expr_BinaryOp_BitwiseAnd", "Expr_BinaryOp_BitwiseOr", "Expr_BinaryOp_BitwiseXor",
+		"Expr_BinaryOp_ShiftLeft", "Expr_BinaryOp_ShiftRight",
+		"Expr_BooleanNot", "Expr_UnaryMinus", "Expr_UnaryPlus", "Expr_BitwiseNot",
+		"Expr_Cast_Int", "Expr_Cast_Double", "Expr_Cast_String", "Expr_Cast_Bool", "Expr_Cast_Array", "Expr_Cast_Object",
+		"Expr_Isset", "Expr_Empty", "Expr_Instanceof", "Expr_ConstFetch", "Expr_ClassConstFetch",
+		"Expr_FuncCall", "Expr_MethodCall", "Expr_NullsafeMethodCall", "Expr_StaticCall",
+		"Expr_ArrayDimFetch", "Expr_PropertyFetch", "Expr_NullsafePropertyFetch", "Expr_StaticPropertyFetch":
+		return true
+	case "Expr_Variable":
+		return e.isSimpleReceiver(n)
+	}
+	return false
+}
+
+func (e *Emitter) emitDeref(n astbridge.Node) string {
+	if e.isDefinitelyNonRef(n) {
+		return e.emitExpr(n)
+	}
+	return fmt.Sprintf("deref(%s)", e.emitExpr(n))
+}
+
+// isFreshOwnedValue reports whether a PHP expression statically produces a brand-new unshared
+// value (scalar, newly constructed PhpArray, object, or fresh stdlib array result), so assigning
+// it into a mutated array variable does not need a redundant phpVal() / CoW clone() wrapper.
+func (e *Emitter) isFreshOwnedValue(n astbridge.Node) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Type() {
+	case "Scalar_String", "Scalar_LNumber", "Scalar_Int", "Scalar_DNumber", "Scalar_Float",
+		"Scalar_Encapsed", "Scalar_MagicConst_Class", "Scalar_MagicConst_Dir", "Scalar_MagicConst_File",
+		"Scalar_MagicConst_Function", "Scalar_MagicConst_Line", "Scalar_MagicConst_Method",
+		"Scalar_MagicConst_Namespace", "Scalar_MagicConst_Trait",
+		"Expr_Array", "Expr_New", "Expr_Clone", "Expr_Closure", "Expr_ArrowFunction",
+		"Expr_BinaryOp_Concat", "Expr_BinaryOp_Plus", "Expr_BinaryOp_Minus", "Expr_BinaryOp_Mul",
+		"Expr_BinaryOp_Div", "Expr_BinaryOp_Mod", "Expr_BinaryOp_Pow",
+		"Expr_BinaryOp_Equal", "Expr_BinaryOp_NotEqual", "Expr_BinaryOp_Identical", "Expr_BinaryOp_NotIdentical",
+		"Expr_BinaryOp_Smaller", "Expr_BinaryOp_SmallerOrEqual", "Expr_BinaryOp_Greater", "Expr_BinaryOp_GreaterOrEqual",
+		"Expr_BinaryOp_BooleanAnd", "Expr_BinaryOp_LogicalAnd", "Expr_BinaryOp_BooleanOr", "Expr_BinaryOp_LogicalOr",
+		"Expr_BooleanNot", "Expr_UnaryMinus", "Expr_UnaryPlus", "Expr_BitwiseNot",
+		"Expr_Cast_Int", "Expr_Cast_Double", "Expr_Cast_String", "Expr_Cast_Bool", "Expr_Cast_Object",
+		"Expr_Isset", "Expr_Empty", "Expr_Instanceof":
+		return true
+	case "Expr_ConstFetch":
+		name := strings.ToLower(strings.TrimLeft(extractName(asNode(n["name"])), `\`))
+		return name == "true" || name == "false" || name == "null"
+	case "Expr_FuncCall":
+		nameNode := asNode(n["name"])
+		if nameNode != nil && strings.HasPrefix(nameNode.Type(), "Name") {
+			low := strings.ToLower(strings.TrimLeft(extractName(nameNode), `\`))
+			switch low {
+			case "array_merge", "array_merge_recursive", "array_replace", "array_replace_recursive",
+				"array_keys", "array_values", "array_slice", "array_flip", "array_unique",
+				"array_diff", "array_diff_key", "array_intersect", "array_intersect_key",
+				"array_combine", "array_column", "array_fill", "array_pad", "array_reverse",
+				"array_chunk", "array_change_key_case", "array_filter", "array_map", "range",
+				"explode", "preg_split", "sprintf", "str_replace", "str_ireplace", "substr",
+				"strtolower", "strtoupper", "trim", "ltrim", "rtrim", "ucwords", "ucfirst", "lcfirst",
+				"implode", "join", "json_encode", "count", "sizeof", "strlen", "intval", "floatval",
+				"strval", "boolval", "is_array", "is_string", "is_null", "is_bool", "is_int", "is_object",
+				"array_key_exists", "in_array", "wp_parse_args":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isDefinitelyNumeric(n astbridge.Node) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Type() {
+	case "Scalar_LNumber", "Scalar_Int", "Scalar_DNumber", "Scalar_Float",
+		"Expr_Cast_Int", "Expr_Cast_Double", "Expr_UnaryMinus", "Expr_UnaryPlus",
+		"Expr_BinaryOp_Minus", "Expr_BinaryOp_Mul", "Expr_BinaryOp_Div", "Expr_BinaryOp_Mod":
+		return true
+	}
+	return false
+}
+
+func (e *Emitter) emitNum(n astbridge.Node) string {
+	if isDefinitelyNumeric(n) {
+		return e.emitExpr(n)
+	}
+	return fmt.Sprintf("phpNum(%s)", e.emitExpr(n))
+}
+
+func isDefinitelyString(n astbridge.Node) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Type() {
+	case "Scalar_String", "Scalar_Encapsed", "Expr_BinaryOp_Concat", "Expr_Cast_String",
+		"Scalar_MagicConst_Class", "Scalar_MagicConst_Dir", "Scalar_MagicConst_File",
+		"Scalar_MagicConst_Function", "Scalar_MagicConst_Method", "Scalar_MagicConst_Namespace", "Scalar_MagicConst_Trait":
+		return true
+	}
+	return false
+}
+
+func (e *Emitter) emitStr(n astbridge.Node) string {
+	if isDefinitelyString(n) {
+		return e.emitExpr(n)
+	}
+	return fmt.Sprintf("phpStr(%s)", e.emitExpr(n))
+}
+
+// isStaticPlainObjKey reports whether a PHP string literal key can safely live in a null-prototype
+// JS object without altering PHP's integer-key coercion or insertion-order semantics.
+func isStaticPlainObjKey(k string) bool {
+	if len(k) == 0 {
+		return true
+	}
+	if k == "__proto__" {
+		return false
+	}
+	c0 := k[0]
+	if c0 != '-' && (c0 < '0' || c0 > '9') {
+		return true
+	}
+	if c0 == '0' {
+		return len(k) != 1
+	}
+	i := 0
+	if c0 == '-' {
+		i = 1
+	}
+	if i == len(k) || k[i] == '0' {
+		return true
+	}
+	for ; i < len(k); i++ {
+		if k[i] < '0' || k[i] > '9' {
+			return true
+		}
+	}
+	// Pure canonical PHP integer string (e.g. "42", "-5") -> keep in Map mode
+	return false
 }

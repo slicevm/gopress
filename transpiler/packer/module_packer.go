@@ -73,59 +73,6 @@ func DefaultOCapForModule(kind string, fileCount int) ModuleOCap {
 	}
 }
 
-// chunkedModWriter merges transpiled PHP files into ~2 MB TypeScript chunk files so SliceVM
-// avoids writing a ~110 KB BOACAS_PRECOMP snapshot header per tiny PHP file (~8x-10x smaller .cas!).
-type chunkedModWriter struct {
-	modsDir       string
-	maxChunkBytes int
-	chunkIdx      int
-	curBuf        strings.Builder
-	imports       []string
-	registrations []string
-}
-
-func newChunkedModWriter(tsDir string) *chunkedModWriter {
-	return &chunkedModWriter{
-		modsDir:       filepath.Join(tsDir, "mods"),
-		maxChunkBytes: 2 << 20, // 2 MB TS per chunk
-	}
-}
-
-func (cw *chunkedModWriter) add(stmt string) error {
-	if cw.curBuf.Len() > 0 && cw.curBuf.Len()+len(stmt) > cw.maxChunkBytes {
-		if err := cw.flush(); err != nil {
-			return err
-		}
-	}
-	cw.curBuf.WriteString(stmt)
-	return nil
-}
-
-func (cw *chunkedModWriter) flush() error {
-	if cw.curBuf.Len() == 0 {
-		return nil
-	}
-	cw.chunkIdx++
-	fileName := fmt.Sprintf("chunk_%03d.ts", cw.chunkIdx)
-	var out strings.Builder
-	out.WriteString(codegen.RuntimeImportLine("../runtime/php-rt/context.ts"))
-	out.WriteString("\nexport function register($ctx: PhpContext): void {\n")
-	out.WriteString(cw.curBuf.String())
-	out.WriteString("}\n")
-	if err := os.WriteFile(filepath.Join(cw.modsDir, fileName), []byte(out.String()), 0o644); err != nil {
-		return err
-	}
-	alias := fmt.Sprintf("chunk_%03d", cw.chunkIdx)
-	cw.imports = append(cw.imports, fmt.Sprintf(`import { register as %s } from "./mods/%s";`, alias, fileName))
-	cw.registrations = append(cw.registrations, fmt.Sprintf("    %s(ctx);", alias))
-	cw.curBuf.Reset()
-	return nil
-}
-
-// lazyModuleThreshold determines when a module switches from eager in-.cas chunk bundling to
-// on-demand SHA-256-verified lazy loading (eliminating 80%+ unused admin/CLI/legacy PHP files from Boa RAM).
-const lazyModuleThreshold = 25
-
 var reWPRequiresPlugins = regexp.MustCompile(`(?im)^\s*\*?\s*Requires\s+Plugins\s*:\s*(.+)$`)
 
 // ParseRequiresPlugins parses WordPress 6.5+'s standard `Requires Plugins:` plugin header
@@ -190,13 +137,14 @@ func GroupPluginSpecsByRequires(plugins []PluginSpec) []PluginSpec {
 }
 
 // BuildPluginModule transpiles ONE WordPress plugin (plus any co-located `Requires Plugins:` extensions)
-// into chunked TypeScript modules (`<bundleDir>/plugins/<slug>/ts/`) AND standalone Zero-Stat BLAKE3 archive
-// (`plugin.cas`), plus optional SHA-256-verified `lazy_mods.bin`, `manifest.json`, and `report.json`.
+// into a lean SHA-256-verified `lazy_mods.bin` archive sharing ONE precompiled `gopress-runtime.cas`
+// (eliminating ~5.4 MB of duplicated php-rt + wp-sdk per plugin!), plus `vfs_paths.json`, `manifest.json`, and `report.json`.
 func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl PluginSpec, sliceBin string) (*ModuleManifest, *report.BundleReport, error) {
 	modRoot := filepath.Join(bundleDir, "plugins", pl.Slug)
 	tsDir := filepath.Join(modRoot, "ts")
-	casPath := filepath.Join(modRoot, "plugin.cas")
+	oldCASPath := filepath.Join(modRoot, "plugin.cas")
 	lazyPath := filepath.Join(modRoot, "lazy_mods.bin")
+	vfsPathFile := filepath.Join(modRoot, "vfs_paths.json")
 	repPath := filepath.Join(modRoot, "report.json")
 	manPath := filepath.Join(modRoot, "manifest.json")
 
@@ -204,14 +152,16 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	if err != nil {
 		return nil, nil, fmt.Errorf("module packer: stat plugin %s: %w", pl.Slug, err)
 	}
+	if err := os.MkdirAll(modRoot, 0o755); err != nil {
+		return nil, nil, err
+	}
+	// Clean up legacy per-plugin ts/ and duplicated plugin.cas on rebuild
+	_ = os.RemoveAll(tsDir)
+	_ = os.Remove(oldCASPath)
 
-	if err := os.RemoveAll(tsDir); err != nil {
-		return nil, nil, err
-	}
-	if err := os.MkdirAll(filepath.Join(tsDir, "mods"), 0o755); err != nil {
-		return nil, nil, err
-	}
-	if err := copyRuntimeModules(repoRoot, tsDir); err != nil {
+	// Build/reuse ONE shared precompiled gopress-runtime.cas for all plugins & themes
+	_, casSHA, casBytes, err := EnsureSharedRuntimeCAS(ctx, repoRoot, bundleDir, sliceBin)
+	if err != nil {
 		return nil, nil, err
 	}
 
@@ -264,80 +214,29 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 
 	byRefFns, byRefMethods := codegen.CollectByRefTargets(allDumpFiles)
 	var allReports []report.FileReport
-	cw := newChunkedModWriter(tsDir)
-	useLazy := len(allDumpFiles) > lazyModuleThreshold
-	var lazyMods map[string]string
-	var vfsPaths []string
-	if useLazy {
-		lazyMods = make(map[string]string, len(allDumpFiles))
-		vfsPaths = make([]string, 0, len(allDumpFiles))
-	}
+	lazyMods := make(map[string]string, len(allDumpFiles))
+	vfsPaths := make([]string, 0, len(allDumpFiles))
+	pluginEntries := make([]gpruntime.BundlePluginEntry, 0, len(units))
 	for _, u := range units {
+		pluginEntries = append(pluginEntries, gpruntime.BundlePluginEntry{Slug: u.slug, Entry: u.entryVFS})
 		for _, f := range u.files {
 			vfsPath := filepath.ToSlash(filepath.Join(u.vfsPrefix, f.Path))
-			if useLazy && vfsPath != u.entryVFS {
-				body, frep := codegen.EmitModuleBodyJS(f, vfsPath, byRefFns, byRefMethods)
-				lazyMods[vfsPath] = body
-				vfsPaths = append(vfsPaths, vfsPath)
-				allReports = append(allReports, frep)
-				continue
-			}
-			stmt, frep := codegen.EmitModuleStmtWithByRef(f, vfsPath, byRefFns, byRefMethods)
-			if err := cw.add(stmt); err != nil {
-				return nil, nil, err
-			}
+			body, frep := codegen.EmitModuleBodyJS(f, vfsPath, byRefFns, byRefMethods)
+			lazyMods[vfsPath] = body
+			vfsPaths = append(vfsPaths, vfsPath)
 			allReports = append(allReports, frep)
 		}
 		if subSt, statErr := os.Stat(u.source); statErr == nil && subSt.IsDir() {
 			vfsPaths = append(vfsPaths, collectStaticAssetVFSPaths(u.source, u.vfsPrefix)...)
 		}
 	}
-	if err := cw.flush(); err != nil {
-		return nil, nil, err
-	}
-	imports := cw.imports
-	registrations := cw.registrations
 
-	var lazyFile, lazySHA string
-	var lazyBytes int64
-	if useLazy && len(lazyMods) > 0 {
-		lazyBytes, lazySHA, err = gpruntime.WriteLazyModuleArchive(lazyPath, lazyMods)
-		if err != nil {
-			return nil, nil, fmt.Errorf("module packer: write lazy archive %s: %w", pl.Slug, err)
-		}
-		lazyFile = "lazy_mods.bin"
-	} else {
-		_ = os.Remove(lazyPath)
+	lazyBytes, lazySHA, err := gpruntime.WriteLazyModuleArchive(lazyPath, lazyMods)
+	if err != nil {
+		return nil, nil, fmt.Errorf("module packer: write module archive %s: %w", pl.Slug, err)
 	}
-
-	// Write standalone plugin SliceVM worker entrypoint (ts/index.ts)
-	var entry strings.Builder
-	fmt.Fprintf(&entry, "/* Auto-generated GoPress Standalone Plugin Sandbox: %s */\n", pl.Slug)
-	entry.WriteString(`import { createGoPressWorker } from "./runtime/worker/index.ts";` + "\n")
-	entry.WriteString(`import { PhpContext } from "./runtime/php-rt/context.ts";` + "\n")
-	for _, imp := range imports {
-		entry.WriteString(imp + "\n")
-	}
-	entry.WriteString("\nexport default createGoPressWorker({\n")
-	fmt.Fprintf(&entry, "  moduleSlug: %q,\n", pl.Slug)
-	entry.WriteString(`  moduleKind: "plugin",` + "\n")
-	entry.WriteString(`  themeSlug: "",` + "\n")
-	entry.WriteString("  pluginEntries: [\n")
-	for _, u := range units {
-		fmt.Fprintf(&entry, "    { slug: %q, entry: %q },\n", u.slug, u.entryVFS)
-	}
-	entry.WriteString("  ],\n")
-	if len(vfsPaths) > 0 {
-		rawPaths, _ := json.Marshal(vfsPaths)
-		fmt.Fprintf(&entry, "  vfsPaths: %s,\n", string(rawPaths))
-	}
-	entry.WriteString("  registerAll(ctx: PhpContext) {\n")
-	for _, r := range registrations {
-		entry.WriteString(r + "\n")
-	}
-	entry.WriteString("  },\n});\n")
-
-	if err := os.WriteFile(filepath.Join(tsDir, "index.ts"), []byte(entry.String()), 0o644); err != nil {
+	rawVFS, _ := json.Marshal(vfsPaths)
+	if err := os.WriteFile(vfsPathFile, rawVFS, 0o644); err != nil {
 		return nil, nil, err
 	}
 
@@ -345,11 +244,6 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	rawRep, _ := json.MarshalIndent(bundleRep, "", "  ")
 	_ = os.WriteFile(repPath, rawRep, 0o644)
 
-	if _, err := gpruntime.PackCAS(ctx, tsDir, casPath, sliceBin); err != nil {
-		return nil, &bundleRep, err
-	}
-
-	casBytes, casSHA := fileStatsSHA(casPath)
 	metaName, metaVer := readWPHeader(pl.Source, pl.EntryRel)
 	if metaName == "" {
 		metaName = pl.Slug
@@ -373,16 +267,23 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	}
 
 	manifest := &ModuleManifest{
-		Slug:           pl.Slug,
-		Kind:           "plugin",
-		Name:           metaName,
-		Version:        metaVer,
-		EntryFile:      entryWPFile,
-		CASFile:        "plugin.cas",
-		TSDir:          "ts",
+		Slug:          pl.Slug,
+		Kind:          "plugin",
+		Name:          metaName,
+		Version:       metaVer,
+		EntryFile:     entryWPFile,
+		CASFile:       "../../" + SharedRuntimeCASName,
+		SharedRuntime: true,
+		BundleDescriptor: &gpruntime.ModuleBundleDescriptor{
+			ModuleSlug:    pl.Slug,
+			ModuleKind:    "plugin",
+			ThemeSlug:     "",
+			PluginEntries: pluginEntries,
+		},
+		VFSPathsFile:   "vfs_paths.json",
 		CASBytes:       casBytes,
 		CASSHA256:      casSHA,
-		LazyModsFile:   lazyFile,
+		LazyModsFile:   "lazy_mods.bin",
 		LazyModsBytes:  lazyBytes,
 		LazyModsSHA256: lazySHA,
 		TSFiles:        len(allDumpFiles),
@@ -397,28 +298,29 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 }
 
 // BuildThemeModule transpiles ONE WordPress theme (plus optional parent theme templates) into
-// `<bundleDir>/themes/<slug>/ts/` AND standalone `theme.cas`, plus `manifest.json` and `report.json`.
+// a lean SHA-256-verified `lazy_mods.bin` sharing ONE precompiled `gopress-runtime.cas`.
 func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme ThemeSpec, parent ThemeSpec, sliceBin string) (*ModuleManifest, *report.BundleReport, error) {
 	modRoot := filepath.Join(bundleDir, "themes", theme.Slug)
 	tsDir := filepath.Join(modRoot, "ts")
-	casPath := filepath.Join(modRoot, "theme.cas")
+	oldCASPath := filepath.Join(modRoot, "theme.cas")
 	lazyPath := filepath.Join(modRoot, "lazy_mods.bin")
+	vfsPathFile := filepath.Join(modRoot, "vfs_paths.json")
 	repPath := filepath.Join(modRoot, "report.json")
 	manPath := filepath.Join(modRoot, "manifest.json")
 
-	if err := os.RemoveAll(tsDir); err != nil {
+	if err := os.MkdirAll(modRoot, 0o755); err != nil {
 		return nil, nil, err
 	}
-	if err := os.MkdirAll(filepath.Join(tsDir, "mods"), 0o755); err != nil {
-		return nil, nil, err
-	}
-	if err := copyRuntimeModules(repoRoot, tsDir); err != nil {
+	_ = os.RemoveAll(tsDir)
+	_ = os.Remove(oldCASPath)
+
+	_, casSHA, casBytes, err := EnsureSharedRuntimeCAS(ctx, repoRoot, bundleDir, sliceBin)
+	if err != nil {
 		return nil, nil, err
 	}
 
 	parser := astbridge.NewNikicParser(repoRoot)
 	var allReports []report.FileReport
-	cw := newChunkedModWriter(tsDir)
 	modIdx := 0
 	lazyMods := make(map[string]string)
 	var vfsPaths []string
@@ -428,23 +330,13 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 		if err != nil {
 			return "", err
 		}
-		useLazy := len(dump.Files) > lazyModuleThreshold
 		byRefFns, byRefMethods := codegen.CollectByRefTargets(dump.Files)
 		for _, f := range dump.Files {
 			modIdx++
 			vfsPath := filepath.ToSlash(filepath.Join("themes", th.Slug, f.Path))
-			isEager := !useLazy || strings.EqualFold(filepath.ToSlash(f.Path), "functions.php")
-			if !isEager {
-				body, frep := codegen.EmitModuleBodyJS(f, vfsPath, byRefFns, byRefMethods)
-				lazyMods[vfsPath] = body
-				vfsPaths = append(vfsPaths, vfsPath)
-				allReports = append(allReports, frep)
-				continue
-			}
-			stmt, frep := codegen.EmitModuleStmtWithByRef(f, vfsPath, byRefFns, byRefMethods)
-			if err := cw.add(stmt); err != nil {
-				return "", err
-			}
+			body, frep := codegen.EmitModuleBodyJS(f, vfsPath, byRefFns, byRefMethods)
+			lazyMods[vfsPath] = body
+			vfsPaths = append(vfsPaths, vfsPath)
 			allReports = append(allReports, frep)
 		}
 		vfsPaths = append(vfsPaths, collectStaticAssetVFSPaths(th.Source, filepath.ToSlash(filepath.Join("themes", th.Slug)))...)
@@ -465,56 +357,13 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 			return nil, nil, fmt.Errorf("module packer: parent theme %s: %w", parent.Slug, err)
 		}
 	}
-	if err := cw.flush(); err != nil {
-		return nil, nil, err
-	}
-	imports := cw.imports
-	registrations := cw.registrations
 
-	var lazyFile, lazySHA string
-	var lazyBytes int64
-	if len(lazyMods) > 0 {
-		lazyBytes, lazySHA, err = gpruntime.WriteLazyModuleArchive(lazyPath, lazyMods)
-		if err != nil {
-			return nil, nil, fmt.Errorf("module packer: write theme lazy archive %s: %w", theme.Slug, err)
-		}
-		lazyFile = "lazy_mods.bin"
-	} else {
-		_ = os.Remove(lazyPath)
+	lazyBytes, lazySHA, err := gpruntime.WriteLazyModuleArchive(lazyPath, lazyMods)
+	if err != nil {
+		return nil, nil, fmt.Errorf("module packer: write theme archive %s: %w", theme.Slug, err)
 	}
-
-	var entry strings.Builder
-	fmt.Fprintf(&entry, "/* Auto-generated GoPress Standalone Theme Sandbox: %s */\n", theme.Slug)
-	entry.WriteString(`import { createGoPressWorker } from "./runtime/worker/index.ts";` + "\n")
-	entry.WriteString(`import { PhpContext } from "./runtime/php-rt/context.ts";` + "\n")
-	for _, imp := range imports {
-		entry.WriteString(imp + "\n")
-	}
-	entry.WriteString("\nexport default createGoPressWorker({\n")
-	fmt.Fprintf(&entry, "  moduleSlug: %q,\n", theme.Slug)
-	entry.WriteString(`  moduleKind: "theme",` + "\n")
-	fmt.Fprintf(&entry, "  themeSlug: %q,\n", theme.Slug)
-	if parent.Slug != "" {
-		fmt.Fprintf(&entry, "  parentThemeSlug: %q,\n", parent.Slug)
-	}
-	if themeFns != "" {
-		fmt.Fprintf(&entry, "  themeFunctions: %q,\n", themeFns)
-	}
-	if parentFns != "" {
-		fmt.Fprintf(&entry, "  parentThemeFunctions: %q,\n", parentFns)
-	}
-	entry.WriteString("  pluginEntries: [],\n")
-	if len(vfsPaths) > 0 {
-		rawPaths, _ := json.Marshal(vfsPaths)
-		fmt.Fprintf(&entry, "  vfsPaths: %s,\n", string(rawPaths))
-	}
-	entry.WriteString("  registerAll(ctx: PhpContext) {\n")
-	for _, r := range registrations {
-		entry.WriteString(r + "\n")
-	}
-	entry.WriteString("  },\n});\n")
-
-	if err := os.WriteFile(filepath.Join(tsDir, "index.ts"), []byte(entry.String()), 0o644); err != nil {
+	rawVFS, _ := json.Marshal(vfsPaths)
+	if err := os.WriteFile(vfsPathFile, rawVFS, 0o644); err != nil {
 		return nil, nil, err
 	}
 
@@ -522,26 +371,31 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 	rawRep, _ := json.MarshalIndent(bundleRep, "", "  ")
 	_ = os.WriteFile(repPath, rawRep, 0o644)
 
-	if _, err := gpruntime.PackCAS(ctx, tsDir, casPath, sliceBin); err != nil {
-		return nil, &bundleRep, err
-	}
-
-	casBytes, casSHA := fileStatsSHA(casPath)
 	metaName, metaVer := readWPHeader(filepath.Join(theme.Source, "style.css"), "")
 	if metaName == "" {
 		metaName = theme.Slug
 	}
 	manifest := &ModuleManifest{
-		Slug:           theme.Slug,
-		Kind:           "theme",
-		Name:           metaName,
-		Version:        metaVer,
-		ParentTheme:    parent.Slug,
-		CASFile:        "theme.cas",
-		TSDir:          "ts",
+		Slug:          theme.Slug,
+		Kind:          "theme",
+		Name:          metaName,
+		Version:       metaVer,
+		ParentTheme:   parent.Slug,
+		CASFile:       "../../" + SharedRuntimeCASName,
+		SharedRuntime: true,
+		BundleDescriptor: &gpruntime.ModuleBundleDescriptor{
+			ModuleSlug:           theme.Slug,
+			ModuleKind:           "theme",
+			ThemeSlug:            theme.Slug,
+			ParentThemeSlug:      parent.Slug,
+			ThemeFunctions:       themeFns,
+			ParentThemeFunctions: parentFns,
+			PluginEntries:        []gpruntime.BundlePluginEntry{},
+		},
+		VFSPathsFile:   "vfs_paths.json",
 		CASBytes:       casBytes,
 		CASSHA256:      casSHA,
-		LazyModsFile:   lazyFile,
+		LazyModsFile:   "lazy_mods.bin",
 		LazyModsBytes:  lazyBytes,
 		LazyModsSHA256: lazySHA,
 		TSFiles:        modIdx,

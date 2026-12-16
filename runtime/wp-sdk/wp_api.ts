@@ -433,10 +433,14 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   };
 
   ctx.defineFn("apply_filters", (tag: string, value: any, ...args: any[]) => {
-    const t = phpStr(tag);
+    const t = typeof tag === "string" ? tag : phpStr(tag);
     const list = bridge.hooks.get(t);
+    const hasLocal = list !== undefined && list.length > 0;
+    if (!hasLocal && !bridge.remoteHookTags.has(t)) {
+      return value;
+    }
     let cur = value;
-    if (list && list.length > 0) {
+    if (hasLocal) {
       bridge.filterStack.push(t);
       try {
         const snap = list.length === 1 ? list : list.slice();
@@ -468,10 +472,14 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   });
 
   ctx.defineFn("do_action", (tag: string, ...args: any[]) => {
-    const t = phpStr(tag);
+    const t = typeof tag === "string" ? tag : phpStr(tag);
     bridge.didActionCounts.set(t, (bridge.didActionCounts.get(t) ?? 0) + 1);
     const list = bridge.hooks.get(t);
-    if (list && list.length > 0) {
+    const hasLocal = list !== undefined && list.length > 0;
+    if (!hasLocal && !bridge.remoteHookTags.has(t)) {
+      return;
+    }
+    if (hasLocal) {
       bridge.filterStack.push(t);
       try {
         const snap = list.length === 1 ? list : list.slice();

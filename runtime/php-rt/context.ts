@@ -4,7 +4,7 @@
  * and virtual-filesystem require_once/include_once over packed .cas modules.
  */
 
-import { PhpArray, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpArrKV, phpClone, phpList, phpMarkByRef } from "./array.ts";
+import { PhpArray, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpArrKV, phpClone, phpList, phpMarkByRef, phpObj } from "./array.ts";
 import { phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpKeyExists, phpNum, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSetPath, phpStr, phpStrictEq, phpVal } from "./coercion.ts";
 import { buildPhpStdlib, formatPhpDate, phpUnserialize } from "./stdlib.ts";
 import { installReflectionClasses } from "./reflection.ts";
@@ -122,6 +122,7 @@ export class PhpContext {
   readonly globals: Map<string, Ref<any>> = new Map();
   readonly constants: Map<string, any> = new Map();
   readonly functions: Map<string, (...args: any[]) => any> = new Map();
+  readonly _f: Record<string, (...args: any[]) => any> = Object.create(null);
   readonly classes: Map<string, any> = new Map();
   readonly modules: Map<string, PhpModuleFn> = new Map();
   readonly vfsPaths: Set<string> = new Set();
@@ -142,7 +143,9 @@ export class PhpContext {
   constructor() {
     const std = buildPhpStdlib((cb, args) => this.callCallable(cb, args));
     for (const [name, fn] of Object.entries(std)) {
-      this.functions.set(name.toLowerCase(), fn);
+      const low = name.toLowerCase();
+      this.functions.set(low, fn);
+      this._f[low] = fn;
     }
 
     // Context-aware PHP built-ins
@@ -997,7 +1000,6 @@ export class PhpContext {
     this.constants.set("GLOB_ERR", 1);
 
     // Canonical PHP Closure class (required by Composer 2.x static autoloaders via Closure::bind)
-    const selfCtx = this;
     class PhpClosure {
       static __php_meta = { n: "Closure", p: "", i: [], f: 4, file: "", m: { bind: [9, []], fromCallable: [9, []], bindTo: [1, []], call: [1, []] }, pr: {} };
       static __m_bind(closure: any, newThis: any = null, _newScope: any = "static") {
@@ -1056,13 +1058,15 @@ export class PhpContext {
   }
 
   defineFn(name: string, fn: (...args: any[]) => any): void {
-    this.functions.set(name.replace(/^\\+/, "").toLowerCase(), fn);
+    const low = name.charCodeAt(0) === 92 ? name.replace(/^\\+/, "").toLowerCase() : name.toLowerCase();
+    this.functions.set(low, fn);
+    this._f[low] = fn;
   }
 
   defineClass(name: string, cls: any): void {
     // Use own-property check so subclasses do not inherit parent's __gp_init_statics snapshot!
     if (typeof cls === "function" && !Object.prototype.hasOwnProperty.call(cls, "__gp_init_statics")) {
-      const skip = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref", "__gp_tracked", "__gp_init_statics"]);
+      const skip = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref", "__gp_tracked", "__gp_init_statics", "__gp_io_cache"]);
       const initList: Array<[string, any, string]> = [];
       for (const k of Object.getOwnPropertyNames(cls)) {
         if (skip.has(k)) continue;
@@ -1176,21 +1180,46 @@ export class PhpContext {
   }
 
   isInstanceOf(val: any, clsOrName: any): boolean {
-    val = deref(val);
-    if (typeof val === "function") {
+    if (val && typeof val === "object" && val.__isPhpRef) val = val.value;
+    if (val === null || val === undefined) return false;
+    const t = typeof val;
+    if (t === "function") {
       if (clsOrName === this.classes.get("closure")) return true;
       const cn = typeof clsOrName === "string" ? clsOrName.replace(/^\\+/, "").toLowerCase() : "";
-      if (cn === "closure") return true;
-      return false;
+      return cn === "closure";
     }
-    if (val === null || val === undefined || typeof val !== "object") return false;
+    if (t !== "object") return false;
+    // Ultra-fast per-constructor memoized path for string class/interface checks (30,000+ calls/req in Elementor/WC)
+    const ctor = val.constructor;
+    if (typeof clsOrName === "string" && ctor && ctor !== Object) {
+      let ioCache: Map<string, boolean> | undefined = Object.prototype.hasOwnProperty.call(ctor, "__gp_io_cache")
+        ? ctor.__gp_io_cache
+        : undefined;
+      if (ioCache) {
+        const hit = ioCache.get(clsOrName);
+        if (hit !== undefined) return hit;
+      }
+      const res = this.computeIsInstanceOf(val, ctor, clsOrName);
+      if (!ioCache) {
+        ioCache = new Map<string, boolean>();
+        try {
+          Object.defineProperty(ctor, "__gp_io_cache", { value: ioCache, enumerable: false, configurable: true });
+        } catch {}
+      }
+      ioCache.set(clsOrName, res);
+      return res;
+    }
     if (typeof clsOrName === "function") {
       if (val instanceof clsOrName) return true;
       const metaN = typeof clsOrName.__php_meta?.n === "string" ? clsOrName.__php_meta.n : clsOrName.name;
       if (!metaN) return false;
-      clsOrName = metaN;
+      return this.computeIsInstanceOf(val, ctor, metaN);
     }
-    const clean = phpStr(clsOrName).replace(/^\\+/, "");
+    return this.computeIsInstanceOf(val, ctor, phpStr(clsOrName));
+  }
+
+  private computeIsInstanceOf(val: any, ctor: any, rawName: string): boolean {
+    const clean = rawName.charCodeAt(0) === 92 ? rawName.replace(/^\\+/, "") : rawName;
     const low = clean.toLowerCase();
     if (!low) return false;
     if (low === "throwable" || low === "exception" || low === "error") {
@@ -1202,7 +1231,6 @@ export class PhpContext {
     if (low === "traversable" && val instanceof PhpGenerator) return true;
     const cls = this.getClass(clean, false);
     if (cls && typeof cls === "function" && val instanceof cls) return true;
-    const ctor = val.constructor;
     if (ctor && this.classMatchesOrImplements(ctor, clean, true)) return true;
     return false;
   }
@@ -1362,7 +1390,7 @@ const LAZY_RT_NAMES = [
   "deref", "isRef", "phpAdd", "phpArrKV", "phpArrayIsset", "phpArrayUnset", "phpBool", "phpClassOf",
   "phpClone", "phpConcat", "phpCount", "phpEmpty", "phpEq", "phpFloat", "phpGet", "phpInt",
   "phpIsArray", "phpIsBool", "phpIsInt", "phpIsNull", "phpIsObject", "phpIsString", "phpIsset", "phpKeyExists",
-  "phpList", "phpMarkByRef", "phpMethod", "phpMethodHasByRef", "phpNum", "phpParentCall",
+  "phpList", "phpMarkByRef", "phpMethod", "phpMethodHasByRef", "phpNum", "phpObj", "phpParentCall",
   "phpPropEnsureArr", "phpPropGet", "phpPropIsset", "phpPropSet", "phpPropUnset",
   "phpSet", "phpSetPath", "phpStr", "phpStrictEq", "phpVal",
 ];
@@ -1372,7 +1400,7 @@ const LAZY_RT_VALS = [
   deref, isRef, phpAdd, phpArrKV, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf,
   phpClone, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt,
   phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpKeyExists,
-  phpList, phpMarkByRef, phpMethod, phpMethodHasByRef, phpNum, phpParentCall,
+  phpList, phpMarkByRef, phpMethod, phpMethodHasByRef, phpNum, phpObj, phpParentCall,
   phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset,
   phpSet, phpSetPath, phpStr, phpStrictEq, phpVal,
 ];

@@ -111,13 +111,25 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
         if (typeof d.__m_jsonSerialize === "function") return prep(d.__m_jsonSerialize(), depth + 1);
         if (typeof d.jsonSerialize === "function") return prep(d.jsonSerialize(), depth + 1);
         if (d instanceof PhpArray) {
+          if (d._obj !== null) {
+            if (d._len === 0) return [];
+            const src = d._obj;
+            const obj: Record<string, any> = {};
+            const ks = Object.keys(src);
+            for (let i = 0; i < ks.length; i++) {
+              const k = ks[i];
+              obj[k] = prep(src[k], depth + 1);
+            }
+            return obj;
+          }
+          if (d.length === 0) return [];
           if (d.isList()) {
             const arr: any[] = [];
-            for (const item of d.rawValues()) arr.push(prep(item, depth + 1));
+            d.forEach((item) => arr.push(prep(item, depth + 1)));
             return arr;
           }
           const obj: Record<string, any> = {};
-          for (const [k, item] of d.rawEntries()) obj[String(k)] = prep(item, depth + 1);
+          d.forEach((item, k) => { obj[String(k)] = prep(item, depth + 1); });
           return obj;
         }
         if (Array.isArray(d)) {
@@ -210,13 +222,6 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
       const f = Math.pow(10, phpInt(prec));
       return Math.round(phpNum(n) * f) / f;
     },
-    hexdec: (s) => parseInt(phpStr(s).replace(/[^0-9a-fA-F]/g, ""), 16) || 0,
-    dechex: (n) => (phpInt(n) >>> 0).toString(16),
-    bindec: (s) => parseInt(phpStr(s).replace(/[^01]/g, ""), 2) || 0,
-    decbin: (n) => (phpInt(n) >>> 0).toString(2),
-    octdec: (s) => parseInt(phpStr(s).replace(/[^0-7]/g, ""), 8) || 0,
-    decoct: (n) => (phpInt(n) >>> 0).toString(8),
-    base_convert: (s, fromBase, toBase) => (parseInt(phpStr(s), phpInt(fromBase)) || 0).toString(phpInt(toBase)),
     min: (...args) => Math.min(...args.flatMap((a) => (a instanceof PhpArray ? a.values() : [a])).map(phpNum)),
     max: (...args) => Math.max(...args.flatMap((a) => (a instanceof PhpArray ? a.values() : [a])).map(phpNum)),
     mt_rand: mtRand,

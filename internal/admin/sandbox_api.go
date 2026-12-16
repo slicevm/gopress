@@ -79,14 +79,11 @@ func (s *SandboxController) handleReadModuleSource(_ context.Context, req *rest.
 	}
 	code := ""
 	if selected != "" {
-		absFile, err := security.SafeJoin(filepath.Join(modDir, "ts", "mods"), selected)
-		if err == nil {
-			if raw, err := os.ReadFile(absFile); err == nil {
-				if len(raw) > 120_000 {
-					code = string(raw[:120_000]) + "\n// ... truncated for preview ..."
-				} else {
-					code = string(raw)
-				}
+		if raw, ok := gpruntime.ReadModuleSource(modDir, selected); ok {
+			if len(raw) > 120_000 {
+				code = raw[:120_000] + "\n// ... truncated for preview ..."
+			} else {
+				code = raw
 			}
 		}
 	}

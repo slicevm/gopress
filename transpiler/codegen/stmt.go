@@ -56,8 +56,8 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 	case "Stmt_While":
 		bodyStmts := asNodeSlice(n["stmts"])
 		lbl := e.pushLoopLabel(bodyStmts)
-		cond := e.emitExpr(asNode(n["cond"]))
-		e.line("%swhile (phpBool(%s)) {", lblPrefix(lbl), cond)
+		cond := e.emitBoolCond(asNode(n["cond"]))
+		e.line("%swhile (%s) {", lblPrefix(lbl), cond)
 		e.indent++
 		e.emitStmtList(bodyStmts)
 		e.indent--
@@ -71,8 +71,8 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 		e.indent++
 		e.emitStmtList(bodyStmts)
 		e.indent--
-		cond := e.emitExpr(asNode(n["cond"]))
-		e.line("} while (phpBool(%s));", cond)
+		cond := e.emitBoolCond(asNode(n["cond"]))
+		e.line("} while (%s);", cond)
 		e.popLoopLabel()
 
 	case "Stmt_For":
@@ -183,15 +183,15 @@ func (e *Emitter) emitStmtList(stmts []astbridge.Node) {
 }
 
 func (e *Emitter) emitIf(n astbridge.Node) {
-	cond := e.emitExpr(asNode(n["cond"]))
-	e.line("if (phpBool(%s)) {", cond)
+	cond := e.emitBoolCond(asNode(n["cond"]))
+	e.line("if (%s) {", cond)
 	e.indent++
 	e.emitStmtList(asNodeSlice(n["stmts"]))
 	e.indent--
 
 	for _, ei := range asNodeSlice(n["elseifs"]) {
-		ec := e.emitExpr(asNode(ei["cond"]))
-		e.line("} else if (phpBool(%s)) {", ec)
+		ec := e.emitBoolCond(asNode(ei["cond"]))
+		e.line("} else if (%s) {", ec)
 		e.indent++
 		e.emitStmtList(asNodeSlice(ei["stmts"]))
 		e.indent--
@@ -256,7 +256,9 @@ func (e *Emitter) emitFor(n astbridge.Node) {
 	lbl := e.pushLoopLabel(bodyStmts)
 
 	condStr := "true"
-	if len(condNodes) > 0 {
+	if len(condNodes) == 1 {
+		condStr = e.emitBoolCond(condNodes[0])
+	} else if len(condNodes) > 1 {
 		condExprs := e.emitExprList(condNodes)
 		condStr = fmt.Sprintf("phpBool((%s))", strings.Join(condExprs, ", "))
 	}

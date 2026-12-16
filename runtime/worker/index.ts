@@ -24,6 +24,7 @@ export interface BundleDescriptor {
   parentThemeFunctions?: string;
   pluginEntries: Array<{ slug: string; entry: string }>;
   vfsPaths?: string[];
+  inlineMods?: Record<string, string>;
   registerAll(ctx: PhpContext): void;
 }
 
@@ -64,6 +65,11 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   }
   const compiledLazyCache = new Map<string, any>();
   const prefetchedLazyCode = new Map<string, string>();
+  if (bundle.inlineMods && typeof bundle.inlineMods === "object") {
+    for (const [k, v] of Object.entries(bundle.inlineMods)) {
+      if (typeof v === "string") prefetchedLazyCode.set(k, v);
+    }
+  }
   const makeLazyLoader = (b: HostBridge) => (vfsPath: string) => {
     const cached = compiledLazyCache.get(vfsPath);
     if (cached !== undefined) return cached;
@@ -157,7 +163,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
 
     for (const r of roots) enqueue(r);
 
-    const skipFuncProps = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref", "__gp_tracked"]);
+    const skipFuncProps = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref", "__gp_tracked", "__gp_io_cache"]);
     while (queue.length > 0) {
       const obj = queue.shift();
       const isFn = typeof obj === "function";
@@ -632,13 +638,25 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   const deepToPlain = (val: any, depth = 0): any => {
     if (depth > 24 || val === null || val === undefined || typeof val !== "object") return val;
     if (val instanceof PhpArray) {
+      if (val._obj !== null) {
+        if (val._len === 0) return [];
+        const src = val._obj;
+        const obj: Record<string, any> = {};
+        const ks = Object.keys(src);
+        for (let i = 0; i < ks.length; i++) {
+          const k = ks[i];
+          obj[k] = deepToPlain(src[k], depth + 1);
+        }
+        return obj;
+      }
+      if (val.length === 0) return [];
       if (val.isList()) {
         const arr: any[] = [];
-        for (const item of val.rawValues()) arr.push(deepToPlain(item, depth + 1));
+        val.forEach((item) => arr.push(deepToPlain(item, depth + 1)));
         return arr;
       }
       const obj: Record<string, any> = {};
-      for (const [k, item] of val.rawEntries()) obj[String(k)] = deepToPlain(item, depth + 1);
+      val.forEach((item, k) => { obj[String(k)] = deepToPlain(item, depth + 1); });
       return obj;
     }
     if (val.__isPhpArray && typeof val.toPlain === "function") {

@@ -135,8 +135,18 @@ export function phpStrictEq(a: any, b: any): boolean {
   if (a === b) return true;
   if (a instanceof PhpArray && b instanceof PhpArray) {
     if (a.length !== b.length) return false;
-    const itA = a.rawEntries();
-    const itB = b.rawEntries();
+    if (a.length === 0) return true;
+    if (a._obj !== null && b._obj !== null) {
+      const ka = Object.keys(a._obj);
+      const kb = Object.keys(b._obj);
+      if (ka.length !== kb.length) return false;
+      for (let i = 0; i < ka.length; i++) {
+        if (ka[i] !== kb[i] || !phpStrictEq(a._obj[ka[i]], b._obj[kb[i]])) return false;
+      }
+      return true;
+    }
+    const itA = a.rawEntries()[Symbol.iterator]();
+    const itB = b.rawEntries()[Symbol.iterator]();
     while (true) {
       const ra = itA.next();
       const rb = itB.next();
@@ -152,9 +162,9 @@ export function phpAdd(a: any, b: any): any {
   if (b && typeof b === "object" && b.__isPhpRef) b = b.value;
   if (a instanceof PhpArray && b instanceof PhpArray) {
     const out = a.clone();
-    for (const [k, v] of b.rawEntries()) {
+    b.forEach((v, k) => {
       if (!out.hasRaw(k)) out.set(k, v);
-    }
+    });
     return out;
   }
   return phpNum(a) + phpNum(b);
@@ -177,9 +187,16 @@ export function phpIsset(...vals: any[]): boolean {
 }
 
 export function phpGet(target: any, key: any): any {
-  target = deref(target);
+  if (target && typeof target === "object" && target.__isPhpRef) target = target.value;
   if (target === null || target === undefined) return null;
-  if (target instanceof PhpArray) return target.get(key) ?? null;
+  if (target instanceof PhpArray) {
+    if (target._obj !== null && typeof key === "string") {
+      const v = target._obj[key];
+      return v === undefined ? null : v;
+    }
+    const v = target.get(key);
+    return v === undefined ? null : v;
+  }
   if (typeof target === "string") {
     const idx = phpInt(key);
     return target[idx] ?? "";

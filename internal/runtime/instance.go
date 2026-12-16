@@ -28,8 +28,10 @@ type SliceInstance struct {
 	hostRPCURL string
 	cmd        *exec.Cmd
 	httpClient *http.Client
-	lazyStore  *LazyModuleStore
-	pool       *SandboxPool // Owning replica pool (for multi-instance dispatch + per-req_id affinity)
+	lazyStore      *LazyModuleStore
+	bootDesc       *ModuleBundleDescriptor
+	bootInlineMods map[string]string
+	pool           *SandboxPool // Owning replica pool (for multi-instance dispatch + per-req_id affinity)
 	slotMu     sync.Mutex
 	slotCond   *sync.Cond
 	slotOwner  string // req_id currently executing inside this sandbox (allows same-request re-entrancy!)

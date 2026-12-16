@@ -199,6 +199,43 @@ func (s *LazyModuleStore) DirSiblings(vfsPath string, maxBytes, maxFiles int) ma
 	return out
 }
 
+// Keys returns a sorted list of all VFS paths stored in the lazy archive.
+func (s *LazyModuleStore) Keys() []string {
+	if s == nil {
+		return nil
+	}
+	out := make([]string, 0, len(s.index))
+	for k := range s.index {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// All returns all modules in the archive if their combined byte size is <= maxTotalBytes,
+// allowing small plugins/themes to receive all code inline at boot with zero load_lazy_module RPCs.
+func (s *LazyModuleStore) All(maxTotalBytes int64) map[string]string {
+	if s == nil || s.file == nil || maxTotalBytes <= 0 {
+		return nil
+	}
+	var total int64
+	for _, ent := range s.index {
+		if ent[1] > 0 {
+			total += ent[1]
+		}
+		if total > maxTotalBytes {
+			return nil
+		}
+	}
+	out := make(map[string]string, len(s.index))
+	for k := range s.index {
+		if code, ok := s.Get(k); ok {
+			out[k] = code
+		}
+	}
+	return out
+}
+
 // Close releases the underlying read-only file descriptor.
 func (s *LazyModuleStore) Close() error {
 	if s == nil || s.file == nil {

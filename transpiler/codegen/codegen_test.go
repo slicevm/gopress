@@ -1766,6 +1766,11 @@ $b = new Box();
 $sum = $b->add(5);
 $list = [1, 2, 3];
 $assoc = ['0' => 'zero', '-5' => 'neg', '01' => 'leadzero', 'name' => 'ok'];
+$objA = ['type' => 'text', 'tab' => 'content', 'toString' => 'safe-key'];
+$objB = ['tab' => 'style', 'label' => 'Heading'];
+$mergedObj = array_merge($objA, $objB);
+$promoted = $objA;
+$promoted[0] = 'promoted-int';
 $cowOut = [];
 foreach ($list as $v) {
     $list[] = 99;
@@ -1784,6 +1789,13 @@ echo json_encode([
     'has_neg' => array_key_exists(-5, $assoc),
     'has_lead' => array_key_exists('01', $assoc),
     'cow_cnt' => count($cowOut),
+    'merged_tab' => $mergedObj['tab'],
+    'merged_ts' => $mergedObj['toString'],
+    'merged_cnt' => count($mergedObj),
+    'orig_obj_tab' => $objA['tab'],
+    'promoted_0' => $promoted[0],
+    'promoted_cnt' => count($promoted),
+    'inst_box' => ($b instanceof Box),
 ]);
 `
 	astFile, err := parser.ParseSource(ctx, "fast.php", phpCode)
@@ -1805,7 +1817,7 @@ echo json_encode([
 	tsCode, _ := EmitFile(*astFile, "fast.php", "./php-rt/context.ts")
 	_ = os.WriteFile(filepath.Join(tmpDir, "fast.ts"), []byte(tsCode), 0o644)
 
-	for _, tok := range []string{"phpList(", "phpArrKV(", "phpIsArray(", "phpCount(", "phpKeyExists(", ".rawValues()"} {
+	for _, tok := range []string{"phpList(", "phpObj({ __proto__: null,", "$ctx._f.array_merge(", "phpIsArray(", "phpCount(", "phpKeyExists(", ".rawValues()"} {
 		if !strings.Contains(tsCode, tok) {
 			t.Errorf("expected emitted TS to contain %q", tok)
 		}
@@ -1860,6 +1872,13 @@ console.log(JSON.stringify({
 		`"has_neg":true`,
 		`"has_lead":true`,
 		`"cow_cnt":3`,
+		`"merged_tab":"style"`,
+		`"merged_ts":"safe-key"`,
+		`"merged_cnt":4`,
+		`"orig_obj_tab":"content"`,
+		`"promoted_0":"promoted-int"`,
+		`"promoted_cnt":4`,
+		`"inst_box":true`,
 		`"tracked_props":true`,
 		`"tracked_new":true`,
 		`"tracked_arrs":true`,

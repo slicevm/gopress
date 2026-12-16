@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -359,6 +360,57 @@ func (m *SandboxManager) spawnAndBoot(ctx context.Context, man *ModuleManifest) 
 		return nil, fmt.Errorf("spawn %s: %w", man.Slug, err)
 	}
 
+	bootPayload := map[string]any{
+		"op":             "boot",
+		"rpc_url":        m.hostRPCURL,
+		"site_url":       m.engine.Cfg.SiteURL,
+		"home_url":       m.engine.Cfg.HomeURL,
+		"options":        m.engine.Options.Snapshot(),
+		"options_ver":    m.engine.Options.Version(),
+		"theme_supports": m.engine.ThemeSupports(),
+	}
+	if man.SharedRuntime && man.BundleDescriptor != nil {
+		desc := *man.BundleDescriptor
+		if len(desc.VFSPaths) == 0 && man.VFSPathsPath != "" {
+			if rawVFS, rErr := os.ReadFile(man.VFSPathsPath); rErr == nil {
+				var vfs []string
+				if json.Unmarshal(rawVFS, &vfs) == nil {
+					desc.VFSPaths = vfs
+				}
+			}
+		}
+		descCopy := desc
+		inst.bootDesc = &descCopy
+		bootPayload["bundle_descriptor"] = desc
+		if inst.lazyStore != nil {
+			// Inline ALL modules for small plugins/themes (<= 512 KB total) so they execute with ZERO
+			// load_lazy_module RPCs; for large plugins, inline entrypoints immediately.
+			inlineMods := inst.lazyStore.All(512 << 10)
+			if inlineMods == nil {
+				inlineMods = make(map[string]string, len(desc.PluginEntries)+2)
+				for _, pe := range desc.PluginEntries {
+					if code, ok := inst.lazyStore.Get(pe.Entry); ok {
+						inlineMods[pe.Entry] = code
+					}
+				}
+				if desc.ThemeFunctions != "" {
+					if code, ok := inst.lazyStore.Get(desc.ThemeFunctions); ok {
+						inlineMods[desc.ThemeFunctions] = code
+					}
+				}
+				if desc.ParentThemeFunctions != "" {
+					if code, ok := inst.lazyStore.Get(desc.ParentThemeFunctions); ok {
+						inlineMods[desc.ParentThemeFunctions] = code
+					}
+				}
+			}
+			if len(inlineMods) > 0 {
+				inst.bootInlineMods = inlineMods
+				bootPayload["inline_mods"] = inlineMods
+			}
+		}
+	}
+
 	deadline := time.Now().Add(45 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
@@ -367,15 +419,7 @@ func (m *SandboxManager) spawnAndBoot(ctx context.Context, man *ModuleManifest) 
 			Manifest BootManifest `json:"manifest"`
 			Error    string       `json:"error"`
 		}
-		err := inst.callDirect(ctx, map[string]any{
-			"op":             "boot",
-			"rpc_url":        m.hostRPCURL,
-			"site_url":       m.engine.Cfg.SiteURL,
-			"home_url":       m.engine.Cfg.HomeURL,
-			"options":        m.engine.Options.Snapshot(),
-			"options_ver":    m.engine.Options.Version(),
-			"theme_supports": m.engine.ThemeSupports(),
-		}, &out)
+		err := inst.callDirect(ctx, bootPayload, &out)
 		if err == nil && out.OK {
 			inst.mu.Lock()
 			inst.bootManifest = out.Manifest
@@ -804,8 +848,16 @@ func (m *SandboxManager) Stats() map[string]any {
 	sandboxes := m.ListSandboxes()
 	warmCount := 0
 	var totalCalls, latestUs, latestFuel, totalCASBytes int64
+	seenCAS := make(map[string]bool)
 	for _, s := range sandboxes {
-		totalCASBytes += s.CASBytes
+		casKey := s.CASSHA256
+		if casKey == "" {
+			casKey = s.Kind + ":" + s.Slug
+		}
+		if !seenCAS[casKey] {
+			seenCAS[casKey] = true
+			totalCASBytes += s.CASBytes
+		}
 		if s.WarmReady {
 			warmCount++
 			totalCalls += s.TotalCalls
