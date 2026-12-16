@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +13,12 @@ import (
 	"github.com/gopress/gopress/internal/hooks"
 	"github.com/gopress/gopress/internal/phpser"
 )
+
+// isTransientOption returns true for ephemeral WordPress transient options (_transient_* / _site_transient_*),
+// which are stored non-autoloaded in wp_options and should never invalidate autoloaded alloptions snapshots.
+func isTransientOption(name string) bool {
+	return strings.HasPrefix(name, "_transient_") || strings.HasPrefix(name, "_site_transient_")
+}
 
 // Store manages wp_options and WordPress transients with autoload caching, version tracking, and hooks.
 type Store struct {
@@ -186,8 +193,10 @@ func (s *Store) Add(ctx context.Context, name string, value any, autoload string
 	s.mu.Lock()
 	s.cache[name] = raw
 	delete(s.miss, name)
-	s.snap = nil
-	s.version.Add(1)
+	if !isTransientOption(name) {
+		s.snap = nil
+		s.version.Add(1)
+	}
 	s.mu.Unlock()
 
 	if s.hooks != nil {
@@ -223,7 +232,11 @@ func (s *Store) UpdateChanged(ctx context.Context, name string, value any) (bool
 		return false, err
 	}
 	if row == nil {
-		return s.Add(ctx, name, value, "yes")
+		al := "yes"
+		if isTransientOption(name) {
+			al = "no"
+		}
+		return s.Add(ctx, name, value, al)
 	}
 	oldRaw := fmt.Sprint(row["option_value"])
 	if oldRaw == raw {
@@ -243,8 +256,10 @@ func (s *Store) UpdateChanged(ctx context.Context, name string, value any) (bool
 	s.mu.Lock()
 	s.cache[name] = raw
 	delete(s.miss, name)
-	s.snap = nil
-	s.version.Add(1)
+	if !isTransientOption(name) {
+		s.snap = nil
+		s.version.Add(1)
+	}
 	s.mu.Unlock()
 
 	if s.hooks != nil {
@@ -267,8 +282,10 @@ func (s *Store) Delete(ctx context.Context, name string) error {
 	s.mu.Lock()
 	delete(s.cache, name)
 	s.miss[name] = true
-	s.snap = nil
-	s.version.Add(1)
+	if !isTransientOption(name) {
+		s.snap = nil
+		s.version.Add(1)
+	}
 	s.mu.Unlock()
 
 	if s.hooks != nil {

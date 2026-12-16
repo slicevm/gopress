@@ -283,8 +283,12 @@ func (e *Emitter) emitForeach(n astbridge.Node) {
 	lbl := e.pushLoopLabel(bodyStmts)
 
 	e.line("const %s = deref(%s);", tmpRaw, iterExpr)
-	e.line("const %s = PhpArray.from(%s);", tmpIter, tmpRaw)
-	e.line("%sfor (const [%s, %s] of %s.entries()) {", lblPrefix(lbl), tmpK, tmpV, tmpIter)
+	e.line("const %s = %s instanceof PhpArray ? %s.clone() : PhpArray.from(%s);", tmpIter, tmpRaw, tmpRaw, tmpRaw)
+	if keyVar == nil && !byRef {
+		e.line("%sfor (const %s of %s.rawValues()) {", lblPrefix(lbl), tmpV, tmpIter)
+	} else {
+		e.line("%sfor (const [%s, %s] of %s.rawEntries()) {", lblPrefix(lbl), tmpK, tmpV, tmpIter)
+	}
 	e.indent++
 	if keyVar != nil {
 		e.emitAssignStmt(keyVar, tmpK)

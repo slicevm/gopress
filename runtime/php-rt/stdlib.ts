@@ -3,7 +3,7 @@
  * Composes coercion, string, array, PCRE, and core type/math/date/path/hash built-ins.
  */
 
-import { PhpArray, deref } from "./array.ts";
+import { PhpArray, deref, normalizePhpKey } from "./array.ts";
 import { phpBool, phpFloat, phpInt, phpNum, phpStr } from "./coercion.ts";
 import { buildArrayStdlib } from "./arrays.ts";
 import { buildCryptoStdlib } from "./crypto.ts";
@@ -111,16 +111,25 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
         if (typeof d.__m_jsonSerialize === "function") return prep(d.__m_jsonSerialize(), depth + 1);
         if (typeof d.jsonSerialize === "function") return prep(d.jsonSerialize(), depth + 1);
         if (d instanceof PhpArray) {
-          const plain = d.toPlain();
-          if (Array.isArray(plain)) return plain.map((x) => prep(x, depth + 1));
+          if (d.isList()) {
+            const arr: any[] = [];
+            for (const item of d.rawValues()) arr.push(prep(item, depth + 1));
+            return arr;
+          }
           const obj: Record<string, any> = {};
-          for (const [k, item] of Object.entries(plain)) obj[k] = prep(item, depth + 1);
+          for (const [k, item] of d.rawEntries()) obj[String(k)] = prep(item, depth + 1);
           return obj;
         }
-        if (Array.isArray(d)) return d.map((x) => prep(x, depth + 1));
+        if (Array.isArray(d)) {
+          const arr: any[] = [];
+          for (let i = 0; i < d.length; i++) arr.push(prep(d[i], depth + 1));
+          return arr;
+        }
         const obj: Record<string, any> = {};
-        for (const [k, item] of Object.entries(d)) {
-          if (!k.startsWith("__php_")) obj[k] = prep(item, depth + 1);
+        const keys = Object.keys(d);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (!k.startsWith("__php_")) obj[k] = prep(d[k], depth + 1);
         }
         return obj;
       };
@@ -134,11 +143,15 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
           if (val === null || val === undefined || typeof val !== "object") return val;
           if (Array.isArray(val)) {
             const out = new PhpArray();
-            for (const item of val) out.push(deepWrap(item));
+            for (let i = 0; i < val.length; i++) out.pushFresh(deepWrap(val[i]));
             return out;
           }
           const out = new PhpArray();
-          for (const [k, item] of Object.entries(val)) out.set(k, deepWrap(item));
+          const keys = Object.keys(val);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            out.setFresh(normalizePhpKey(k), deepWrap(val[k]));
+          }
           return out;
         };
         return deepWrap(parsed);

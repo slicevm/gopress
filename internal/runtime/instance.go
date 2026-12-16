@@ -35,6 +35,7 @@ type SliceInstance struct {
 	slotOwner  string // req_id currently executing inside this sandbox (allows same-request re-entrancy!)
 	slotDepth  int
 	waiters    atomic.Int32
+	pinnedReqs atomic.Int32
 	lastUsedNs atomic.Int64
 	bootedAt   time.Time
 	bootMs     int64
@@ -100,7 +101,11 @@ func (inst *SliceInstance) pendingLoad() int {
 	inst.slotMu.Lock()
 	d := inst.slotDepth
 	inst.slotMu.Unlock()
-	return d + int(inst.waiters.Load())
+	load := d + int(inst.waiters.Load())
+	if p := int(inst.pinnedReqs.Load()); p > load {
+		load = p
+	}
+	return load
 }
 
 func (inst *SliceInstance) acquireSlot(ctx context.Context, reqID string) func() {

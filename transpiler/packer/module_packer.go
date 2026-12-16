@@ -60,6 +60,8 @@ func DefaultOCapForModule(kind string, fileCount int) ModuleOCap {
 			MemoryMB:     1024,
 			AllowDBWrite: true,
 			AllowMail:    true,
+			Replicas:     1,
+			MaxReplicas:  4,
 		}
 	}
 	return ModuleOCap{
@@ -359,9 +361,13 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 		var prev ModuleManifest
 		if json.Unmarshal(existing, &prev) == nil && prev.OCap.FuelLimit > 0 {
 			minFuel := ocap.FuelLimit
+			defMaxReps := ocap.MaxReplicas
 			ocap = prev.OCap
 			if ocap.FuelLimit < minFuel {
 				ocap.FuelLimit = minFuel
+			}
+			if ocap.MaxReplicas == 0 && defMaxReps > 1 {
+				ocap.MaxReplicas = defMaxReps
 			}
 		}
 	}

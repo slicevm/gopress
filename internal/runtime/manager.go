@@ -81,9 +81,11 @@ type SandboxManager struct {
 	allRemoteHooks   []string
 	allShortcodes    []string
 
-	adminMenuCacheVer uint64
-	adminMenuCache    []lifecycle.AdminMenuItem
-	adminMenuOwner    map[string]*SliceInstance // menu slug -> owning warm plugin sandbox
+	adminMenuCacheVer  uint64
+	adminMenuCache     []lifecycle.AdminMenuItem
+	adminMenuOwner     map[string]*SliceInstance // menu slug -> owning warm plugin sandbox
+	adminFilterSkipVer uint64
+	adminFilterSkip    map[string]bool // "slug\x00tag" -> plugin does not listen to admin filter tag
 }
 
 // shouldRegisterEngineHook returns true ONLY for top-level WordPress lifecycle, template,
@@ -158,8 +160,9 @@ func StartSandboxManager(ctx context.Context, eng *lifecycle.Engine, bundleDir, 
 		hookByCB:       make(map[string]*SliceInstance),
 		hookBatchByCB:  make(map[string]hookBatch),
 		hooksByTag:     make(map[string][]hookRoute),
-		fnOwner:        make(map[string]*SliceInstance),
-		adminMenuOwner: make(map[string]*SliceInstance),
+		fnOwner:         make(map[string]*SliceInstance),
+		adminMenuOwner:  make(map[string]*SliceInstance),
+		adminFilterSkip: make(map[string]bool),
 	}
 
 	rpcLn, err := net.Listen("tcp", "127.0.0.1:0")

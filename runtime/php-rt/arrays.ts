@@ -45,40 +45,59 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
     count,
     sizeof: count,
     in_array: (needle, hay, strict = false) => {
-      const arr = PhpArray.from(deref(hay));
-      for (const v of arr.values()) {
-        if (strict ? v === needle : phpEq(v, needle)) return true;
+      const d = deref(hay);
+      const arr = d instanceof PhpArray ? d : PhpArray.from(d);
+      const nd = deref(needle);
+      for (const v of arr.rawValues()) {
+        if (strict ? v === nd : phpEq(v, nd)) return true;
       }
       return false;
     },
     array_search: (needle, hay, strict = false) => {
-      const arr = PhpArray.from(deref(hay));
-      for (const [k, v] of arr.entries()) {
-        if (strict ? v === needle : phpEq(v, needle)) return k;
+      const d = deref(hay);
+      const arr = d instanceof PhpArray ? d : PhpArray.from(d);
+      const nd = deref(needle);
+      for (const [k, v] of arr.rawEntries()) {
+        if (strict ? v === nd : phpEq(v, nd)) return k;
       }
       return false;
     },
-    array_key_exists: (k, arr) => PhpArray.from(deref(arr)).has(k),
+    array_key_exists: (k, arr) => {
+      const d = deref(arr);
+      if (d instanceof PhpArray) return d.has(k);
+      return PhpArray.from(d).has(k);
+    },
     array_keys: (arr, ...rest) => {
-      const a = PhpArray.from(deref(arr));
-      if (rest.length === 0) return PhpArray.from(a.keys());
+      const d = deref(arr);
+      const a = d instanceof PhpArray ? d : PhpArray.from(d);
+      const out = new PhpArray();
+      if (rest.length === 0) {
+        for (const k of a.rawKeys()) out.pushFresh(k);
+        return out;
+      }
       const needle = deref(rest[0]);
       const isStrict = rest.length >= 2 ? phpBool(rest[1]) : false;
-      const out = new PhpArray();
-      for (const [k, v] of a.entries()) {
+      for (const [k, v] of a.rawEntries()) {
         const dv = deref(v);
-        if (isStrict ? dv === needle : phpEq(dv, needle)) out.push(k);
+        if (isStrict ? dv === needle : phpEq(dv, needle)) out.pushFresh(k);
       }
       return out;
     },
-    array_values: (arr) => PhpArray.from(PhpArray.from(deref(arr)).values()),
+    array_values: (arr) => {
+      const d = deref(arr);
+      const a = d instanceof PhpArray ? d : PhpArray.from(d);
+      const out = new PhpArray();
+      for (const v of a.rawValues()) out.pushFresh(v);
+      return out;
+    },
     array_merge: (...arrs) => {
       const out = new PhpArray();
-      for (const raw of arrs) {
-        const a = PhpArray.from(deref(raw));
-        for (const [k, v] of a.entries()) {
-          if (typeof k === "number") out.push(v);
-          else out.set(k, v);
+      for (let i = 0; i < arrs.length; i++) {
+        const d = deref(arrs[i]);
+        const a = d instanceof PhpArray ? d : PhpArray.from(d);
+        for (const [k, v] of a.rawEntries()) {
+          if (typeof k === "number") out.pushFresh(v);
+          else out.setFresh(k, v);
         }
       }
       return out;
@@ -362,44 +381,58 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
     },
     array_replace: (...arrs) => {
       const out = new PhpArray();
-      for (const raw of arrs) {
-        for (const [k, v] of PhpArray.from(deref(raw)).entries()) out.set(k, v);
+      for (let i = 0; i < arrs.length; i++) {
+        const d = deref(arrs[i]);
+        const a = d instanceof PhpArray ? d : PhpArray.from(d);
+        for (const [k, v] of a.rawEntries()) out.setFresh(k, v);
       }
       return out;
     },
     array_replace_recursive: (...arrs) => {
+      if (arrs.length === 0) return new PhpArray();
       const mergeRec = (base: PhpArray, next: PhpArray): PhpArray => {
-        const out = base.clone();
-        for (const [k, v] of next.entries()) {
-          const cur = out.get(k);
-          if (cur instanceof PhpArray && v instanceof PhpArray) out.set(k, mergeRec(cur, v));
-          else out.set(k, v);
+        const out = new PhpArray();
+        for (const [k, v] of base.rawEntries()) out.setFresh(k, v instanceof PhpArray ? v.clone() : v);
+        for (const [k, v] of next.rawEntries()) {
+          const cur = out.getRaw(k);
+          if (cur instanceof PhpArray && v instanceof PhpArray) out.setFresh(k, mergeRec(cur, v));
+          else out.setFresh(k, v instanceof PhpArray ? v.clone() : v);
         }
         return out;
       };
-      let acc = new PhpArray();
-      for (const raw of arrs) acc = mergeRec(acc, PhpArray.from(deref(raw)));
+      const first = deref(arrs[0]);
+      let acc = first instanceof PhpArray ? first.clone() : PhpArray.from(first);
+      for (let i = 1; i < arrs.length; i++) {
+        const d = deref(arrs[i]);
+        acc = mergeRec(acc, d instanceof PhpArray ? d : PhpArray.from(d));
+      }
       return acc;
     },
     array_merge_recursive: (...arrs) => {
+      if (arrs.length === 0) return new PhpArray();
       const mergeRec = (a: PhpArray, b: PhpArray): PhpArray => {
-        const out = a.clone();
-        for (const [k, v] of b.entries()) {
+        const out = new PhpArray();
+        for (const [k, v] of a.rawEntries()) out.setFresh(k, v instanceof PhpArray ? v.clone() : v);
+        for (const [k, v] of b.rawEntries()) {
           if (typeof k === "number") {
-            out.push(v);
-          } else if (out.has(k)) {
-            const cur = out.get(k);
+            out.pushFresh(v instanceof PhpArray ? v.clone() : v);
+          } else if (out.hasRaw(k)) {
+            const cur = out.getRaw(k);
             const curArr = cur instanceof PhpArray ? cur : PhpArray.from([cur]);
             const vArr = v instanceof PhpArray ? v : PhpArray.from([v]);
-            out.set(k, mergeRec(curArr, vArr));
+            out.setFresh(k, mergeRec(curArr, vArr));
           } else {
-            out.set(k, v);
+            out.setFresh(k, v instanceof PhpArray ? v.clone() : v);
           }
         }
         return out;
       };
-      let acc = new PhpArray();
-      for (const raw of arrs) acc = mergeRec(acc, PhpArray.from(deref(raw)));
+      const first = deref(arrs[0]);
+      let acc = first instanceof PhpArray ? first.clone() : PhpArray.from(first);
+      for (let i = 1; i < arrs.length; i++) {
+        const d = deref(arrs[i]);
+        acc = mergeRec(acc, d instanceof PhpArray ? d : PhpArray.from(d));
+      }
       return acc;
     },
     array_reduce: (arr, cb, init = null) => {

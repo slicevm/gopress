@@ -177,3 +177,89 @@ func TestSandboxPoolAutoScaleUpAndIdleReap(t *testing.T) {
 		t.Fatalf("expected idle burst replica to be reaped back to 1, got %d", curAfter)
 	}
 }
+
+func TestResolveReplicaConfigLargePluginDefaultAndDisable(t *testing.T) {
+	t.Setenv("GOPRESS_SANDBOX_REPLICAS", "")
+	t.Setenv("GOPRESS_SANDBOX_AUTOSCALE_MAX", "")
+
+	large := ResolveReplicaConfig(&ModuleManifest{Slug: "big-plugin", Kind: "plugin", TSFiles: 650})
+	if large.MinReplicas != 1 || large.MaxReplicas != 4 {
+		t.Fatalf("expected large plugin default 1/4, got %+v", large)
+	}
+	small := ResolveReplicaConfig(&ModuleManifest{Slug: "tiny-plugin", Kind: "plugin", TSFiles: 12})
+	if small.MinReplicas != 1 || small.MaxReplicas != 1 {
+		t.Fatalf("expected small plugin default 1/1, got %+v", small)
+	}
+
+	// Setting GOPRESS_SANDBOX_AUTOSCALE_MAX=1 disables autoscale explicitly
+	t.Setenv("GOPRESS_SANDBOX_AUTOSCALE_MAX", "1")
+	disabled := ResolveReplicaConfig(&ModuleManifest{Slug: "big-plugin", Kind: "plugin", TSFiles: 650})
+	if disabled.MaxReplicas != 1 {
+		t.Fatalf("expected GOPRESS_SANDBOX_AUTOSCALE_MAX=1 to disable autoscale, got %+v", disabled)
+	}
+}
+
+func TestSandboxPoolHotFirstSequential(t *testing.T) {
+	var hitsA, hitsB atomic.Int64
+	repA, srvA := newMockReplica(t, "A", 5*time.Millisecond, &hitsA)
+	defer srvA.Close()
+	repB, srvB := newMockReplica(t, "B", 5*time.Millisecond, &hitsB)
+	defer srvB.Close()
+
+	pool := newSandboxPool(
+		&ModuleManifest{Slug: "hotfirst", Kind: "plugin"},
+		ReplicaConfig{MinReplicas: 2, MaxReplicas: 2, IdleTTL: time.Minute},
+		repA,
+		nil,
+		nil,
+	)
+	defer pool.Close()
+	pool.AddReplica(repB)
+
+	// Sequential requests must reuse hot primary replica A instead of warming cold replica B
+	for _, rid := range []string{"seq-1", "seq-2", "seq-3"} {
+		var out map[string]any
+		if err := repA.call(context.Background(), map[string]any{"op": "rest", "req_id": rid}, &out); err != nil {
+			t.Fatalf("call %s: %v", rid, err)
+		}
+		pool.ReleaseRequest(rid)
+	}
+	if hitsA.Load() != 3 || hitsB.Load() != 0 {
+		t.Fatalf("expected hot-first sequential reuse on replica A (3/0), got A=%d B=%d", hitsA.Load(), hitsB.Load())
+	}
+}
+
+func TestLazyModuleStoreDirSiblings(t *testing.T) {
+	archPath := t.TempDir() + "/lazy_mods.bin"
+	mods := map[string]string{
+		"plugins/demo/widgets/a.php": "return 'a';",
+		"plugins/demo/widgets/b.php": "return 'b';",
+		"plugins/demo/widgets/c.php": "return 'c';",
+		"plugins/demo/other/d.php":   "return 'd';",
+	}
+	_, sha, err := WriteLazyModuleArchive(archPath, mods)
+	if err != nil {
+		t.Fatalf("WriteLazyModuleArchive: %v", err)
+	}
+	store, err := OpenLazyModuleStore(archPath, sha)
+	if err != nil {
+		t.Fatalf("OpenLazyModuleStore: %v", err)
+	}
+	defer store.Close()
+
+	sibs := store.DirSiblings("plugins/demo/widgets/a.php", 4096, 10)
+	if len(sibs) != 2 {
+		t.Fatalf("expected 2 siblings in same dir, got %d: %v", len(sibs), sibs)
+	}
+	if sibs["plugins/demo/widgets/b.php"] != "return 'b';" || sibs["plugins/demo/widgets/c.php"] != "return 'c';" {
+		t.Fatalf("unexpected sibling payloads: %v", sibs)
+	}
+	if _, leaked := sibs["plugins/demo/other/d.php"]; leaked {
+		t.Fatalf("other directory file leaked into DirSiblings: %v", sibs)
+	}
+	// Respect maxFiles limit
+	capped := store.DirSiblings("plugins/demo/widgets/a.php", 4096, 1)
+	if len(capped) != 1 {
+		t.Fatalf("expected maxFiles=1 cap, got %d", len(capped))
+	}
+}

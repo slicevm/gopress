@@ -1743,3 +1743,129 @@ console.log(ctx.flushRootOutput());
 		}
 	}
 }
+
+func TestFastRuntimeHelpersAndDirtyTrackerBoxInSliceVM(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+class Box {
+    public $val = 10;
+    public $items = [];
+    public function add($n) {
+        $this->val += $n;
+        $this->items['k'] = $this->val;
+        return $this->val;
+    }
+}
+$b = new Box();
+$sum = $b->add(5);
+$list = [1, 2, 3];
+$assoc = ['0' => 'zero', '-5' => 'neg', '01' => 'leadzero', 'name' => 'ok'];
+$cowOut = [];
+foreach ($list as $v) {
+    $list[] = 99;
+    $cowOut[] = $v;
+}
+echo json_encode([
+    'sum' => $sum,
+    'is_arr' => is_array($list),
+    'is_str' => is_string('abc'),
+    'is_null' => is_null(null),
+    'is_bool' => is_bool(true),
+    'is_int' => is_int(42),
+    'is_obj' => is_object($b),
+    'cnt' => count($list),
+    'slen' => strlen('hello'),
+    'has_neg' => array_key_exists(-5, $assoc),
+    'has_lead' => array_key_exists('01', $assoc),
+    'cow_cnt' => count($cowOut),
+]);
+`
+	astFile, err := parser.ParseSource(ctx, "fast.php", phpCode)
+	if err != nil || len(astFile.Errors) > 0 {
+		t.Fatalf("parse php: err=%v errs=%v", err, astFile.Errors)
+	}
+	tmpDir := t.TempDir()
+	for _, sub := range []string{"php-rt"} {
+		srcDir := filepath.Join(repoRoot, "runtime", sub)
+		entries, _ := os.ReadDir(srcDir)
+		_ = os.MkdirAll(filepath.Join(tmpDir, sub), 0o755)
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+				data, _ := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+				_ = os.WriteFile(filepath.Join(tmpDir, sub, ent.Name()), data, 0o644)
+			}
+		}
+	}
+	tsCode, _ := EmitFile(*astFile, "fast.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "fast.ts"), []byte(tsCode), 0o644)
+
+	for _, tok := range []string{"phpList(", "phpArrKV(", "phpIsArray(", "phpCount(", "phpKeyExists(", ".rawValues()"} {
+		if !strings.Contains(tsCode, tok) {
+			t.Errorf("expected emitted TS to contain %q", tok)
+		}
+	}
+
+	runner := `
+import { PhpContext, PhpArray, createDirtyTracker, setActiveDirtyTracker, phpPropSet } from "./php-rt/context.ts";
+import { register } from "./fast.ts";
+const t1 = createDirtyTracker();
+setActiveDirtyTracker(t1);
+const trackedObj: any = { x: 1, __gp_tracked: true };
+phpPropSet(trackedObj, "x", 2);
+phpPropSet(trackedObj, "y", 3);
+const trackedArr = new PhpArray();
+trackedArr.snapshotRaw();
+trackedArr.set("a", 1);
+
+const ctx = new PhpContext();
+register(ctx);
+ctx.requireFile("fast.php", true, false);
+console.log(JSON.stringify({
+  php: JSON.parse(ctx.flushRootOutput()),
+  tracked_props: t1.propObjs.has(trackedObj),
+  tracked_new: t1.newPropObjs.has(trackedObj),
+  tracked_arrs: t1.arrs.includes(trackedArr),
+}));
+`
+	runnerPath := filepath.Join(tmpDir, "run.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s", err, string(outBytes))
+	}
+	gotStr := strings.TrimSpace(string(outBytes))
+	for _, want := range []string{
+		`"sum":15`,
+		`"is_arr":true`,
+		`"is_str":true`,
+		`"is_null":true`,
+		`"is_bool":true`,
+		`"is_int":true`,
+		`"is_obj":true`,
+		`"cnt":6`,
+		`"slen":5`,
+		`"has_neg":true`,
+		`"has_lead":true`,
+		`"cow_cnt":3`,
+		`"tracked_props":true`,
+		`"tracked_new":true`,
+		`"tracked_arrs":true`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing %s in output:\n%s", want, gotStr)
+		}
+	}
+}

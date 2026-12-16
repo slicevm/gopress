@@ -4,7 +4,7 @@
  * themes & plugins into a single Zero-Stat BLAKE3 .cas archive via `slice pack`.
  */
 
-import { PhpArray, PhpContext, PhpExitSignal, compileLazyModule, dirtyPropObjs, newPropObjs, phpStr } from "../php-rt/context.ts";
+import { DirtyTracker, PhpArray, PhpContext, PhpExitSignal, compileLazyModule, createDirtyTracker, phpStr, setActiveDirtyTracker } from "../php-rt/context.ts";
 import { HostBridge } from "../wp-sdk/bridge.ts";
 import { RequestState, WP_Post, installWordPressAPI } from "../wp-sdk/wp_api.ts";
 
@@ -30,6 +30,8 @@ export interface BundleDescriptor {
 export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: string) {
   const expectedToken = explicitToken ?? (typeof process !== "undefined" ? (process?.env?.GOPRESS_BRIDGE_ID ?? "") : "");
   const ctx = new PhpContext();
+  const frontDirtyTracker = createDirtyTracker();
+  setActiveDirtyTracker(frontDirtyTracker);
   const bridge = new HostBridge({
     rpcUrl: "",
     token: expectedToken,
@@ -61,13 +63,29 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     ctx.registerVfsPaths(bundle.vfsPaths);
   }
   const compiledLazyCache = new Map<string, any>();
+  const prefetchedLazyCode = new Map<string, string>();
   const makeLazyLoader = (b: HostBridge) => (vfsPath: string) => {
     const cached = compiledLazyCache.get(vfsPath);
     if (cached !== undefined) return cached;
-    const res = b.callHost("load_lazy_module", { path: vfsPath });
-    if (res && typeof res.code === "string") {
+    let code = prefetchedLazyCode.get(vfsPath);
+    if (code !== undefined) {
+      prefetchedLazyCode.delete(vfsPath);
+    } else {
+      const res = b.callHost("load_lazy_module", { path: vfsPath });
+      if (res && typeof res.code === "string") {
+        code = res.code;
+        if (res.extra && typeof res.extra === "object") {
+          for (const [k, v] of Object.entries(res.extra)) {
+            if (typeof v === "string" && !compiledLazyCache.has(k) && !prefetchedLazyCode.has(k)) {
+              prefetchedLazyCode.set(k, v);
+            }
+          }
+        }
+      }
+    }
+    if (typeof code === "string") {
       try {
-        const fn = compileLazyModule(res.code);
+        const fn = compileLazyModule(code);
         compiledLazyCache.set(vfsPath, fn);
         return fn;
       } catch {
@@ -172,7 +190,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     }
   }
 
-  function snapshotBootHeap(targetCtx: PhpContext = ctx, targetBridge: HostBridge = bridge): HeapSnapshot {
+  function snapshotBootHeap(targetCtx: PhpContext = ctx, targetBridge: HostBridge = bridge, tracker: DirtyTracker = frontDirtyTracker): HeapSnapshot {
     const snap: HeapSnapshot = {
       globalValues: [],
       globalKeys: new Set(targetCtx.globals.keys()),
@@ -209,11 +227,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       }
     }
     scanReachableIntoSnap(snap, roots, seenObj, seenArr, targetCtx);
-    if (targetCtx === ctx) {
-      PhpArray._dirtyList.length = 0;
-      dirtyPropObjs.clear();
-      newPropObjs.clear();
-    }
+    tracker.arrs.length = 0;
+    tracker.propObjs.clear();
+    tracker.newPropObjs.clear();
     return snap;
   }
 
@@ -226,7 +242,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     scanReachableIntoSnap(snap, roots, seenObj, seenArr, ctx);
   }
 
-  function restoreBootHeap(snap: HeapSnapshot, targetCtx: PhpContext = ctx, targetBridge: HostBridge = bridge): void {
+  function restoreBootHeap(snap: HeapSnapshot, targetCtx: PhpContext = ctx, targetBridge: HostBridge = bridge, tracker: DirtyTracker = frontDirtyTracker, fullScan: boolean = false): void {
     // 1. Delete any request-added globals & restore changed boot globals + PHP constants
     if (targetCtx.constants.size !== snap.constants.size) {
       for (const k of Array.from(targetCtx.constants.keys())) {
@@ -246,10 +262,17 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       const ref = targetCtx.globals.get(gName);
       if (ref && ref.value !== val) ref.value = val;
     }
-    // 2. Restore PhpArrays: for main ctx use O(mutated) dirty list; for isolated adminEnv
-    // always restore all snapshotted arrays directly (frontend requests clear the global dirty list).
-    if (targetCtx === ctx) {
-      const dirtyArrs = PhpArray._dirtyList;
+    // 2. Restore PhpArrays in O(mutated) (or full rollback when switching between snapshots)
+    if (fullScan) {
+      for (const [arr, saved] of snap.trackedArraysMap.entries()) {
+        arr.restoreRaw(saved[0], saved[1]);
+      }
+      for (let i = 0; i < tracker.arrs.length; i++) {
+        tracker.arrs[i]._dirty = false;
+      }
+      tracker.arrs.length = 0;
+    } else {
+      const dirtyArrs = tracker.arrs;
       for (let i = 0; i < dirtyArrs.length; i++) {
         const arr = dirtyArrs[i];
         const saved = snap.trackedArraysMap.get(arr);
@@ -260,10 +283,6 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         }
       }
       dirtyArrs.length = 0;
-    } else {
-      for (const [arr, saved] of snap.trackedArraysMap.entries()) {
-        arr.restoreRaw(saved[0], saved[1]);
-      }
     }
     // 3. Restore mutated JS arrays only if length or element changed
     for (let i = 0; i < snap.trackedJsArrays.length; i++) {
@@ -280,9 +299,29 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       }
     }
     // 4. Delete dynamically added properties & 5. Restore mutated instance properties
-    if (targetCtx === ctx) {
-      if (newPropObjs.size > 0) {
-        for (const obj of newPropObjs) {
+    if (fullScan) {
+      for (const [obj, origKeys] of snap.objKeyMap.entries()) {
+        const curKeys = Object.keys(obj);
+        if (curKeys.length !== origKeys.size) {
+          for (let j = 0; j < curKeys.length; j++) {
+            const k = curKeys[j];
+            if (!origKeys.has(k)) {
+              try { delete obj[k]; } catch {}
+            }
+          }
+        }
+      }
+      for (const [obj, props] of snap.objPropMap.entries()) {
+        for (let j = 0; j < props.length; j++) {
+          const [k, val] = props[j];
+          if (obj[k] !== val) obj[k] = val;
+        }
+      }
+      tracker.newPropObjs.clear();
+      tracker.propObjs.clear();
+    } else {
+      if (tracker.newPropObjs.size > 0) {
+        for (const obj of tracker.newPropObjs) {
           const origKeys = snap.objKeyMap.get(obj);
           if (!origKeys) continue;
           const curKeys = Object.keys(obj);
@@ -293,10 +332,10 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             }
           }
         }
-        newPropObjs.clear();
+        tracker.newPropObjs.clear();
       }
-      if (dirtyPropObjs.size > 0) {
-        for (const obj of dirtyPropObjs) {
+      if (tracker.propObjs.size > 0) {
+        for (const obj of tracker.propObjs) {
           const props = snap.objPropMap.get(obj);
           if (!props) continue;
           for (let j = 0; j < props.length; j++) {
@@ -304,25 +343,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             if (obj[k] !== val) obj[k] = val;
           }
         }
-        dirtyPropObjs.clear();
-      }
-    } else {
-      // Isolated adminEnv: deterministically restore every snapshotted object so interleaved
-      // frontend requests clearing the shared dirtyPropObjs/newPropObjs sets never leak stale admin state.
-      for (const [obj, origKeys] of snap.objKeyMap.entries()) {
-        const curKeys = Object.keys(obj);
-        for (let j = 0; j < curKeys.length; j++) {
-          const k = curKeys[j];
-          if (!origKeys.has(k)) {
-            try { delete obj[k]; } catch {}
-          }
-        }
-      }
-      for (const [obj, props] of snap.objPropMap.entries()) {
-        for (let j = 0; j < props.length; j++) {
-          const [k, val] = props[j];
-          if (obj[k] !== val) obj[k] = val;
-        }
+        tracker.propObjs.clear();
       }
     }
     for (let i = 0; i < snap.staticProps.length; i++) {
@@ -550,11 +571,21 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         if (rr.cb instanceof PhpArray) restRoots.push(rr.cb.get(0));
         if (rr.permissionCb instanceof PhpArray) restRoots.push(rr.permissionCb.get(0));
       }
-      // Capture full boot-discovered hooks (including init-registered hooks like wp_head & wpcf7_form_elements)
-      // BEFORE restoreBootHeap resets bridge.hooks back to clean pre-init state for shared-nothing requests!
+      // Capture full boot-discovered hooks & their callable signatures BEFORE restoreBootHeap resets bridge.hooks!
+      // Knowing boot-discovered signatures prevents dynamic hook passes (e.g. the_content at priority 0)
+      // from double-invoking callbacks that Go Core ALREADY schedules at their proper priority (e.g. priority 9)!
       cachedBootHooks = bridge.exportManifest().hooks;
+      bootHookSigs.clear();
+      for (const [tag, list] of bridge.hooks.entries()) {
+        const sigSet = new Set<string>();
+        for (const rec of list) {
+          const sig = callableSignature(rec.cb);
+          if (sig) sigSet.add(sig);
+        }
+        if (sigSet.size > 0) bootHookSigs.set(tag, sigSet);
+      }
       snapshotExtraObjects(preInitSnap, restRoots);
-      restoreBootHeap(preInitSnap);
+      restoreBootHeap(preInitSnap, ctx, bridge, frontDirtyTracker);
     }
 
     // Record all PHP functions & classes defined by THIS module so SandboxManager can wire cross-sandbox stubs
@@ -596,18 +627,36 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   let lastReqId = "";
   const reqFiredActions = new Set<string>();
   const localDidActions = new Set<string>();
+  const bootHookSigs = new Map<string, Set<string>>();
 
   const deepToPlain = (val: any, depth = 0): any => {
     if (depth > 24 || val === null || val === undefined || typeof val !== "object") return val;
-    if (val instanceof PhpArray || (val.__isPhpArray && typeof val.toPlain === "function")) {
+    if (val instanceof PhpArray) {
+      if (val.isList()) {
+        const arr: any[] = [];
+        for (const item of val.rawValues()) arr.push(deepToPlain(item, depth + 1));
+        return arr;
+      }
+      const obj: Record<string, any> = {};
+      for (const [k, item] of val.rawEntries()) obj[String(k)] = deepToPlain(item, depth + 1);
+      return obj;
+    }
+    if (val.__isPhpArray && typeof val.toPlain === "function") {
       return deepToPlain(val.toPlain(), depth + 1);
     }
-    if (Array.isArray(val)) return val.map((item) => deepToPlain(item, depth + 1));
+    if (Array.isArray(val)) {
+      const arr: any[] = [];
+      for (let i = 0; i < val.length; i++) arr.push(deepToPlain(val[i], depth + 1));
+      return arr;
+    }
     if (typeof val.get_data === "function") return deepToPlain(val.get_data(), depth + 1);
     if (typeof val.jsonSerialize === "function") return deepToPlain(val.jsonSerialize(), depth + 1);
     if (typeof val.__m_jsonSerialize === "function") return deepToPlain(val.__m_jsonSerialize(), depth + 1);
     const outObj: Record<string, any> = {};
-    for (const [k, v] of Object.entries(val)) {
+    const keys = Object.keys(val);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = val[k];
       if (k.startsWith("__php_") || k.startsWith("__gp_") || k.startsWith("__m_") || typeof v === "function") continue;
       outObj[k] = deepToPlain(v, depth + 1);
     }
@@ -657,6 +706,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   }
 
   function resetPerRequest(payload: any) {
+    setActiveDirtyTracker(frontDirtyTracker);
     ensureBooted(payload);
     const incomingReqId = typeof payload.req_id === "string" ? payload.req_id : "";
     const isSameRequest = incomingReqId !== "" && incomingReqId === lastReqId;
@@ -666,7 +716,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           Slice.restore(bootCheckpoint);
         }
         if (bootHeap !== null) {
-          restoreBootHeap(bootHeap);
+          restoreBootHeap(bootHeap, ctx, bridge, frontDirtyTracker);
         }
       }
       lastReqId = incomingReqId;
@@ -883,16 +933,23 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     ctx: PhpContext;
     bridge: HostBridge;
     state: RequestState;
+    dirtyTracker: DirtyTracker;
     bootHeap: HeapSnapshot;
-    bootIncluded: Set<string>;
+    ajaxBootHeap: HeapSnapshot | null;
+    ajaxHookTags: Set<string>;
+    ajaxBootUserId: number;
+    ajaxBootRoutingVer: number;
+    activeSnap: "boot" | "ajax";
     lastOptionsVer: number;
     heapDirty: boolean;
   }
   let adminEnv: AdminRuntimeEnv | null = null;
 
-  function ensureAdminEnv(payload: any): AdminRuntimeEnv {
+  function ensureAdminEnv(payload: any, mode: "page" | "ajax" = "page"): AdminRuntimeEnv {
     ensureBooted(payload);
     if (!adminEnv) {
+      const aTracker = createDirtyTracker();
+      setActiveDirtyTracker(aTracker);
       const aCtx = new PhpContext();
       const aBridge = new HostBridge({
         rpcUrl: payload.rpc_url || bridge.cfg.rpcUrl,
@@ -973,22 +1030,81 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         ctx: aCtx,
         bridge: aBridge,
         state: aState,
-        bootHeap: snapshotBootHeap(aCtx, aBridge),
-        bootIncluded: new Set(aCtx.included),
+        dirtyTracker: aTracker,
+        bootHeap: snapshotBootHeap(aCtx, aBridge, aTracker),
+        ajaxBootHeap: null,
+        ajaxHookTags: new Set<string>(),
+        ajaxBootUserId: -1,
+        ajaxBootRoutingVer: -1,
+        activeSnap: "boot",
         lastOptionsVer: typeof payload.options_ver === "number" ? payload.options_ver : lastOptionsVer,
         heapDirty: false,
       };
     }
 
     const env = adminEnv;
-    if (env.heapDirty) {
-      restoreBootHeap(env.bootHeap, env.ctx, env.bridge);
-      if (env.ctx.included.size !== env.bootIncluded.size) {
-        for (const f of Array.from(env.ctx.included)) {
-          if (!env.bootIncluded.has(f)) env.ctx.included.delete(f);
+    setActiveDirtyTracker(env.dirtyTracker);
+    env.bridge.reqId = typeof payload.req_id === "string" ? payload.req_id : "";
+    const reqUserId = Number(payload.user?.id ?? payload.user?.ID ?? 0) || 0;
+    const incomingOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
+    const incomingRoutingVer = typeof payload.routing_ver === "number" ? payload.routing_ver : 0;
+    const optsChanged = incomingOptsVer > 0 && incomingOptsVer !== env.lastOptionsVer;
+    const routingChanged = incomingRoutingVer > 0 && incomingRoutingVer !== env.ajaxBootRoutingVer;
+
+    // For AJAX / admin-filter requests (wp_ajax_*, heartbeat_received), reuse a post-admin_init
+    // snapshot in O(mutated) (~0.5ms) instead of re-running init + wp_loaded + admin_init every call!
+    // Non-structural option updates are synced live into bridge.optionCache below without discarding the snapshot.
+    if (mode === "ajax") {
+      if (env.ajaxBootHeap && !routingChanged && env.ajaxBootUserId === reqUserId && env.activeSnap === "ajax") {
+        if (env.heapDirty) {
+          restoreBootHeap(env.ajaxBootHeap, env.ctx, env.bridge, env.dirtyTracker);
+          env.heapDirty = false;
         }
+      } else {
+        // Restore to clean pre-init boot heap first, then build/refresh post-admin_init snapshot
+        if (env.heapDirty || env.activeSnap !== "boot") {
+          restoreBootHeap(env.bootHeap, env.ctx, env.bridge, env.dirtyTracker, env.activeSnap !== "boot");
+          env.heapDirty = false;
+        }
+        if (payload.options) {
+          env.bridge.seedOptions(payload.options);
+          if (incomingOptsVer > 0) env.lastOptionsVer = incomingOptsVer;
+        } else if (optsChanged && env.bridge.cfg.rpcUrl) {
+          const meta = env.bridge.callHost("get_routing_meta", {});
+          if (meta && meta.options) {
+            env.bridge.seedOptions(meta.options);
+            if (typeof meta.options_ver === "number") env.lastOptionsVer = meta.options_ver;
+          }
+        }
+        env.state.isAdmin = true;
+        env.state.user = payload.user ?? null;
+        env.ctx.constants.set("DOING_AJAX", true);
+        env.ctx.setGlobal("pagenow", "admin-ajax.php");
+        env.ctx.setGlobal("_GET", new PhpArray());
+        env.ctx.setGlobal("_POST", new PhpArray());
+        env.ctx.setGlobal("_REQUEST", new PhpArray());
+        try { env.ctx.callFn("do_action", ["init"]); } catch {}
+        try { env.ctx.callFn("do_action", ["wp_loaded"]); } catch {}
+        try { env.ctx.callFn("do_action", ["admin_init"]); } catch {}
+        env.ctx.constants.delete("DOING_AJAX");
+        env.ctx.resetOutput();
+        env.bridge.pendingRedirect = null;
+        env.bridge.pendingHeaders = {};
+        env.ctx.responseHeaders.length = 0;
+        env.ctx.responseStatusCode = 200;
+        env.ajaxBootHeap = snapshotBootHeap(env.ctx, env.bridge, env.dirtyTracker);
+        env.ajaxHookTags = new Set<string>(env.bridge.hooks.keys());
+        env.ajaxBootUserId = reqUserId;
+        env.ajaxBootRoutingVer = incomingRoutingVer;
+        env.activeSnap = "ajax";
+        env.heapDirty = false;
       }
-      env.heapDirty = false;
+    } else {
+      if (env.heapDirty || env.activeSnap !== "boot") {
+        restoreBootHeap(env.bootHeap, env.ctx, env.bridge, env.dirtyTracker, env.activeSnap !== "boot");
+        env.activeSnap = "boot";
+        env.heapDirty = false;
+      }
     }
     env.heapDirty = true;
     env.ctx.resetOutput();
@@ -1023,7 +1139,6 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       }
     }
 
-    const incomingOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
     if (payload.options) {
       env.bridge.seedOptions(payload.options);
       if (incomingOptsVer > 0) env.lastOptionsVer = incomingOptsVer;
@@ -1073,7 +1188,12 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     ctx: PhpContext;
     bridge: HostBridge;
     state: RequestState;
+    dirtyTracker: DirtyTracker;
     bootHeap: HeapSnapshot;
+    postInitHeap: HeapSnapshot | null;
+    postInitUserId: number;
+    postInitRoutingVer: number;
+    activeSnap: "boot" | "post_init";
     bootRestHooks: Array<{ tag: string; rec: any }>;
     lastOptionsVer: number;
     heapDirty: boolean;
@@ -1083,6 +1203,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   function ensureRestEnv(payload: any): RestRuntimeEnv {
     ensureBooted(payload);
     if (!restEnv) {
+      const rTracker = createDirtyTracker();
+      setActiveDirtyTracker(rTracker);
       const rCtx = new PhpContext();
       const rBridge = new HostBridge({
         rpcUrl: payload.rpc_url || bridge.cfg.rpcUrl,
@@ -1143,12 +1265,13 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       try { rCtx.callFn("do_action", ["setup_theme"]); } catch {}
       try { rCtx.callFn("do_action", ["after_setup_theme"]); } catch {}
 
-      const preRestSnap = snapshotBootHeap(rCtx, rBridge);
+      const preRestSnap = snapshotBootHeap(rCtx, rBridge, rTracker);
       const preRestIds = new Set<string>();
       for (const list of rBridge.hooks.values()) {
         for (const rec of list) preRestIds.add(rec.id);
       }
       try { rCtx.callFn("do_action", ["init"]); } catch {}
+      try { rCtx.callFn("do_action", ["wp_loaded"]); } catch {}
       try { rCtx.callFn("do_action", ["rest_api_init", rCtx.callFn("rest_get_server")]); } catch {}
       const rBootRestHooks: Array<{ tag: string; rec: any }> = [];
       for (const [tag, list] of rBridge.hooks.entries()) {
@@ -1156,18 +1279,23 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           if (!preRestIds.has(rec.id)) rBootRestHooks.push({ tag, rec });
         }
       }
-      restoreBootHeap(preRestSnap, rCtx, rBridge);
       rCtx.resetOutput();
       rBridge.pendingRedirect = null;
       rBridge.pendingHeaders = {};
       rCtx.responseHeaders.length = 0;
       rCtx.responseStatusCode = 200;
+      const postRestSnap = snapshotBootHeap(rCtx, rBridge, rTracker);
 
       restEnv = {
         ctx: rCtx,
         bridge: rBridge,
         state: rState,
+        dirtyTracker: rTracker,
         bootHeap: preRestSnap,
+        postInitHeap: postRestSnap,
+        postInitUserId: Number(payload.user?.id ?? payload.user?.ID ?? 0) || 0,
+        postInitRoutingVer: typeof payload.routing_ver === "number" ? payload.routing_ver : 0,
+        activeSnap: "post_init",
         bootRestHooks: rBootRestHooks,
         lastOptionsVer: typeof payload.options_ver === "number" ? payload.options_ver : lastOptionsVer,
         heapDirty: false,
@@ -1175,9 +1303,60 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     }
 
     const env = restEnv;
-    if (env.heapDirty) {
-      restoreBootHeap(env.bootHeap, env.ctx, env.bridge);
+    setActiveDirtyTracker(env.dirtyTracker);
+    env.bridge.reqId = typeof payload.req_id === "string" ? payload.req_id : "";
+    const reqUserId = Number(payload.user?.id ?? payload.user?.ID ?? 0) || 0;
+    const incomingOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
+    const incomingRoutingVer = typeof payload.routing_ver === "number" ? payload.routing_ver : 0;
+    const optsChanged = incomingOptsVer > 0 && incomingOptsVer !== env.lastOptionsVer;
+    const routingChanged = incomingRoutingVer > 0 && incomingRoutingVer !== env.postInitRoutingVer;
+    const cookieKeys = payload.cookies && typeof payload.cookies === "object" ? Object.keys(payload.cookies) : [];
+    const hasSessionCookie = cookieKeys.some((k) => k.includes("session") || k.includes("cart"));
+    const canReusePostInit = Boolean(env.postInitHeap) && !routingChanged && !hasSessionCookie && env.postInitUserId === reqUserId;
+
+    if (canReusePostInit && env.activeSnap === "post_init") {
+      if (env.heapDirty) {
+        restoreBootHeap(env.postInitHeap!, env.ctx, env.bridge, env.dirtyTracker);
+        env.heapDirty = false;
+      }
+    } else if (!hasSessionCookie) {
+      // Refresh post-init snapshot for this user/options_ver so subsequent REST bursts run in ~10ms!
+      if (env.heapDirty || env.activeSnap !== "boot") {
+        restoreBootHeap(env.bootHeap, env.ctx, env.bridge, env.dirtyTracker, env.activeSnap !== "boot");
+        env.heapDirty = false;
+      }
+      if (payload.options) {
+        env.bridge.seedOptions(payload.options);
+        if (incomingOptsVer > 0) env.lastOptionsVer = incomingOptsVer;
+      } else if (optsChanged && env.bridge.cfg.rpcUrl) {
+        const meta = env.bridge.callHost("get_routing_meta", {});
+        if (meta && meta.options) {
+          env.bridge.seedOptions(meta.options);
+          if (typeof meta.options_ver === "number") env.lastOptionsVer = meta.options_ver;
+        }
+      }
+      env.state.isAdmin = false;
+      env.state.user = payload.user ?? null;
+      try { env.ctx.callFn("do_action", ["init"]); } catch {}
+      try { env.ctx.callFn("do_action", ["wp_loaded"]); } catch {}
+      try { env.ctx.callFn("do_action", ["rest_api_init", env.ctx.callFn("rest_get_server")]); } catch {}
+      env.ctx.resetOutput();
+      env.bridge.pendingRedirect = null;
+      env.bridge.pendingHeaders = {};
+      env.ctx.responseHeaders.length = 0;
+      env.ctx.responseStatusCode = 200;
+      env.postInitHeap = snapshotBootHeap(env.ctx, env.bridge, env.dirtyTracker);
+      env.postInitUserId = reqUserId;
+      env.postInitRoutingVer = incomingRoutingVer;
+      env.activeSnap = "post_init";
       env.heapDirty = false;
+    } else {
+      // Stateful session-cookie REST request (e.g. WooCommerce cart): restore pre-init so session initializes cleanly
+      if (env.heapDirty || env.activeSnap !== "boot") {
+        restoreBootHeap(env.bootHeap, env.ctx, env.bridge, env.dirtyTracker, env.activeSnap !== "boot");
+        env.activeSnap = "boot";
+        env.heapDirty = false;
+      }
     }
     env.heapDirty = true;
     env.ctx.resetOutput();
@@ -1200,7 +1379,6 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (payload.rpc_url) env.bridge.cfg.rpcUrl = payload.rpc_url;
     if (payload.site_url) env.bridge.cfg.siteUrl = payload.site_url;
     if (payload.home_url) env.bridge.cfg.homeUrl = payload.home_url;
-    const incomingOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
     if (payload.options) {
       env.bridge.seedOptions(payload.options);
       if (incomingOptsVer > 0) env.lastOptionsVer = incomingOptsVer;
@@ -1404,8 +1582,11 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             ) {
               reqFiredActions.add(`__dyn_${hookTag}`);
               const bootIds = bootHeap?.callbackIds;
+              const knownBootSigs = bootHookSigs.get(hookTag);
               for (const dyn of (bridge.hooks.get(hookTag) ?? []).slice()) {
                 if (ranIds.has(dyn.id) || (bootIds && bootIds.has(dyn.id))) continue;
+                const dSig = callableSignature(dyn.cb);
+                if (dSig && knownBootSigs?.has(dSig)) continue;
                 const callArgs = isAction ? baseArgs : [curVal, ...baseArgs];
                 try {
                   const r = ctx.callCallable(dyn.cb, callArgs.slice(0, Math.max(isAction ? 0 : 1, dyn.acceptedArgs)));
@@ -1451,7 +1632,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
                 ...payload,
                 pagenow: "admin-ajax.php",
                 url: payload.url || "/wp-admin/admin-ajax.php",
-              });
+              }, "ajax");
               const aCtx = env.ctx;
               const aBridge = env.bridge;
               aCtx.constants.set("DOING_AJAX", true);
@@ -1565,8 +1746,11 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             if (hasDynHook && !reqFiredActions.has(`__dyn_${hookTag}`)) {
               reqFiredActions.add(`__dyn_${hookTag}`);
               const bootIds = bootHeap?.callbackIds;
+              const knownBootSigs = bootHookSigs.get(hookTag);
               for (const dyn of (bridge.hooks.get(hookTag) ?? []).slice()) {
                 if ((liveRec && dyn.id === liveRec.id) || (bootIds && bootIds.has(dyn.id))) continue;
+                const dSig = callableSignature(dyn.cb);
+                if (dSig && knownBootSigs?.has(dSig)) continue;
                 const dynArgs = payload.is_action
                   ? (Array.isArray(payload.args) ? payload.args : [])
                   : [res, ...(Array.isArray(payload.args) ? payload.args : [])];
@@ -1790,28 +1974,23 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           }
 
           case "apply_admin_filter": {
+            const tag = phpStr(payload.hook ?? "");
+            // Instant O(1) skip if adminEnv already discovered hooks and this plugin does not listen to `tag`!
+            if (adminEnv && adminEnv.ajaxBootHeap && tag && !adminEnv.ajaxHookTags.has(tag)) {
+              return jsonResponse({ ok: true, value: payload.value, skipped: true });
+            }
             const env = ensureAdminEnv({
               ...payload,
               pagenow: "admin-ajax.php",
               url: payload.url || "/wp-admin/admin-ajax.php",
-            });
+            }, "ajax");
             const aCtx = env.ctx;
             const aBridge = env.bridge;
-            const tag = phpStr(payload.hook ?? "");
+            if (!tag || (aBridge.hooks.get(tag)?.length ?? 0) === 0) {
+              return jsonResponse({ ok: true, value: payload.value, skipped: true, ...drainResponseMeta(aCtx, aBridge) });
+            }
             aCtx.constants.set("DOING_AJAX", true);
             try {
-              if ((aBridge.didActionCounts.get("init") ?? 0) === 0) {
-                try { aCtx.callFn("do_action", ["init"]); } catch {}
-              }
-              if ((aBridge.didActionCounts.get("wp_loaded") ?? 0) === 0) {
-                try { aCtx.callFn("do_action", ["wp_loaded"]); } catch {}
-              }
-              if ((aBridge.didActionCounts.get("admin_init") ?? 0) === 0) {
-                try { aCtx.callFn("do_action", ["admin_init"]); } catch {}
-              }
-              if (!tag || (aBridge.hooks.get(tag)?.length ?? 0) === 0) {
-                return jsonResponse({ ok: true, value: payload.value, ...drainResponseMeta(aCtx, aBridge) });
-              }
               const phpVal = toPhpDeep(payload.value);
               const phpArgs = (Array.isArray(payload.args) ? payload.args : []).map((a: any) => toPhpDeep(a));
               const res = aCtx.callFn("apply_filters", [tag, phpVal, ...phpArgs]);

@@ -2,10 +2,10 @@
  * @gopress/php-rt — PHP Operators & Weak Type Coercion
  */
 
-import { PhpArray, isRef, deref } from "./array.ts";
+import { PhpArray, dirtyTrackerBox, isRef, deref } from "./array.ts";
 
 export function phpBool(v: any): boolean {
-  v = deref(v);
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
   if (!v) return false;
   if (v === "0") return false;
   if (v instanceof PhpArray) return v.length > 0;
@@ -14,15 +14,65 @@ export function phpBool(v: any): boolean {
 }
 
 export function phpStr(v: any): string {
-  v = deref(v);
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
+  if (typeof v === "string") return v;
   if (v === null || v === undefined || v === false) return "";
   if (v === true) return "1";
+  if (typeof v === "number") return String(v);
   if (v instanceof PhpArray) return "Array";
   if (typeof v === "object") {
     if (typeof v.__m___toString === "function") return String(v.__m___toString());
     if (typeof v.__toString === "function") return String(v.__toString());
   }
   return String(v);
+}
+
+export function phpIsArray(v: any): boolean {
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
+  return v instanceof PhpArray || Array.isArray(v);
+}
+
+export function phpIsString(v: any): boolean {
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
+  return typeof v === "string";
+}
+
+export function phpIsNull(v: any): boolean {
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
+  return v === null || v === undefined;
+}
+
+export function phpIsBool(v: any): boolean {
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
+  return typeof v === "boolean";
+}
+
+export function phpIsInt(v: any): boolean {
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
+  return typeof v === "number" && Number.isInteger(v);
+}
+
+export function phpIsObject(v: any): boolean {
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
+  return v !== null && typeof v === "object" && !(v instanceof PhpArray) && !Array.isArray(v);
+}
+
+export function phpCount(v: any): number {
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
+  if (v instanceof PhpArray) return v.length;
+  if (Array.isArray(v)) return v.length;
+  if (v && typeof v === "object") {
+    if (typeof v.__m_count === "function") return Number(v.__m_count()) || 0;
+    if (typeof v.count === "function") return Number(v.count()) || 0;
+  }
+  return v === null || v === undefined ? 0 : 1;
+}
+
+export function phpKeyExists(k: any, arr: any): boolean {
+  if (arr && typeof arr === "object" && arr.__isPhpRef) arr = arr.value;
+  if (arr instanceof PhpArray) return arr.has(k);
+  if (arr && typeof arr === "object") return Object.prototype.hasOwnProperty.call(arr, String(k));
+  return false;
 }
 
 export function phpInt(v: any): number {
@@ -60,13 +110,13 @@ export function phpNum(v: any): number {
 }
 
 export function phpEq(a: any, b: any): boolean {
-  a = deref(a);
-  b = deref(b);
+  if (a && typeof a === "object" && a.__isPhpRef) a = a.value;
+  if (b && typeof b === "object" && b.__isPhpRef) b = b.value;
   if (a === b) return true;
   if (a instanceof PhpArray && b instanceof PhpArray) {
     if (a.length !== b.length) return false;
-    for (const [k, v] of a.entries()) {
-      if (!b.has(k) || !phpEq(v, b.get(k))) return false;
+    for (const [k, v] of a.rawEntries()) {
+      if (!b.hasRaw(k) || !phpEq(v, b.getRaw(k))) return false;
     }
     return true;
   }
@@ -80,28 +130,30 @@ export function phpEq(a: any, b: any): boolean {
 // Canonical PHP === / !==: scalars/objects compare strictly by identity, while PHP arrays
 // compare by value (same keys in the exact same order with strictly identical values).
 export function phpStrictEq(a: any, b: any): boolean {
-  a = deref(a);
-  b = deref(b);
+  if (a && typeof a === "object" && a.__isPhpRef) a = a.value;
+  if (b && typeof b === "object" && b.__isPhpRef) b = b.value;
   if (a === b) return true;
   if (a instanceof PhpArray && b instanceof PhpArray) {
     if (a.length !== b.length) return false;
-    const ae = a.entries();
-    const be = b.entries();
-    for (let i = 0; i < ae.length; i++) {
-      if (ae[i][0] !== be[i][0] || !phpStrictEq(ae[i][1], be[i][1])) return false;
+    const itA = a.rawEntries();
+    const itB = b.rawEntries();
+    while (true) {
+      const ra = itA.next();
+      const rb = itB.next();
+      if (ra.done) return true;
+      if (ra.value[0] !== rb.value[0] || !phpStrictEq(ra.value[1], rb.value[1])) return false;
     }
-    return true;
   }
   return false;
 }
 
 export function phpAdd(a: any, b: any): any {
-  a = deref(a);
-  b = deref(b);
+  if (a && typeof a === "object" && a.__isPhpRef) a = a.value;
+  if (b && typeof b === "object" && b.__isPhpRef) b = b.value;
   if (a instanceof PhpArray && b instanceof PhpArray) {
     const out = a.clone();
-    for (const [k, v] of b.entries()) {
-      if (!out.has(k)) out.set(k, v);
+    for (const [k, v] of b.rawEntries()) {
+      if (!out.hasRaw(k)) out.set(k, v);
     }
     return out;
   }
@@ -163,8 +215,8 @@ export function phpSet(target: any, key: any, value: any): any {
       return stored;
     }
     if (target.__gp_tracked) {
-      if (!Object.prototype.hasOwnProperty.call(target, key)) newPropObjs.add(target);
-      dirtyPropObjs.add(target);
+      if (!Object.prototype.hasOwnProperty.call(target, key)) dirtyTrackerBox.current.newPropObjs.add(target);
+      dirtyTrackerBox.current.propObjs.add(target);
     }
     target[key] = stored;
   }
@@ -201,7 +253,7 @@ export function phpArrayUnset(target: any, key: any): void {
     target.offsetUnset(key);
     return;
   }
-  if (target.__gp_tracked) dirtyPropObjs.add(target);
+  if (target.__gp_tracked) dirtyTrackerBox.current.propObjs.add(target);
   delete target[key];
 }
 
@@ -285,8 +337,8 @@ export function phpSetPath(target: any, dims: any[], val: any): any {
       if (next === null || next === undefined || next === false || next === "") {
         next = new PhpArray();
         if (cur.__gp_tracked) {
-          if (!Object.prototype.hasOwnProperty.call(cur, k)) newPropObjs.add(cur);
-          dirtyPropObjs.add(cur);
+          if (!Object.prototype.hasOwnProperty.call(cur, k)) dirtyTrackerBox.current.newPropObjs.add(cur);
+          dirtyTrackerBox.current.propObjs.add(cur);
         }
         cur[k] = next;
       }
@@ -296,13 +348,13 @@ export function phpSetPath(target: any, dims: any[], val: any): any {
   return phpSet(cur, dims[dims.length - 1], val);
 }
 
-// O(mutated) dirty-object tracking for boot-snapshotted PHP instances (eliminates O(N) heap scans per request)
-export const dirtyPropObjs = new Set<any>();
-export const newPropObjs = new Set<any>();
+// O(mutated) dirty-object tracking for boot-snapshotted PHP instances (per-context via dirtyTrackerBox)
+export const dirtyPropObjs = dirtyTrackerBox.current.propObjs;
+export const newPropObjs = dirtyTrackerBox.current.newPropObjs;
 
 export function phpPropSet(obj: any, name: string, val: any): any {
-  obj = deref(obj);
-  val = deref(val);
+  if (obj && typeof obj === "object" && obj.__isPhpRef) obj = obj.value;
+  if (val && typeof val === "object" && val.__isPhpRef) val = val.value;
   if (val instanceof PhpArray) val = val.clone();
   if (obj === null || obj === undefined) return val;
   if (typeof obj === "object" && !(obj instanceof PhpArray)) {
@@ -320,9 +372,9 @@ export function phpPropSet(obj: any, name: string, val: any): any {
   }
   if (obj.__gp_tracked) {
     if (!Object.prototype.hasOwnProperty.call(obj, name)) {
-      newPropObjs.add(obj);
+      dirtyTrackerBox.current.newPropObjs.add(obj);
     }
-    dirtyPropObjs.add(obj);
+    dirtyTrackerBox.current.propObjs.add(obj);
   }
   obj[name] = val;
   return val;
@@ -360,7 +412,7 @@ export function phpPropUnset(obj: any, name: string): void {
     }
   }
   if (obj.__gp_tracked) {
-    dirtyPropObjs.add(obj);
+    dirtyTrackerBox.current.propObjs.add(obj);
   }
   delete obj[name];
 }

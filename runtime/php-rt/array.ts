@@ -6,16 +6,46 @@
 
 export type PhpKey = string | number;
 
+export interface DirtyTracker {
+  arrs: PhpArray[];
+  propObjs: Set<any>;
+  newPropObjs: Set<any>;
+}
+
+export function createDirtyTracker(): DirtyTracker {
+  return { arrs: [], propObjs: new Set<any>(), newPropObjs: new Set<any>() };
+}
+
+export const dirtyTrackerBox: { current: DirtyTracker } = {
+  current: createDirtyTracker(),
+};
+
+export function setActiveDirtyTracker(tracker: DirtyTracker): void {
+  dirtyTrackerBox.current = tracker;
+}
+
 export function normalizePhpKey(k: any): PhpKey {
-  if (typeof k === "number") return Math.trunc(k);
-  if (typeof k === "boolean") return k ? 1 : 0;
-  if (k === null || k === undefined) return "";
-  const s = String(k);
-  if (/^(0|-?[1-9]\d*)$/.test(s)) {
-    const n = Number(s);
-    if (Number.isSafeInteger(n)) return n;
+  const t = typeof k;
+  if (t === "string") {
+    const len = k.length;
+    if (len === 0) return k;
+    const c0 = k.charCodeAt(0);
+    // 99.9% fast-path: non-digit, non-minus string keys (e.g. "type", "label", "name") skip regex/parsing completely!
+    if (c0 !== 45 && (c0 < 48 || c0 > 57)) return k;
+    if (c0 === 48) return len === 1 ? 0 : k;
+    let i = c0 === 45 ? 1 : 0;
+    if (i === len || k.charCodeAt(i) === 48) return k; // "-" or "-0..."
+    for (; i < len; i++) {
+      const c = k.charCodeAt(i);
+      if (c < 48 || c > 57) return k;
+    }
+    const n = Number(k);
+    return Number.isSafeInteger(n) ? n : k;
   }
-  return s;
+  if (t === "number") return Math.trunc(k);
+  if (t === "boolean") return k ? 1 : 0;
+  if (k === null || k === undefined) return "";
+  return normalizePhpKey(String(k));
 }
 
 export class Ref<T = any> {
@@ -118,7 +148,7 @@ export class PhpGenerator {
 }
 
 export class PhpArray {
-  static _dirtyList: PhpArray[] = [];
+  static get _dirtyList(): PhpArray[] { return dirtyTrackerBox.current.arrs; }
   readonly __isPhpArray = true;
   _dirty = false;
   _tracked = false;
@@ -144,7 +174,7 @@ export class PhpArray {
     if (!this._dirty) {
       this._dirty = true;
       if (this._tracked) {
-        PhpArray._dirtyList.push(this);
+        dirtyTrackerBox.current.arrs.push(this);
       }
     }
   }
@@ -304,6 +334,39 @@ export class PhpArray {
     return Array.from(this.map.entries());
   }
 
+  // Zero-allocation direct Map iterators for internal hot loops (array_merge, phpEq, foreach)
+  rawKeys(): IterableIterator<PhpKey> {
+    return this.map.keys();
+  }
+
+  rawValues(): IterableIterator<any> {
+    return this.map.values();
+  }
+
+  rawEntries(): IterableIterator<[PhpKey, any]> {
+    return this.map.entries();
+  }
+
+  // Fast unchecked insertion for brand-new untracked PhpArrays with already-normalized keys
+  setFresh(k: PhpKey, v: any): void {
+    if (typeof k === "number" && k >= this.nextInt) {
+      this.nextInt = k + 1;
+    }
+    this.map.set(k, v);
+  }
+
+  pushFresh(v: any): void {
+    this.map.set(this.nextInt++, v);
+  }
+
+  getRaw(k: PhpKey): any {
+    return this.map.get(k);
+  }
+
+  hasRaw(k: PhpKey): boolean {
+    return this.map.has(k);
+  }
+
   clone(): PhpArray {
     this._shared = true;
     const copy = new PhpArray();
@@ -324,7 +387,11 @@ export class PhpArray {
 
   toPlain(): any {
     if (this.isList()) {
-      return this.values().map((v) => (v instanceof PhpArray ? v.toPlain() : v));
+      const out: any[] = [];
+      for (const v of this.map.values()) {
+        out.push(v instanceof PhpArray ? v.toPlain() : v);
+      }
+      return out;
     }
     const obj: Record<string, any> = {};
     for (const [k, v] of this.map.entries()) {
@@ -342,9 +409,29 @@ export function phpArr(...entries: Array<[PhpKey | null, any]>): PhpArray {
   return new PhpArray(entries);
 }
 
+// Zero-tuple-allocation literal associative array builder: phpArrKV(k1, v1, k2, v2, ...)
+export function phpArrKV(...kv: any[]): PhpArray {
+  const a = new PhpArray();
+  const len = kv.length;
+  for (let i = 0; i < len; i += 2) {
+    const k = kv[i];
+    const v = kv[i + 1];
+    if (k === null || k === undefined) {
+      a.pushFresh(v);
+    } else {
+      a.setFresh(normalizePhpKey(k), v);
+    }
+  }
+  return a;
+}
+
+// Zero-tuple-allocation literal indexed list builder: phpList(v0, v1, v2, ...)
 export function phpList(...items: any[]): PhpArray {
   const a = new PhpArray();
-  for (const item of items) a.push(item);
+  const len = items.length;
+  for (let i = 0; i < len; i++) {
+    a.pushFresh(items[i]);
+  }
   return a;
 }
 

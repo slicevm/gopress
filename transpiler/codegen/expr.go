@@ -130,6 +130,44 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		if len(items) == 0 {
 			return "new PhpArray()"
 		}
+		hasUnpack := false
+		hasExplicitKey := false
+		for _, item := range items {
+			if item == nil {
+				continue
+			}
+			if asBool(item["unpack"]) {
+				hasUnpack = true
+				break
+			}
+			if asNode(item["key"]) != nil {
+				hasExplicitKey = true
+			}
+		}
+		if !hasUnpack {
+			if !hasExplicitKey {
+				vals := make([]string, 0, len(items))
+				for _, item := range items {
+					if item == nil {
+						continue
+					}
+					vals = append(vals, e.emitExpr(asNode(item["value"])))
+				}
+				return fmt.Sprintf("phpList(%s)", strings.Join(vals, ", "))
+			}
+			kv := make([]string, 0, len(items)*2)
+			for _, item := range items {
+				if item == nil {
+					continue
+				}
+				kCode := "null"
+				if k := asNode(item["key"]); k != nil {
+					kCode = e.emitExpr(k)
+				}
+				kv = append(kv, kCode, e.emitExpr(asNode(item["value"])))
+			}
+			return fmt.Sprintf("phpArrKV(%s)", strings.Join(kv, ", "))
+		}
 		var pairs []string
 		for _, item := range items {
 			if item == nil {
@@ -439,6 +477,47 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 						mRef, jsStr(fnName), strings.Join(callArgs, ", "), e.emitAssignExpr(matchVar, mRef+".value"))
 				}
 			}
+			// Direct zero-alloc inline fast-paths for ultra-hot pure PHP language builtins
+			if !hasUnpackArg(argNodes) {
+				switch lowFn {
+				case "is_array":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpIsArray(%s)", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "is_string":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpIsString(%s)", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "is_null":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpIsNull(%s)", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "is_bool":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpIsBool(%s)", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "is_int", "is_integer", "is_long":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpIsInt(%s)", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "is_object":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpIsObject(%s)", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "count", "sizeof":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpCount(%s)", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "strlen":
+					if len(argNodes) == 1 {
+						return fmt.Sprintf("phpStr(%s).length", e.emitExpr(asNode(argNodes[0]["value"])))
+					}
+				case "array_key_exists", "key_exists":
+					if len(argNodes) == 2 {
+						return fmt.Sprintf("phpKeyExists(%s, %s)", e.emitExpr(asNode(argNodes[0]["value"])), e.emitExpr(asNode(argNodes[1]["value"])))
+					}
+				}
+			}
 			var args []string
 			if !e.fnMayBeByRef(lowFn) {
 				args = e.emitArgs(argNodes)
@@ -461,7 +540,8 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		return fmt.Sprintf("$ctx.callCallable(%s, [%s])", e.emitExpr(nameNode), strings.Join(args, ", "))
 
 	case "Expr_MethodCall", "Expr_NullsafeMethodCall":
-		obj := e.emitExpr(asNode(n["var"]))
+		varNode := asNode(n["var"])
+		obj := e.emitExpr(varNode)
 		mName := e.emitPropName(n["name"])
 		argNodes := asNodeSlice(n["args"])
 		if e.methodMayBeByRef(n["name"]) && hasLvalueArg(argNodes) {
@@ -472,7 +552,16 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 			return fmt.Sprintf("((%s) => phpMethod(%s, %s, [%s]))(%s)", objTmp, objTmp, mName, strings.Join(args, ", "), obj)
 		}
 		args := e.emitArgs(argNodes)
-		return fmt.Sprintf("phpMethod(%s, %s, [%s])", obj, mName, strings.Join(args, ", "))
+		argList := strings.Join(args, ", ")
+		// Direct native JS dispatch fast-path when receiver is side-effect-free ($this or simple local)
+		// and method name is a static PHP identifier: avoids args array alloc, `"__m_"+name` concat, and phpMethod().
+		if rawIdent := staticIdentifierName(n["name"]); rawIdent != "" && e.isSimpleReceiver(varNode) {
+			if obj == "__this" || obj == "this" {
+				return fmt.Sprintf("(%s.__m_%s ? %s.__m_%s(%s) : phpMethod(%s, %s, [%s]))", obj, rawIdent, obj, rawIdent, argList, obj, mName, argList)
+			}
+			return fmt.Sprintf("(%s?.__m_%s ? %s.__m_%s(%s) : phpMethod(%s, %s, [%s]))", obj, rawIdent, obj, rawIdent, argList, obj, mName, argList)
+		}
+		return fmt.Sprintf("phpMethod(%s, %s, [%s])", obj, mName, argList)
 
 	case "Expr_StaticCall":
 		clsExpr := e.emitClassRef(asNode(n["class"]))
@@ -497,8 +586,12 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		return fmt.Sprintf("phpMethod(%s, %s, [%s])", clsExpr, mName, strings.Join(args, ", "))
 
 	case "Expr_PropertyFetch", "Expr_NullsafePropertyFetch":
-		obj := e.emitExpr(asNode(n["var"]))
+		varNode := asNode(n["var"])
+		obj := e.emitExpr(varNode)
 		prop := e.emitPropName(n["name"])
+		if rawIdent := staticIdentifierName(n["name"]); rawIdent != "" && (obj == "__this" || obj == "this") {
+			return fmt.Sprintf("(%s in %s ? %s.%s : phpPropGet(%s, %s))", prop, obj, obj, rawIdent, obj, prop)
+		}
 		return fmt.Sprintf("phpPropGet(%s, %s)", obj, prop)
 
 	case "Expr_StaticPropertyFetch":
@@ -1056,4 +1149,50 @@ func isDefinitelyNonArray(n astbridge.Node) bool {
 		return name == "true" || name == "false" || name == "null"
 	}
 	return false
+}
+
+func hasUnpackArg(args []astbridge.Node) bool {
+	for _, a := range args {
+		if a != nil && asBool(a["unpack"]) {
+			return true
+		}
+	}
+	return false
+}
+
+func staticIdentifierName(nameNode any) string {
+	nn := asNode(nameNode)
+	if nn == nil || nn.Type() != "Identifier" {
+		return ""
+	}
+	s := asString(nn["name"])
+	if len(s) == 0 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+		if !ok {
+			return ""
+		}
+	}
+	return s
+}
+
+func (e *Emitter) isSimpleReceiver(varNode astbridge.Node) bool {
+	if varNode == nil || varNode.Type() != "Expr_Variable" {
+		return false
+	}
+	name, ok := varNode["name"].(string)
+	if !ok || name == "" {
+		return false
+	}
+	if name == "this" {
+		return true
+	}
+	if isSuperglobal(name) {
+		return false
+	}
+	sc := e.curScope()
+	return !sc.globals[name] && !sc.statics[name] && !sc.refs[name]
 }

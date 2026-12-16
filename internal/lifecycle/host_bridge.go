@@ -359,15 +359,24 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 
 	case "update_post_meta":
 		err := e.Repo.UpdatePostMeta(ctx, int64Arg(p, "post_id"), strArg(p, "key"), p["value"])
+		if err == nil {
+			e.PurgePageCache()
+		}
 		return wrapResp(err == nil, err)
 
 	case "add_post_meta":
 		unique, _ := p["unique"].(bool)
 		mid, err := e.Repo.AddPostMeta(ctx, int64Arg(p, "post_id"), strArg(p, "key"), p["value"], unique)
+		if err == nil {
+			e.PurgePageCache()
+		}
 		return wrapResp(mid, err)
 
 	case "delete_post_meta":
 		ok, err := e.Repo.DeletePostMeta(ctx, int64Arg(p, "post_id"), strArg(p, "key"), p["value"])
+		if err == nil && ok {
+			e.PurgePageCache()
+		}
 		return wrapResp(ok, err)
 
 	case "get_terms":
@@ -384,10 +393,16 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 
 	case "wp_insert_term":
 		term, err := e.Repo.InsertTerm(ctx, strArg(p, "name"), strArg(p, "taxonomy"), strArg(p, "slug"), strArg(p, "description"), int64Arg(p, "parent"))
+		if err == nil {
+			e.PurgePageCache()
+		}
 		return wrapResp(term, err)
 
 	case "wp_delete_term":
 		ok, err := e.Repo.DeleteTerm(ctx, int64Arg(p, "term_id"), strArg(p, "taxonomy"))
+		if err == nil && ok {
+			e.PurgePageCache()
+		}
 		return wrapResp(ok, err)
 
 	case "wp_set_object_terms":
@@ -401,6 +416,9 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		}
 		appendMode, _ := p["append"].(bool)
 		ids, err := e.Repo.SetObjectTerms(ctx, int64Arg(p, "object_id"), terms, strArg(p, "taxonomy"), appendMode)
+		if err == nil {
+			e.PurgePageCache()
+		}
 		return wrapResp(ids, err)
 
 	case "get_term_meta":

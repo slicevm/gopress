@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	stdpath "path"
+	"sort"
 )
 
 const lazyArchiveMagic = "GPLZ"
@@ -20,6 +22,7 @@ type LazyModEntry [2]int64 // [offset, length]
 type LazyModuleStore struct {
 	file  *os.File
 	index map[string]LazyModEntry
+	byDir map[string][]string
 }
 
 // WriteLazyModuleArchive writes a single self-contained indexed lazy_mods.bin file and returns its byte size and SHA-256 hex digest.
@@ -125,7 +128,16 @@ func OpenLazyModuleStore(path, expectedSHA string) (*LazyModuleStore, error) {
 		return nil, err
 	}
 
-	return &LazyModuleStore{file: f, index: idx}, nil
+	byDir := make(map[string][]string, len(idx)/4+1)
+	for p := range idx {
+		d := stdpath.Dir(p)
+		byDir[d] = append(byDir[d], p)
+	}
+	for d := range byDir {
+		sort.Strings(byDir[d])
+	}
+
+	return &LazyModuleStore{file: f, index: idx, byDir: byDir}, nil
 }
 
 // Get reads one pre-transpiled pure-JS module body by exact VFS path via thread-safe ReadAt.
@@ -142,6 +154,49 @@ func (s *LazyModuleStore) Get(vfsPath string) (string, bool) {
 		return "", false
 	}
 	return string(buf), true
+}
+
+// DirSiblings reads up to maxFiles sibling modules in the same VFS directory as vfsPath
+// (excluding vfsPath itself) within a total byte budget of maxBytes.
+// Used to amortize synchronous Host RPC round-trips when PHP autoloaders load families of
+// related classes (e.g. widgets, controls, REST controllers, data stores).
+func (s *LazyModuleStore) DirSiblings(vfsPath string, maxBytes, maxFiles int) map[string]string {
+	if s == nil || s.file == nil || maxBytes <= 0 || maxFiles <= 0 {
+		return nil
+	}
+	siblings := s.byDir[stdpath.Dir(vfsPath)]
+	if len(siblings) <= 1 {
+		return nil
+	}
+	var out map[string]string
+	usedBytes := 0
+	count := 0
+	for _, sib := range siblings {
+		if sib == vfsPath {
+			continue
+		}
+		ent, ok := s.index[sib]
+		if !ok || ent[1] <= 0 {
+			continue
+		}
+		if usedBytes+int(ent[1]) > maxBytes {
+			continue
+		}
+		buf := make([]byte, ent[1])
+		if _, err := s.file.ReadAt(buf, ent[0]); err != nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, min(len(siblings)-1, maxFiles))
+		}
+		out[sib] = string(buf)
+		usedBytes += int(ent[1])
+		count++
+		if count >= maxFiles {
+			break
+		}
+	}
+	return out
 }
 
 // Close releases the underlying read-only file descriptor.

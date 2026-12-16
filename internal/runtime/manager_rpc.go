@@ -58,6 +58,22 @@ func markOptionsSynced(inst *SliceInstance, payload map[string]any) {
 	}
 }
 
+// resolveReplica picks the target replica from primary's SandboxPool (preserving per-req_id affinity)
+// BEFORE building basePayloadFor so options_ver / routing_ver tracking stays accurate per replica!
+func (m *SandboxManager) resolveReplica(ctx context.Context, primary *SliceInstance) *SliceInstance {
+	if primary == nil || primary.pool == nil {
+		return primary
+	}
+	reqID := ""
+	if rc := lifecycle.RequestContextFrom(ctx); rc != nil {
+		reqID = rc.ID
+	}
+	if picked := primary.pool.Pick(reqID); picked != nil {
+		return picked
+	}
+	return primary
+}
+
 // attachRequestContext enriches a sandbox RPC payload with the live HTTP RequestContext
 // (URL, headers, cookies, GET/POST params, user, WPQuery, and cross-sandbox correlation req_id).
 func (m *SandboxManager) attachRequestContext(ctx context.Context, payload map[string]any) func() {
@@ -243,7 +259,13 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: "lazy module not found"})
 			return
 		}
-		writeJSON(w, lifecycle.HostCallResponse{OK: true, Data: map[string]any{"code": code}})
+		respData := map[string]any{"code": code}
+		if prefetch, _ := req.Params["prefetch"].(bool); prefetch {
+			if extra := caller.lazyStore.DirSiblings(vfsPath, 64<<10, 12); len(extra) > 0 {
+				respData["extra"] = extra
+			}
+		}
+		writeJSON(w, lifecycle.HostCallResponse{OK: true, Data: respData})
 		return
 
 	case "get_routing_meta":
@@ -540,6 +562,7 @@ func (m *SandboxManager) invokeHook(ctx context.Context, hookName, callbackID st
 	if rc := lifecycle.RequestContextFrom(ctx); rc != nil && inst.Manifest != nil && rc.IsSandboxActive(inst.Manifest.Slug) {
 		return value, nil
 	}
+	inst = m.resolveReplica(ctx, inst)
 	op := "invoke_hook"
 	if isBatch {
 		op = "invoke_hook_batch"
@@ -658,6 +681,7 @@ func (m *SandboxManager) RenderTemplate(ctx context.Context, req lifecycle.Templ
 	if inst == nil {
 		return "", fmt.Errorf("no warm theme sandbox for %q", slug)
 	}
+	inst = m.resolveReplica(ctx, inst)
 
 	curRoutingVer := m.routingVer.Load()
 	payload := m.basePayloadFor(inst, "render_template")
@@ -761,6 +785,7 @@ func (m *SandboxManager) InvokeShortcode(ctx context.Context, tag string, atts m
 	if inst == nil {
 		return "", nil
 	}
+	inst = m.resolveReplica(ctx, inst)
 
 	curRoutingVer := m.routingVer.Load()
 	payload := m.basePayloadFor(inst, "invoke_shortcode")
@@ -798,11 +823,12 @@ func (m *SandboxManager) InvokeShortcode(ctx context.Context, tag string, atts m
 
 func (m *SandboxManager) InvokeREST(ctx context.Context, callbackID string, req *rest.Request) (*rest.Response, error) {
 	m.mu.RLock()
-	inst := m.restOwner[callbackID]
+	primary := m.restOwner[callbackID]
 	m.mu.RUnlock()
-	if inst == nil {
+	if primary == nil {
 		return &rest.Response{Status: 404, Data: map[string]any{"error": "sandbox rest handler not active"}}, nil
 	}
+	inst := m.resolveReplica(ctx, primary)
 	payload := m.basePayloadFor(inst, "invoke_rest")
 	cleanup := m.attachRequestContext(ctx, payload)
 	defer cleanup()
@@ -1010,7 +1036,8 @@ func (m *SandboxManager) RenderAdminPage(ctx context.Context, req lifecycle.Admi
 		m.mu.RUnlock()
 	}
 
-	callOne := func(inst *SliceInstance) (*lifecycle.AdminPageResult, error) {
+	callOne := func(primary *SliceInstance) (*lifecycle.AdminPageResult, error) {
+		inst := m.resolveReplica(ctx, primary)
 		payload := m.basePayloadFor(inst, "invoke_admin_page")
 		cleanup := m.attachRequestContext(ctx, payload)
 		defer cleanup()
@@ -1164,18 +1191,24 @@ func (m *SandboxManager) InvokeCronHook(ctx context.Context, hookName string, ar
 // `wp_refresh_nonces`) sequentially across active plugin sandboxes inside their isolated
 // WP_ADMIN VM contexts without disturbing frontend render state.
 func (m *SandboxManager) ApplyAdminFilter(ctx context.Context, tag string, val any, args []any) (any, error) {
+	curVer := m.routingVer.Load()
 	m.mu.RLock()
 	var plugins []*SliceInstance
 	for _, inst := range m.instances {
-		if inst.Manifest.Kind == "plugin" {
-			plugins = append(plugins, inst)
+		if inst.Manifest.Kind != "plugin" {
+			continue
 		}
+		if curVer > 0 && m.adminFilterSkipVer == curVer && m.adminFilterSkip[inst.Manifest.Slug+"\x00"+tag] {
+			continue
+		}
+		plugins = append(plugins, inst)
 	}
 	m.mu.RUnlock()
 	sort.Slice(plugins, func(i, j int) bool { return plugins[i].Manifest.Slug < plugins[j].Manifest.Slug })
 
 	cur := val
-	for _, inst := range plugins {
+	for _, primary := range plugins {
+		inst := m.resolveReplica(ctx, primary)
 		payload := m.basePayloadFor(inst, "apply_admin_filter")
 		cleanup := m.attachRequestContext(ctx, payload)
 		payload["is_admin"] = true
@@ -1184,8 +1217,9 @@ func (m *SandboxManager) ApplyAdminFilter(ctx context.Context, tag string, val a
 		payload["value"] = cur
 		payload["args"] = args
 		var out struct {
-			OK    bool `json:"ok"`
-			Value any  `json:"value"`
+			OK      bool `json:"ok"`
+			Skipped bool `json:"skipped"`
+			Value   any  `json:"value"`
 			sandboxResponseMeta
 		}
 		err := inst.call(ctx, payload, &out)
@@ -1195,6 +1229,16 @@ func (m *SandboxManager) ApplyAdminFilter(ctx context.Context, tag string, val a
 		}
 		markOptionsSynced(inst, payload)
 		applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
+		if out.OK && out.Skipped && curVer > 0 {
+			m.mu.Lock()
+			if m.adminFilterSkipVer != curVer {
+				m.adminFilterSkip = make(map[string]bool)
+				m.adminFilterSkipVer = curVer
+			}
+			m.adminFilterSkip[primary.Manifest.Slug+"\x00"+tag] = true
+			m.mu.Unlock()
+			continue
+		}
 		if out.OK && out.Value != nil {
 			cur = out.Value
 		}
