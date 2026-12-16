@@ -406,6 +406,28 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     return plain.length > 180 ? plain.slice(0, 180) + " [...]" : plain;
   });
   ctx.defineFn("the_excerpt", () => ctx.echo(`<p>${escHtml(ctx.callFn("get_the_excerpt"))}</p>`));
+  ctx.defineFn("get_page_uri", (p: any = 0) => {
+    const rawP = deref(p);
+    const resolveOne = (v: any): any => {
+      if (typeof v === "number" || (typeof v === "string" && /^\d+$/.test(v.trim()))) {
+        const id = phpInt(v);
+        return id > 0 ? getPostRawCached(id) : state.currentPost;
+      }
+      return v && typeof v === "object" ? v : state.currentPost;
+    };
+    const post = rawP ? resolveOne(rawP) : state.currentPost;
+    if (!post) return false;
+    const parts: string[] = [];
+    let cur: any = post;
+    let guard = 0;
+    while (cur && guard++ < 12) {
+      const slug = phpStr(cur.post_name || "");
+      if (slug) parts.unshift(slug);
+      const pid = phpInt(cur.post_parent || 0);
+      cur = pid > 0 ? getPostRawCached(pid) : null;
+    }
+    return parts.join("/");
+  });
   ctx.defineFn("get_permalink", (p?: any) => {
     const rawP = deref(p);
     let post: any;
@@ -594,6 +616,31 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     bridge.invalidateReadCache(`obj_terms:${id}:`);
     return out;
   });
+  ctx.defineFn("wp_check_post_lock", (postId: any = 0) => {
+    const id = phpInt(postId);
+    if (id <= 0) return false;
+    const lock = phpStr(ctx.callFn("get_post_meta", [id, "_edit_lock", true]));
+    if (!lock || !lock.includes(":")) return false;
+    const [tsStr, uidStr] = lock.split(":");
+    const ts = Number(tsStr) || 0;
+    const uid = Number(uidStr) || 0;
+    const windowSec = phpInt(ctx.callFn("apply_filters", ["wp_check_post_lock_window", 150])) || 150;
+    const now = Math.floor(Date.now() / 1000);
+    const curUid = phpInt(ctx.callFn("get_current_user_id"));
+    if (ts && ts > now - windowSec && uid && uid !== curUid) {
+      return uid;
+    }
+    return false;
+  });
+  ctx.defineFn("wp_set_post_lock", (postId: any = 0) => {
+    const id = phpInt(postId);
+    const uid = phpInt(ctx.callFn("get_current_user_id"));
+    if (id <= 0 || uid <= 0) return false;
+    const now = Math.floor(Date.now() / 1000);
+    const lock = `${now}:${uid}`;
+    ctx.callFn("update_post_meta", [id, "_edit_lock", lock]);
+    return PhpArray.from([now, uid]);
+  });
   const deepPhpWrap = (val: any): any => {
     if (val === null || val === undefined || typeof val !== "object") return val;
     if (val instanceof PhpArray) return val;
@@ -626,26 +673,62 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     const vals = bridge.callHost("get_user_meta", { user_id: id, key: mk, single: false });
     return Array.isArray(vals) && vals.length > 0;
   });
+  const unslashMetaVal = (v: any): any => {
+    const d = deref(v);
+    if (d instanceof PhpArray || typeof d === "string") {
+      const u = ctx.callFn("wp_unslash", [d]);
+      return u instanceof PhpArray ? u.toPlain() : u;
+    }
+    return d;
+  };
   ctx.defineFn("update_post_meta", (postId: any, key: string, val: any) => {
     const id = phpInt(postId);
-    const ok = Boolean(bridge.callHost("update_post_meta", { post_id: id, key: phpStr(key), value: val instanceof PhpArray ? val.toPlain() : val }));
+    const k = phpStr(ctx.callFn("wp_unslash", [phpStr(key)]));
+    const ok = Boolean(bridge.callHost("update_post_meta", { post_id: id, key: k, value: unslashMetaVal(val) }));
     bridge.reqReadCache.delete(`pmeta_all:${id}`);
     bridge.invalidateReadCache(`pmeta:${id}:`);
     return ok;
   });
   ctx.defineFn("add_post_meta", (postId: any, key: string, val: any, unique = false) => {
     const id = phpInt(postId);
-    const res = bridge.callHost("add_post_meta", { post_id: id, key: phpStr(key), value: val instanceof PhpArray ? val.toPlain() : val, unique: phpBool(unique) }) ?? false;
+    const k = phpStr(ctx.callFn("wp_unslash", [phpStr(key)]));
+    const res = bridge.callHost("add_post_meta", { post_id: id, key: k, value: unslashMetaVal(val), unique: phpBool(unique) }) ?? false;
     bridge.reqReadCache.delete(`pmeta_all:${id}`);
     bridge.invalidateReadCache(`pmeta:${id}:`);
     return res;
   });
   ctx.defineFn("delete_post_meta", (postId: any, key: string, val: any = "") => {
     const id = phpInt(postId);
-    const ok = Boolean(bridge.callHost("delete_post_meta", { post_id: id, key: phpStr(key), value: val instanceof PhpArray ? val.toPlain() : val }));
+    const k = phpStr(ctx.callFn("wp_unslash", [phpStr(key)]));
+    const ok = Boolean(bridge.callHost("delete_post_meta", { post_id: id, key: k, value: unslashMetaVal(val) }));
     bridge.reqReadCache.delete(`pmeta_all:${id}`);
     bridge.invalidateReadCache(`pmeta:${id}:`);
     return ok;
+  });
+  // Canonical WordPress Core wp-includes/meta.php generic metadata CRUD APIs
+  ctx.defineFn("get_metadata", (metaType: string, objectId: any, metaKey = "", single = false) => {
+    const mt = phpStr(metaType);
+    if (mt === "user") return ctx.callFn("get_user_meta", [objectId, metaKey, single]);
+    if (mt === "term") return ctx.callFn("get_term_meta", [objectId, metaKey, single]);
+    return ctx.callFn("get_post_meta", [objectId, metaKey, single]);
+  });
+  ctx.defineFn("update_metadata", (metaType: string, objectId: any, metaKey: string, metaValue: any, _prevValue: any = "") => {
+    const mt = phpStr(metaType);
+    if (mt === "user") return ctx.callFn("update_user_meta", [objectId, metaKey, metaValue]);
+    if (mt === "term") return ctx.callFn("update_term_meta", [objectId, metaKey, metaValue]);
+    return ctx.callFn("update_post_meta", [objectId, metaKey, metaValue]);
+  });
+  ctx.defineFn("add_metadata", (metaType: string, objectId: any, metaKey: string, metaValue: any, unique = false) => {
+    const mt = phpStr(metaType);
+    if (mt === "user") return ctx.callFn("add_user_meta", [objectId, metaKey, metaValue, unique]);
+    if (mt === "term") return ctx.callFn("add_term_meta", [objectId, metaKey, metaValue, unique]);
+    return ctx.callFn("add_post_meta", [objectId, metaKey, metaValue, unique]);
+  });
+  ctx.defineFn("delete_metadata", (metaType: string, objectId: any, metaKey: string, metaValue: any = "", _deleteAll = false) => {
+    const mt = phpStr(metaType);
+    if (mt === "user") return ctx.callFn("delete_user_meta", [objectId, metaKey, metaValue]);
+    if (mt === "term") return ctx.callFn("delete_term_meta", [objectId, metaKey, metaValue]);
+    return ctx.callFn("delete_post_meta", [objectId, metaKey, metaValue]);
   });
   ctx.defineFn("get_terms", (args: any) => {
     const tax = typeof args === "string" ? args : (args instanceof PhpArray ? phpStr(args.get("taxonomy")) : phpStr(args?.taxonomy));
@@ -877,6 +960,10 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   });
   ctx.defineFn("get_queried_object", () => {
     if (state.query?.IsSingle || state.query?.IsPage || state.query?.IsSingular) return wrapPost(state.currentPost);
+    if (state.query?.IsPostTypeArchive) {
+      const pt = phpStr(state.query.ArchivePostType || (Array.isArray(state.query?.Args?.PostType) ? state.query.Args.PostType[0] : "") || "");
+      if (pt) return getPostTypesMap().get(pt) ?? null;
+    }
     return null;
   });
   ctx.defineFn("get_queried_object_id", () => {
@@ -983,7 +1070,18 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
   ctx.defineFn("is_day", () => Boolean(state.query?.IsDate && state.query?.Args?.Year && state.query?.Args?.MonthNum && state.query?.Args?.Day));
   ctx.defineFn("is_paged", () => (state.query?.Args?.Paged ?? 1) > 1);
   ctx.defineFn("is_attachment", () => state.currentPost?.post_type === "attachment");
-  ctx.defineFn("is_post_type_archive", () => false);
+  ctx.defineFn("is_post_type_archive", (postTypes: any = "") => {
+    if (!Boolean(state.query?.IsPostTypeArchive)) return false;
+    postTypes = deref(postTypes);
+    if (postTypes === undefined || postTypes === null || postTypes === "") return true;
+    const active: string[] = [];
+    if (state.query?.ArchivePostType) active.push(phpStr(state.query.ArchivePostType));
+    if (Array.isArray(state.query?.Args?.PostType)) {
+      for (const p of state.query.Args.PostType) active.push(phpStr(p));
+    }
+    const want = postTypes instanceof PhpArray ? postTypes.values().map(phpStr) : [phpStr(postTypes)];
+    return want.some((w) => active.includes(w));
+  });
   ctx.defineFn("is_feed", () => Boolean(state.query?.IsFeed));
   ctx.defineFn("is_preview", () => false);
   ctx.defineFn("is_robots", () => false);

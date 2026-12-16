@@ -67,6 +67,9 @@ func (r *Repo) RegisterPostType(def PostTypeDef) {
 	if def.RestBase == "" {
 		def.RestBase = def.Name
 	}
+	if prev, ok := r.postTypes[def.Name]; ok && def.HasArchive == "" && prev.HasArchive != "" {
+		def.HasArchive = prev.HasArchive
+	}
 	r.postTypes[def.Name] = def
 }
 
@@ -356,8 +359,10 @@ type WPQuery struct {
 	IsSingle    bool
 	IsPage      bool
 	IsSingular  bool
-	IsArchive   bool
-	IsCategory  bool
+	IsArchive         bool
+	IsPostTypeArchive bool
+	ArchivePostType   string
+	IsCategory        bool
 	IsTag       bool
 	IsAuthor    bool
 	IsDate      bool
@@ -376,6 +381,9 @@ func (r *Repo) Execute(ctx context.Context, args QueryArgs, h *hooks.Registry, i
 		IsMainQuery: isMain,
 		QueryVars:   buildQueryVarsMap(args),
 	}
+	// Canonical WordPress WP_Query order: parse/classify query flags BEFORE firing parse_query and pre_get_posts
+	// so plugins checking $q->is_post_type_archive() / $q->is_archive() / $q->is_page() see accurate flags.
+	q.classifyFlags()
 
 	if h != nil {
 		if err := h.DoAction(ctx, "parse_query", q); err != nil {
@@ -810,8 +818,15 @@ func buildQueryVarsMap(args QueryArgs) map[string]any {
 	if args.Day > 0 {
 		m["day"] = args.Day
 	}
-	if args.Paged > 0 {
+	if args.Paged > 1 {
 		m["paged"] = args.Paged
+	} else {
+		m["paged"] = 0
+	}
+	if args.PostsPerPage > 0 {
+		m["posts_per_page"] = args.PostsPerPage
+	} else {
+		m["posts_per_page"] = 10
 	}
 	if args.Feed != "" {
 		m["feed"] = args.Feed
@@ -852,6 +867,12 @@ func (q *WPQuery) classifyFlags() {
 	case q.Args.Year > 0:
 		q.IsDate = true
 		q.IsArchive = true
+	case len(q.Args.PostType) == 1 && q.Args.PostType[0] != "" && q.Args.PostType[0] != "post" && q.Args.PostType[0] != "page" && q.Args.PostType[0] != "any":
+		q.IsArchive = true
+		q.IsPostTypeArchive = true
+		q.ArchivePostType = q.Args.PostType[0]
+		q.IsHome = false
+		q.IsFrontPage = false
 	default:
 		q.IsHome = true
 		q.IsFrontPage = true

@@ -46,6 +46,11 @@ func (w *prefixedWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type activeReqEntry struct {
+	rc   *lifecycle.RequestContext
+	refs int
+}
+
 // SandboxManager orchestrates a pool of warm, ready-to-run per-plugin and per-theme SliceVM sandboxes,
 // each backed by its own .cas archive, saved TS source, and least-privilege OCap policy.
 type SandboxManager struct {
@@ -57,7 +62,8 @@ type SandboxManager struct {
 	hostSrv    *http.Server
 
 	routingVer       atomic.Uint64
-	activeReqs       sync.Map // req_id -> *lifecycle.RequestContext for cross-sandbox correlation
+	activeReqMu      sync.Mutex
+	activeReqs       map[string]*activeReqEntry // req_id -> ref-counted RequestContext (safe under parallel hook goroutines)
 	mu               sync.RWMutex
 	instances        map[string]*SliceInstance // key: "plugin:<slug>" or "theme:<slug>" (primary replica)
 	pools            map[string]*SandboxPool   // key: "plugin:<slug>" or "theme:<slug>" (1..N replica pool)
@@ -91,7 +97,7 @@ func shouldRegisterEngineHook(tag string) bool {
 		return true
 	}
 	switch tag {
-	case "init", "wp_loaded", "template_redirect", "template_include", "shutdown",
+	case "init", "wp_loaded", "pre_get_posts", "template_redirect", "template_include", "shutdown",
 		"wp_head", "wp_footer", "wp_body_open", "wp_enqueue_scripts",
 		"the_content", "the_title", "document_title_parts", "pre_get_document_title",
 		"document_title_separator", "wp_robots", "body_class", "post_class",
@@ -142,6 +148,7 @@ func StartSandboxManager(ctx context.Context, eng *lifecycle.Engine, bundleDir, 
 		bundleDir:      bundleDir,
 		sliceBin:       sliceBin,
 		auditSec:       auditSecrets,
+		activeReqs:     make(map[string]*activeReqEntry),
 		instances:      make(map[string]*SliceInstance),
 		pools:          make(map[string]*SandboxPool),
 		byToken:        make(map[string]*SliceInstance),
@@ -191,53 +198,69 @@ func StartSandboxManager(ctx context.Context, eng *lifecycle.Engine, bundleDir, 
 		}
 	}
 
-	var wg sync.WaitGroup
+	// Canonical WordPress boot order: warm the active theme sandbox FIRST (~250ms) so theme features
+	// registered via add_theme_support() (e.g. 'woocommerce', 'post-thumbnails', 'title-tag') are
+	// already recorded in Go Core before plugin sandboxes boot and query current_theme_supports().
+	var themeStarts, pluginStarts []*ModuleManifest
+	for _, m := range toStart {
+		if m.Kind == "theme" {
+			themeStarts = append(themeStarts, m)
+		} else {
+			pluginStarts = append(pluginStarts, m)
+		}
+	}
+
 	var startMu sync.Mutex
 	var firstErr error
-	for _, m := range toStart {
-		manifest := m
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			rcfg := ResolveReplicaConfig(manifest)
-			inst, err := mgr.spawnAndBoot(ctx, manifest)
-			if err != nil {
+	bootGroup := func(list []*ModuleManifest) {
+		var wg sync.WaitGroup
+		for _, m := range list {
+			manifest := m
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rcfg := ResolveReplicaConfig(manifest)
+				inst, err := mgr.spawnAndBoot(ctx, manifest)
+				if err != nil {
+					startMu.Lock()
+					log.Printf("[gopress:sandbox] WARNING: module %s:%s failed to boot: %v", manifest.Kind, manifest.Slug, err)
+					if firstErr == nil {
+						firstErr = err
+					}
+					startMu.Unlock()
+					return
+				}
+				pool := mgr.createPool(manifest, rcfg, inst)
+				// Pre-warm any configured static replicas (e.g. GOPRESS_SANDBOX_REPLICAS="woocommerce=2") in parallel
+				if rcfg.MinReplicas > 1 {
+					var repWG sync.WaitGroup
+					for r := 1; r < rcfg.MinReplicas; r++ {
+						repWG.Add(1)
+						go func() {
+							defer repWG.Done()
+							if rep, rErr := mgr.spawnAndBoot(ctx, manifest); rErr == nil {
+								pool.AddReplica(rep)
+							} else {
+								log.Printf("[gopress:pool] WARNING: replica spawn for %s:%s failed: %v", manifest.Kind, manifest.Slug, rErr)
+							}
+						}()
+					}
+					repWG.Wait()
+				}
 				startMu.Lock()
-				log.Printf("[gopress:sandbox] WARNING: module %s:%s failed to boot: %v", manifest.Kind, manifest.Slug, err)
-				if firstErr == nil {
-					firstErr = err
-				}
+				mgr.registerInstancePool(inst, pool)
+				reps, maxReps := pool.Counts()
+				log.Printf("[gopress:sandbox] WARM %s:%s ready in %dms (replicas=%d/%d, cas=%dKB, fns=%d, shortcodes=%v, fuel=%dM, mem=%dMB)",
+					manifest.Kind, manifest.Slug, inst.bootMs, reps, maxReps, manifest.CASBytes/1024,
+					len(inst.bootManifest.ExportedFunctions), inst.bootManifest.Shortcodes,
+					manifest.OCap.FuelLimit/1_000_000, manifest.OCap.MemoryMB)
 				startMu.Unlock()
-				return
-			}
-			pool := mgr.createPool(manifest, rcfg, inst)
-			// Pre-warm any configured static replicas (e.g. GOPRESS_SANDBOX_REPLICAS="woocommerce=2") in parallel
-			if rcfg.MinReplicas > 1 {
-				var repWG sync.WaitGroup
-				for r := 1; r < rcfg.MinReplicas; r++ {
-					repWG.Add(1)
-					go func() {
-						defer repWG.Done()
-						if rep, rErr := mgr.spawnAndBoot(ctx, manifest); rErr == nil {
-							pool.AddReplica(rep)
-						} else {
-							log.Printf("[gopress:pool] WARNING: replica spawn for %s:%s failed: %v", manifest.Kind, manifest.Slug, rErr)
-						}
-					}()
-				}
-				repWG.Wait()
-			}
-			startMu.Lock()
-			mgr.registerInstancePool(inst, pool)
-			reps, maxReps := pool.Counts()
-			log.Printf("[gopress:sandbox] WARM %s:%s ready in %dms (replicas=%d/%d, cas=%dKB, fns=%d, shortcodes=%v, fuel=%dM, mem=%dMB)",
-				manifest.Kind, manifest.Slug, inst.bootMs, reps, maxReps, manifest.CASBytes/1024,
-				len(inst.bootManifest.ExportedFunctions), inst.bootManifest.Shortcodes,
-				manifest.OCap.FuelLimit/1_000_000, manifest.OCap.MemoryMB)
-			startMu.Unlock()
-		}()
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
+	bootGroup(themeStarts)
+	bootGroup(pluginStarts)
 
 	if len(mgr.instances) == 0 && firstErr != nil {
 		_ = mgr.Close()
@@ -324,6 +347,9 @@ func (m *SandboxManager) spawnAndBoot(ctx context.Context, man *ModuleManifest) 
 		buf:    &stderrBuf,
 		mu:     &stderrMu,
 	}
+	if os.Getenv("GOPRESS_SLICE_STDOUT") == "1" {
+		inst.cmd.Stdout = inst.cmd.Stderr
+	}
 	if err := inst.cmd.Start(); err != nil {
 		m.unmapToken(token)
 		inst.close()
@@ -339,12 +365,13 @@ func (m *SandboxManager) spawnAndBoot(ctx context.Context, man *ModuleManifest) 
 			Error    string       `json:"error"`
 		}
 		err := inst.callDirect(ctx, map[string]any{
-			"op":          "boot",
-			"rpc_url":     m.hostRPCURL,
-			"site_url":    m.engine.Cfg.SiteURL,
-			"home_url":    m.engine.Cfg.HomeURL,
-			"options":     m.engine.Options.Snapshot(),
-			"options_ver": m.engine.Options.Version(),
+			"op":             "boot",
+			"rpc_url":        m.hostRPCURL,
+			"site_url":       m.engine.Cfg.SiteURL,
+			"home_url":       m.engine.Cfg.HomeURL,
+			"options":        m.engine.Options.Snapshot(),
+			"options_ver":    m.engine.Options.Version(),
+			"theme_supports": m.engine.ThemeSupports(),
 		}, &out)
 		if err == nil && out.OK {
 			inst.mu.Lock()

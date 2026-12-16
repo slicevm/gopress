@@ -102,6 +102,7 @@ type Engine struct {
 	recentTraces       []RequestTrace
 	adminHandler       http.Handler
 	registeredSettings map[string]map[string]bool // option_group -> set(option_name)
+	themeSupports      map[string]bool            // cross-sandbox add_theme_support() registry
 }
 
 // NewEngine initializes all WordPress Core subsystems and runs the boot-time lifecycle sequence.
@@ -407,6 +408,34 @@ func (e *Engine) InFlightRequests() int32 {
 	return e.inFlightReqs.Load()
 }
 
+// AddThemeSupport records a feature registered via add_theme_support() so isolated plugin sandboxes
+// can accurately query current_theme_supports() (e.g. 'woocommerce', 'post-thumbnails').
+func (e *Engine) AddThemeSupport(feature string) {
+	if feature == "" {
+		return
+	}
+	e.mu.Lock()
+	if e.themeSupports == nil {
+		e.themeSupports = make(map[string]bool)
+	}
+	e.themeSupports[feature] = true
+	e.mu.Unlock()
+}
+
+// ThemeSupports returns all features registered by the active theme via add_theme_support().
+func (e *Engine) ThemeSupports() []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if len(e.themeSupports) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(e.themeSupports))
+	for k := range e.themeSupports {
+		out = append(out, k)
+	}
+	return out
+}
+
 // ServeHTTP executes the full WordPress request lifecycle for every incoming HTTP request.
 func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
@@ -430,8 +459,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqHooks.EnableTrace(true)
 	reqAssets := assets.NewQueue()
 	siteBase := strings.TrimRight(e.Cfg.SiteURL, "/")
-	reqAssets.RegisterScript("jquery-core", siteBase+"/wp-includes/js/jquery/jquery.min.js", nil, "3.7.1", false)
-	reqAssets.RegisterScript("jquery", "", []string{"jquery-core"}, "3.7.1", false)
+	reqAssets.RegisterDefaultWordPressAssets(siteBase)
 
 	var qTraces []db.QueryTrace
 	var qMu sync.Mutex
@@ -497,11 +525,14 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rc.IsAjax = true
 	}
 
-	// Stage 2: Request Init hooks (canonical WordPress order on front, feed, rest, and ajax requests)
-	// Fast-path native Go Admin SPA endpoints (/wp-json/gopress/v1/*) and /wp-admin/* screens
-	// (plugin admin screens run their own full WP_ADMIN lifecycle inside the owning sandbox).
-	skipFrontLifecycle := (match.Kind == "rest" && strings.HasPrefix(match.RestRoute, "/gopress/v1/")) || match.Kind == "admin"
-	if !skipFrontLifecycle && (match.Kind == "front" || match.Kind == "feed" || match.Kind == "rest" || match.Kind == "ajax") {
+	// Stage 2: Request Init hooks (canonical WordPress order on front and feed requests).
+	// Fast-path REST (/wp-json/*), AJAX (/wp-admin/admin-ajax.php), and /wp-admin/* screens:
+	// REST and AJAX handlers initialize ONLY their owning plugin sandbox on demand (eliminating
+	// cross-plugin lock contention under parallel editor/SPA requests), while admin screens run
+	// their own full WP_ADMIN lifecycle inside the owning sandbox.
+	skipFrontLifecycle := match.Kind == "rest" || match.Kind == "ajax" || match.Kind == "admin"
+	if !skipFrontLifecycle && (match.Kind == "front" || match.Kind == "feed") {
+		rc.RecordAction("init")
 		_ = reqHooks.DoAction(ctx, "init")
 		if redir := rc.Redirect(); redir != nil {
 			rc.FlushHeaders(w)
@@ -530,9 +561,13 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !skipFrontLifecycle {
+		rc.RecordAction("widgets_init")
 		_ = reqHooks.DoAction(ctx, "widgets_init")
+		rc.RecordAction("wp_loaded")
 		_ = reqHooks.DoAction(ctx, "wp_loaded")
+		rc.RecordAction("parse_request")
 		_ = reqHooks.DoAction(ctx, "parse_request", &match)
+		rc.RecordAction("send_headers")
 		_ = reqHooks.DoAction(ctx, "send_headers")
 	}
 
@@ -541,6 +576,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch match.Kind {
 	case "rest":
+		rc.RecordAction("rest_api_init")
 		_ = reqHooks.DoAction(ctx, "rest_api_init", e.REST)
 		rc.FlushHeaders(statusCapture)
 		e.REST.ServeREST(ctx, match.RestRoute, statusCapture, r, curUser)
@@ -572,9 +608,11 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		rc.SetQuery(wpq)
+		rc.RecordAction("wp")
 		_ = reqHooks.DoAction(ctx, "wp", wpq)
 
 		// Stage 4: Template Resolution (template_redirect -> template_include)
+		rc.RecordAction("template_redirect")
 		_ = reqHooks.DoAction(ctx, "template_redirect")
 		if redir := rc.Redirect(); redir != nil {
 			rc.FlushHeaders(statusCapture)
@@ -607,6 +645,19 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if filteredTpl, err := reqHooks.ApplyFilters(ctx, "template_include", resolved.AbsPath); err == nil {
 			if s, ok := filteredTpl.(string); ok && s != "" && s != resolved.AbsPath {
 				resolved.AbsPath = s
+				norm := strings.ReplaceAll(s, `\`, "/")
+				if idx := strings.Index(norm, "plugins/"); idx >= 0 {
+					resolved.RelPath = norm[idx:]
+					resolved.Kind = "php"
+					resolvedTplName = resolved.RelPath
+				} else if idx := strings.Index(norm, "themes/"); idx >= 0 {
+					parts := strings.SplitN(norm[idx+len("themes/"):], "/", 2)
+					if len(parts) == 2 {
+						resolved.RelPath = parts[1]
+						resolved.Kind = "php"
+						resolvedTplName = resolved.RelPath
+					}
+				}
 			}
 		}
 
@@ -614,7 +665,39 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// WordPress Core template-canvas.php order: for FSE block themes, blocks/shortcodes render FIRST
 		// so block-enqueued styles precede theme wp_enqueue_scripts (preserving theme CSS cascade priority).
 		if resolved.Kind == "php" {
+			rc.RecordAction("wp_enqueue_scripts")
 			_ = reqHooks.DoAction(ctx, "wp_enqueue_scripts", reqAssets)
+			// Pre-evaluate external `the_content` filters (e.g. page builders) directly from Go on singular
+			// views so theme templates avoid nested synchronous RPC timeouts and late-enqueued assets
+			// (inline configs, widget CSS) are already queued before wp_head()/wp_footer() print.
+			if wpq.IsSingular && len(wpq.Posts) == 1 && reqHooks.HasExternalFilter("the_content") {
+				if filtered, err := reqHooks.ApplyFilters(ctx, "the_content", wpq.Posts[0].PostContent); err == nil {
+					if s, ok := filtered.(string); ok {
+						rc.SetPreRenderedContent(wpq.Posts[0].ID, s)
+					}
+				}
+			}
+			// When rendering a plugin-owned template via template_include (e.g. WooCommerce archive-product.php),
+			// pre-collect plugin body_class filters before entering the plugin sandbox so delegated theme
+			// headers (get_header()) still receive plugin body classes without re-entrant deadlocks.
+			if strings.HasPrefix(resolved.RelPath, "plugins/") && reqHooks.HasExternalFilter("body_class") {
+				if bc, err := reqHooks.ApplyFilters(ctx, "body_class", []any{}); err == nil {
+					var clsList []string
+					switch v := bc.(type) {
+					case []any:
+						for _, item := range v {
+							if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
+								clsList = append(clsList, s)
+							}
+						}
+					case []string:
+						clsList = v
+					}
+					if len(clsList) > 0 {
+						rc.SetExtraBodyClasses(clsList)
+					}
+				}
+			}
 		}
 		htmlOut, err := e.renderFrontend(ctx, r, wpq, resolved, reqHooks, reqAssets, curUser)
 		if err != nil {
@@ -676,6 +759,38 @@ func (e *Engine) executeMainQuery(ctx context.Context, args query.QueryArgs, h *
 		}
 	}
 
+	// WordPress Core WP_Rewrite priority: a public Custom Post Type with an explicit has_archive
+	// slug (e.g. WooCommerce `product` with has_archive = 'shop') takes precedence over a generic post/page slug
+	// regardless of whether the router matched PageName or Name (e.g. after flush_rewrite_rules).
+	singleSlug := args.PageName
+	if singleSlug == "" {
+		singleSlug = args.Name
+	}
+	if singleSlug != "" && !strings.Contains(singleSlug, "/") && len(args.PostType) == 0 {
+		cleanSlug := strings.Trim(singleSlug, "/")
+		for _, pt := range e.Repo.PostTypes() {
+			if !pt.Public || pt.Name == "post" || pt.Name == "page" || pt.Name == "attachment" {
+				continue
+			}
+			if pt.HasArchive != "" && strings.Trim(pt.HasArchive, "/") == cleanSlug {
+				archArgs := args
+				archArgs.PageName = ""
+				archArgs.Name = ""
+				archArgs.PostType = []string{pt.Name}
+				if archQ, err2 := e.Repo.Execute(ctx, archArgs, h, true); err2 == nil {
+					archQ.IsArchive = true
+					archQ.IsPostTypeArchive = true
+					archQ.ArchivePostType = pt.Name
+					archQ.IsPage = false
+					archQ.IsSingular = false
+					archQ.IsHome = false
+					archQ.Is404 = false
+					return archQ, nil
+				}
+			}
+		}
+	}
+
 	wpq, err := e.Repo.Execute(ctx, args, h, true)
 	if err != nil {
 		return nil, err
@@ -702,6 +817,8 @@ func (e *Engine) executeMainQuery(ctx context.Context, args query.QueryArgs, h *
 					archArgs.PostType = []string{pt.Name}
 					if archQ, err2 := e.Repo.Execute(ctx, archArgs, h, true); err2 == nil {
 						archQ.IsArchive = true
+						archQ.IsPostTypeArchive = true
+						archQ.ArchivePostType = pt.Name
 						archQ.IsHome = false
 						archQ.Is404 = false
 						return archQ, nil

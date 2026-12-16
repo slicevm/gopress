@@ -2,14 +2,19 @@ package migration_e2e_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gopress/gopress/internal/admin"
 	"github.com/gopress/gopress/internal/config"
 	"github.com/gopress/gopress/internal/db"
 	"github.com/gopress/gopress/internal/lifecycle"
@@ -107,6 +112,7 @@ func TestCommerceGitHubSiteEndToEndMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lifecycle.NewEngine: %v", err)
 	}
+	eng.SetAdminHandler(admin.NewHandler(eng))
 
 	mgr, err := gpruntime.StartSandboxManager(ctx, eng, paths.BundlesDir, "", cfg.SecretList())
 	if err != nil {
@@ -175,7 +181,8 @@ func TestCommerceGitHubSiteEndToEndMigration(t *testing.T) {
 	eng.ServeHTTP(addRec, httptest.NewRequest(http.MethodGet, "/shop/?add-to-cart=301", nil))
 	cookies := addRec.Result().Cookies()
 	if len(cookies) == 0 {
-		t.Fatalf("GET /shop/?add-to-cart=301 did not set WooCommerce session/cart cookies")
+		t.Fatalf("GET /shop/?add-to-cart=301 did not set WooCommerce session/cart cookies (status=%d headers=%v bodyLen=%d hasAdded=%v)",
+			addRec.Code, addRec.Header(), addRec.Body.Len(), strings.Contains(addRec.Body.String(), "has been added to your cart"))
 	}
 	coReq := httptest.NewRequest(http.MethodGet, "/checkout/", nil)
 	for _, c := range cookies {
@@ -187,9 +194,109 @@ func TestCommerceGitHubSiteEndToEndMigration(t *testing.T) {
 	if coRec.Code != http.StatusOK {
 		t.Fatalf("GET /checkout/ with cart cookie expected 200, got %d", coRec.Code)
 	}
-	for _, want := range []string{"SliceVM Edge Dev Kit", "payment_method_stripe", "payment_method_cod", "payment_method_bacs", "place_order"} {
+	for _, want := range []string{"SliceVM Edge Dev Kit", "payment_method_stripe", "Credit / Debit Card", "cards.svg", "payment_method_cod", "payment_method_bacs", "place_order"} {
 		if !strings.Contains(coBody, want) {
 			t.Errorf("GET /checkout/ missing %q (len=%d)", want, len(coBody))
 		}
+	}
+
+	// 8. Verify all 3 closed frontend gaps: Elementor inline star SVGs on / & /services/, and WooCommerce archive-product.php on /shop/
+	for _, svgRoute := range []string{"/", "/services/"} {
+		rec := httptest.NewRecorder()
+		eng.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, svgRoute, nil))
+		if !strings.Contains(rec.Body.String(), "e-font-icon-svg e-fas-star") {
+			t.Errorf("GET %s missing inline Elementor star SVG (e-font-icon-svg e-fas-star)", svgRoute)
+		}
+	}
+	shopRec := httptest.NewRecorder()
+	eng.ServeHTTP(shopRec, httptest.NewRequest(http.MethodGet, "/shop/", nil))
+	shopBody := shopRec.Body.String()
+	for _, want := range []string{"woocommerce-page", "Showing all 3 results", "woocommerce-ordering", "SliceVM Edge Dev Kit", "Zero-Trust Audit Pack", "Studio Design System Kit"} {
+		if !strings.Contains(shopBody, want) {
+			t.Errorf("GET /shop/ missing %q (len=%d)", want, len(shopBody))
+		}
+	}
+
+	// 9. Verify Elementor Admin Settings + Elementor Site Builder + Heartbeat + elementor_ajax + Elementor REST API
+	adminUser, err := eng.Auth.GetUserByLogin(ctx, "admin")
+	if err != nil || adminUser == nil {
+		t.Fatalf("load admin user: %v", err)
+	}
+	authCookie := &http.Cookie{
+		Name:  eng.Auth.LoggedInCookieName(),
+		Value: eng.Auth.GenerateAuthCookie(adminUser, time.Now().Add(time.Hour).Unix(), "e2e_sess", "logged_in"),
+		Path:  "/",
+	}
+	// 9a. Elementor Settings screen renders cleanly (with localized scripts) on repeat requests
+	for attempt := 1; attempt <= 2; attempt++ {
+		req := httptest.NewRequest(http.MethodGet, "/wp-admin/admin.php?page=elementor-settings&embedded=1", nil)
+		req.AddCookie(authCookie)
+		rec := httptest.NewRecorder()
+		eng.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "elementor-settings") {
+			t.Fatalf("Elementor Settings attempt %d failed: status=%d len=%d", attempt, rec.Code, rec.Body.Len())
+		}
+	}
+
+	// 9b. Elementor Site Builder shell (admin_action_elementor) + wplink/autocomplete + no legacy responsive-bar
+	builderReq := httptest.NewRequest(http.MethodGet, "/wp-admin/post.php?post=100&action=elementor", nil)
+	builderReq.AddCookie(authCookie)
+	builderRec := httptest.NewRecorder()
+	eng.ServeHTTP(builderRec, builderReq)
+	builderBody := builderRec.Body.String()
+	if builderRec.Code != http.StatusOK || !strings.Contains(builderBody, "elementorCommonConfig") || !strings.Contains(builderBody, "autocomplete.min.js") {
+		t.Fatalf("Elementor Builder shell failed: status=%d len=%d", builderRec.Code, len(builderBody))
+	}
+	if strings.Contains(builderBody, "responsive-bar.min.js") {
+		t.Errorf("Elementor Builder failed to dequeue legacy responsive-bar.min.js")
+	}
+
+	// 9c. WordPress Heartbeat with nested post-lock payload returns fresh elementorNonce
+	hbForm := url.Values{
+		"action":                            {"heartbeat"},
+		"screen_id":                         {"post"},
+		"data[elementor_post_lock][post_ID]": {"100"},
+	}
+	hbReq := httptest.NewRequest(http.MethodPost, "/wp-admin/admin-ajax.php", strings.NewReader(hbForm.Encode()))
+	hbReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	hbReq.AddCookie(authCookie)
+	hbRec := httptest.NewRecorder()
+	eng.ServeHTTP(hbRec, hbReq)
+	var hbResp map[string]any
+	if hbRec.Code != http.StatusOK || json.Unmarshal(hbRec.Body.Bytes(), &hbResp) != nil || fmt.Sprint(hbResp["elementorNonce"]) == "" {
+		t.Fatalf("Heartbeat expected HTTP 200 with elementorNonce, got status=%d body=%s", hbRec.Code, hbRec.Body.String())
+	}
+
+	// 9d. Elementor AJAX (`get_widgets_config`) with Heartbeat nonce returns HTTP 200 success=true
+	ajaxForm := url.Values{
+		"action":         {"elementor_ajax"},
+		"editor_post_id": {"100"},
+		"_nonce":         {fmt.Sprint(hbResp["elementorNonce"])},
+		"actions":        {`{"get_widgets_config":{"action":"get_widgets_config","data":{"exclude":[]}}}`},
+	}
+	ajaxReq := httptest.NewRequest(http.MethodPost, "/wp-admin/admin-ajax.php", strings.NewReader(ajaxForm.Encode()))
+	ajaxReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	ajaxReq.AddCookie(authCookie)
+	ajaxRec := httptest.NewRecorder()
+	eng.ServeHTTP(ajaxRec, ajaxReq)
+	var ajaxResp map[string]any
+	if ajaxRec.Code != http.StatusOK || json.Unmarshal(ajaxRec.Body.Bytes(), &ajaxResp) != nil || ajaxResp["success"] != true {
+		t.Fatalf("elementor_ajax expected HTTP 200 success=true, got status=%d snip=%s", ajaxRec.Code, ajaxRec.Body.String()[:min(300, ajaxRec.Body.Len())])
+	}
+
+	// 9e. Elementor REST API returns clean unwrapped JSON (no __isPhpArray)
+	restNonceRe := regexp.MustCompile(`createNonceMiddleware\(\s*"([^"]+)"`)
+	m := restNonceRe.FindStringSubmatch(builderBody)
+	restNonce := ""
+	if len(m) == 2 {
+		restNonce = m[1]
+	}
+	restReq := httptest.NewRequest(http.MethodGet, "/wp-json/elementor/v1/site-navigation/recent-posts", nil)
+	restReq.Header.Set("X-WP-Nonce", restNonce)
+	restReq.AddCookie(authCookie)
+	restRec := httptest.NewRecorder()
+	eng.ServeHTTP(restRec, restReq)
+	if restRec.Code != http.StatusOK || strings.Contains(restRec.Body.String(), "__isPhpArray") || !strings.Contains(restRec.Body.String(), `"edit_url"`) {
+		t.Fatalf("Elementor REST recent-posts failed: status=%d body=%s", restRec.Code, restRec.Body.String())
 	}
 }

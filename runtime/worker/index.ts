@@ -209,9 +209,11 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       }
     }
     scanReachableIntoSnap(snap, roots, seenObj, seenArr, targetCtx);
-    PhpArray._dirtyList.length = 0;
-    dirtyPropObjs.clear();
-    newPropObjs.clear();
+    if (targetCtx === ctx) {
+      PhpArray._dirtyList.length = 0;
+      dirtyPropObjs.clear();
+      newPropObjs.clear();
+    }
     return snap;
   }
 
@@ -244,18 +246,25 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       const ref = targetCtx.globals.get(gName);
       if (ref && ref.value !== val) ref.value = val;
     }
-    // 2. True O(mutated) restore of dirty PhpArrays via global dirty list!
-    const dirtyArrs = PhpArray._dirtyList;
-    for (let i = 0; i < dirtyArrs.length; i++) {
-      const arr = dirtyArrs[i];
-      const saved = snap.trackedArraysMap.get(arr);
-      if (saved) {
+    // 2. Restore PhpArrays: for main ctx use O(mutated) dirty list; for isolated adminEnv
+    // always restore all snapshotted arrays directly (frontend requests clear the global dirty list).
+    if (targetCtx === ctx) {
+      const dirtyArrs = PhpArray._dirtyList;
+      for (let i = 0; i < dirtyArrs.length; i++) {
+        const arr = dirtyArrs[i];
+        const saved = snap.trackedArraysMap.get(arr);
+        if (saved) {
+          arr.restoreRaw(saved[0], saved[1]);
+        } else {
+          arr._dirty = false;
+        }
+      }
+      dirtyArrs.length = 0;
+    } else {
+      for (const [arr, saved] of snap.trackedArraysMap.entries()) {
         arr.restoreRaw(saved[0], saved[1]);
-      } else {
-        arr._dirty = false;
       }
     }
-    dirtyArrs.length = 0;
     // 3. Restore mutated JS arrays only if length or element changed
     for (let i = 0; i < snap.trackedJsArrays.length; i++) {
       const [arr, copy] = snap.trackedJsArrays[i];
@@ -270,11 +279,37 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         for (let j = 0; j < copy.length; j++) arr[j] = copy[j];
       }
     }
-    // 4. Delete dynamically added properties ONLY on objects that gained new props during the request!
-    if (newPropObjs.size > 0) {
-      for (const obj of newPropObjs) {
-        const origKeys = snap.objKeyMap.get(obj);
-        if (!origKeys) continue;
+    // 4. Delete dynamically added properties & 5. Restore mutated instance properties
+    if (targetCtx === ctx) {
+      if (newPropObjs.size > 0) {
+        for (const obj of newPropObjs) {
+          const origKeys = snap.objKeyMap.get(obj);
+          if (!origKeys) continue;
+          const curKeys = Object.keys(obj);
+          for (let j = 0; j < curKeys.length; j++) {
+            const k = curKeys[j];
+            if (!origKeys.has(k)) {
+              try { delete obj[k]; } catch {}
+            }
+          }
+        }
+        newPropObjs.clear();
+      }
+      if (dirtyPropObjs.size > 0) {
+        for (const obj of dirtyPropObjs) {
+          const props = snap.objPropMap.get(obj);
+          if (!props) continue;
+          for (let j = 0; j < props.length; j++) {
+            const [k, val] = props[j];
+            if (obj[k] !== val) obj[k] = val;
+          }
+        }
+        dirtyPropObjs.clear();
+      }
+    } else {
+      // Isolated adminEnv: deterministically restore every snapshotted object so interleaved
+      // frontend requests clearing the shared dirtyPropObjs/newPropObjs sets never leak stale admin state.
+      for (const [obj, origKeys] of snap.objKeyMap.entries()) {
         const curKeys = Object.keys(obj);
         for (let j = 0; j < curKeys.length; j++) {
           const k = curKeys[j];
@@ -283,19 +318,12 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           }
         }
       }
-      newPropObjs.clear();
-    }
-    // 5. Restore mutated instance properties ONLY on dirty tracked objects + class static props!
-    if (dirtyPropObjs.size > 0) {
-      for (const obj of dirtyPropObjs) {
-        const props = snap.objPropMap.get(obj);
-        if (!props) continue;
+      for (const [obj, props] of snap.objPropMap.entries()) {
         for (let j = 0; j < props.length; j++) {
           const [k, val] = props[j];
           if (obj[k] !== val) obj[k] = val;
         }
       }
-      dirtyPropObjs.clear();
     }
     for (let i = 0; i < snap.staticProps.length; i++) {
       const [cls, k, val] = snap.staticProps[i];
@@ -349,6 +377,11 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   }
 
   function syncRemoteBridges(payload: any) {
+    if (Array.isArray(payload.theme_supports)) {
+      for (const feat of payload.theme_supports) {
+        if (typeof feat === "string" && feat) bridge.themeSupports.set(feat, true);
+      }
+    }
     if (Array.isArray(payload.remote_hooks)) {
       bridge.remoteHookTags.clear();
       for (const tag of payload.remote_hooks) {
@@ -439,6 +472,11 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     }
     bridge.seedOptions(bootOpts ?? {});
     if (bootOptsVer > 0) lastOptionsVer = bootOptsVer;
+    if (Array.isArray(payload.theme_supports)) {
+      for (const feat of payload.theme_supports) {
+        if (typeof feat === "string" && feat) bridge.themeSupports.set(feat, true);
+      }
+    }
 
     // 1. Load active plugins in WordPress canonical order
     for (const p of bundle.pluginEntries) {
@@ -557,6 +595,66 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
 
   let lastReqId = "";
   const reqFiredActions = new Set<string>();
+  const localDidActions = new Set<string>();
+
+  const deepToPlain = (val: any, depth = 0): any => {
+    if (depth > 24 || val === null || val === undefined || typeof val !== "object") return val;
+    if (val instanceof PhpArray || (val.__isPhpArray && typeof val.toPlain === "function")) {
+      return deepToPlain(val.toPlain(), depth + 1);
+    }
+    if (Array.isArray(val)) return val.map((item) => deepToPlain(item, depth + 1));
+    if (typeof val.get_data === "function") return deepToPlain(val.get_data(), depth + 1);
+    if (typeof val.jsonSerialize === "function") return deepToPlain(val.jsonSerialize(), depth + 1);
+    if (typeof val.__m_jsonSerialize === "function") return deepToPlain(val.__m_jsonSerialize(), depth + 1);
+    const outObj: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (k.startsWith("__php_") || k.startsWith("__gp_") || k.startsWith("__m_") || typeof v === "function") continue;
+      outObj[k] = deepToPlain(v, depth + 1);
+    }
+    return outObj;
+  };
+
+  const toPhpDeep = (val: any, depth = 0): any => {
+    if (depth > 24 || val === null || val === undefined || typeof val !== "object") return val;
+    if (val instanceof PhpArray) return val;
+    if (Array.isArray(val)) {
+      const arr = new PhpArray();
+      for (const item of val) arr.push(toPhpDeep(item, depth + 1));
+      return arr;
+    }
+    const proto = Object.getPrototypeOf(val);
+    if (proto === Object.prototype || proto === null) {
+      const arr = new PhpArray();
+      for (const [k, v] of Object.entries(val)) {
+        arr.set(k, toPhpDeep(v, depth + 1));
+      }
+      return arr;
+    }
+    return val;
+  };
+
+  function ensureFrontHooksReplayed(currentTag: string, payload: any) {
+    const da = payload.did_actions;
+    if (!da || typeof da !== "object") return;
+    if (currentTag !== "init" && Number(da.init) > 0 && !localDidActions.has("init")) {
+      localDidActions.add("init");
+      try { ctx.callFn("do_action", ["init"]); } catch {}
+    }
+    if (currentTag !== "init" && currentTag !== "wp_loaded" && Number(da.wp_loaded) > 0 && !localDidActions.has("wp_loaded")) {
+      localDidActions.add("wp_loaded");
+      try { ctx.callFn("do_action", ["wp_loaded"]); } catch {}
+    }
+    if (
+      currentTag !== "init" &&
+      currentTag !== "wp_loaded" &&
+      currentTag !== "template_redirect" &&
+      Number(da.template_redirect) > 0 &&
+      !localDidActions.has("template_redirect")
+    ) {
+      localDidActions.add("template_redirect");
+      try { ctx.callFn("do_action", ["template_redirect"]); } catch {}
+    }
+  }
 
   function resetPerRequest(payload: any) {
     ensureBooted(payload);
@@ -573,6 +671,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       }
       lastReqId = incomingReqId;
       reqFiredActions.clear();
+      localDidActions.clear();
     }
     heapDirty = true;
     syncRemoteBridges(payload);
@@ -591,6 +690,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       bridge.localizedScripts = [];
       bridge.inlineStyles.clear();
       bridge.inlineScripts.clear();
+      bridge.printedStyles.clear();
+      bridge.printedScripts.clear();
       bridge.adminMenus = [];
     }
     if (payload.rpc_url) bridge.cfg.rpcUrl = payload.rpc_url;
@@ -621,6 +722,19 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (incomingRoutingVer > 0 && (Array.isArray(payload.remote_hooks) || Array.isArray(payload.remote_shortcodes))) {
       lastRoutingVer = incomingRoutingVer;
     }
+    if (Array.isArray(payload.theme_supports)) {
+      for (const feat of payload.theme_supports) {
+        if (typeof feat === "string" && feat) bridge.themeSupports.set(feat, true);
+      }
+    }
+    if (payload.did_actions && typeof payload.did_actions === "object") {
+      for (const [tag, cnt] of Object.entries(payload.did_actions)) {
+        const n = Number(cnt);
+        if (tag && n > (bridge.didActionCounts.get(tag) ?? 0)) {
+          bridge.didActionCounts.set(tag, n);
+        }
+      }
+    }
 
     state.query = payload.query ?? null;
     state.posts = Array.isArray(payload.query?.Posts) ? payload.query.Posts.map((r: any) => new WP_Post(r)) : [];
@@ -632,7 +746,13 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     state.postIdx = -1;
     state.currentPost = state.posts[0] ?? null;
     state.user = payload.user ?? null;
-    state.isAdmin = Boolean(payload.is_admin);
+    state.isAdmin = Boolean(payload.is_admin || payload.is_ajax);
+    state.extraBodyClasses = Array.isArray(payload.extra_body_classes) ? payload.extra_body_classes : undefined;
+    if (state.isAdmin) {
+      ctx.constants.set("WP_ADMIN", true);
+    } else {
+      ctx.constants.delete("WP_ADMIN");
+    }
     if (payload.is_ajax) {
       ctx.constants.set("DOING_AJAX", true);
     } else {
@@ -644,7 +764,14 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       ctx.constants.delete("DOING_CRON");
     }
     ctx.setGlobal("post", state.currentPost);
-    const qObj = state.query
+    const qVarsRaw: Record<string, any> = { ...(state.query?.QueryVars ?? {}) };
+    if (state.query?.ArchivePostType && !qVarsRaw.post_type) {
+      qVarsRaw.post_type = state.query.ArchivePostType;
+    }
+    if (qVarsRaw.posts_per_page === undefined) {
+      qVarsRaw.posts_per_page = state.query?.Args?.PostsPerPage || 10;
+    }
+    const qObj: any = state.query
       ? {
           ...state.query,
           posts: PhpArray.from(state.posts),
@@ -658,21 +785,55 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           is_page: Boolean(state.query.IsPage),
           is_singular: Boolean(state.query.IsSingular || state.query.IsSingle || state.query.IsPage),
           is_archive: Boolean(state.query.IsArchive),
+          is_post_type_archive: Boolean(state.query.IsPostTypeArchive),
           is_category: Boolean(state.query.IsCategory),
           is_tag: Boolean(state.query.IsTag),
+          is_tax: Boolean(state.query.IsTax),
           is_author: Boolean(state.query.IsAuthor),
           is_date: Boolean(state.query.IsDate),
           is_search: Boolean(state.query.IsSearch),
           is_404: Boolean(state.query.Is404),
           is_feed: Boolean(state.query.IsFeed),
-          query_vars: PhpArray.from(state.query.QueryVars ?? {}),
-          queried_object: (state.query.IsSingle || state.query.IsPage || state.query.IsSingular) ? state.currentPost : null,
-          queried_object_id: (state.query.IsSingle || state.query.IsPage || state.query.IsSingular) ? (state.currentPost?.ID ?? 0) : 0,
+          query_vars: PhpArray.from(qVarsRaw),
+          queried_object: ctx.callFn("get_queried_object"),
+          queried_object_id: ctx.callFn("get_queried_object_id"),
+          __m_get_queried_object: () => ctx.callFn("get_queried_object"),
+          __m_get_queried_object_id: () => ctx.callFn("get_queried_object_id"),
+          __m_is_main_query: () => state.query?.IsMainQuery !== false,
+          __m_is_post_type_archive: (pt: any = "") => ctx.callFn("is_post_type_archive", [pt]),
+          __m_is_archive: () => Boolean(state.query?.IsArchive),
+          __m_is_single: (p: any = "") => ctx.callFn("is_single", [p]),
+          __m_is_page: (p: any = "") => ctx.callFn("is_page", [p]),
+          __m_is_singular: (pt: any = "") => ctx.callFn("is_singular", [pt]),
+          __m_is_home: () => Boolean(state.query?.IsHome),
+          __m_is_front_page: () => Boolean(state.query?.IsFrontPage || state.query?.IsHome),
+          __m_is_search: () => Boolean(state.query?.IsSearch),
+          __m_is_tax: (tx: any = "", t: any = "") => ctx.callFn("is_tax", [tx, t]),
+          __m_is_category: () => Boolean(state.query?.IsCategory),
+          __m_is_tag: () => Boolean(state.query?.IsTag),
+          __m_is_404: () => Boolean(state.query?.Is404),
+          __m_is_feed: () => Boolean(state.query?.IsFeed),
+          __m_have_posts: () => ctx.callFn("have_posts"),
+          __m_the_post: () => ctx.callFn("the_post"),
+          __m_get: (k: string, def: any = "") => {
+            const key = phpStr(k);
+            return qObj.query_vars.has(key) ? qObj.query_vars.get(key) : def;
+          },
+          __m_set: (k: string, v: any) => {
+            qObj.query_vars.set(phpStr(k), v);
+            ctx.callFn("set_query_var", [k, v]);
+          },
           get_queried_object: () => ctx.callFn("get_queried_object"),
           get_queried_object_id: () => ctx.callFn("get_queried_object_id"),
-          is_main_query: () => true,
-          get: (k: string, def: any = "") => ctx.callFn("get_query_var", [k, def]),
-          set: (k: string, v: any) => ctx.callFn("set_query_var", [k, v]),
+          is_main_query: () => state.query?.IsMainQuery !== false,
+          get: (k: string, def: any = "") => {
+            const key = phpStr(k);
+            return qObj.query_vars.has(key) ? qObj.query_vars.get(key) : def;
+          },
+          set: (k: string, v: any) => {
+            qObj.query_vars.set(phpStr(k), v);
+            ctx.callFn("set_query_var", [k, v]);
+          },
         }
       : null;
     ctx.setGlobal("wp_query", qObj);
@@ -760,13 +921,21 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       aCtx.lazyLoader = makeLazyLoader(aBridge);
       bundle.registerAll(aCtx);
 
-      // Copy already-warm options cache from frontend bridge (or incoming payload)
+      // Copy already-warm options cache & theme_supports from frontend bridge (or incoming payload)
       if (payload.options) {
         aBridge.seedOptions(payload.options);
       } else {
         const seedObj: Record<string, string> = {};
         for (const [k, v] of bridge.optionCache.entries()) seedObj[k] = v;
         aBridge.seedOptions(seedObj);
+      }
+      for (const [feat, val] of bridge.themeSupports.entries()) {
+        aBridge.themeSupports.set(feat, val);
+      }
+      if (Array.isArray(payload.theme_supports)) {
+        for (const feat of payload.theme_supports) {
+          if (typeof feat === "string" && feat) aBridge.themeSupports.set(feat, true);
+        }
       }
       aCtx.setGlobal("pagenow", "admin.php");
       aCtx.setGlobal("typenow", "");
@@ -836,6 +1005,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     env.bridge.localizedScripts = [];
     env.bridge.inlineStyles.clear();
     env.bridge.inlineScripts.clear();
+    env.bridge.printedStyles.clear();
+    env.bridge.printedScripts.clear();
     env.bridge.adminMenus = [];
     env.bridge.removedMenus.clear();
     env.bridge.removedSubmenus.clear();
@@ -843,6 +1014,14 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (payload.rpc_url) env.bridge.cfg.rpcUrl = payload.rpc_url;
     if (payload.site_url) env.bridge.cfg.siteUrl = payload.site_url;
     if (payload.home_url) env.bridge.cfg.homeUrl = payload.home_url;
+    for (const [feat, val] of bridge.themeSupports.entries()) {
+      if (!env.bridge.themeSupports.has(feat)) env.bridge.themeSupports.set(feat, val);
+    }
+    if (Array.isArray(payload.theme_supports)) {
+      for (const feat of payload.theme_supports) {
+        if (typeof feat === "string" && feat) env.bridge.themeSupports.set(feat, true);
+      }
+    }
 
     const incomingOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
     if (payload.options) {
@@ -881,6 +1060,188 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (payload.headers && typeof payload.headers === "object") {
       for (const [hk, hv] of Object.entries(payload.headers)) {
         srvMap["HTTP_" + hk.toUpperCase().replace(/-/g, "_")] = phpStr(hv);
+      }
+    }
+    env.ctx.setGlobal("_SERVER", PhpArray.from(srvMap));
+    return env;
+  }
+
+  // Lazy on-demand REST runtime context: isolates /wp-json/* REST API execution from frontend
+  // page rendering (`ctx`) so concurrent editor/SPA REST bursts (e.g. Elementor v4 / Gutenberg
+  // firing 10+ parallel REST calls while a preview iframe renders) NEVER wipe frontend `ctx` heap!
+  interface RestRuntimeEnv {
+    ctx: PhpContext;
+    bridge: HostBridge;
+    state: RequestState;
+    bootHeap: HeapSnapshot;
+    bootRestHooks: Array<{ tag: string; rec: any }>;
+    lastOptionsVer: number;
+    heapDirty: boolean;
+  }
+  let restEnv: RestRuntimeEnv | null = null;
+
+  function ensureRestEnv(payload: any): RestRuntimeEnv {
+    ensureBooted(payload);
+    if (!restEnv) {
+      const rCtx = new PhpContext();
+      const rBridge = new HostBridge({
+        rpcUrl: payload.rpc_url || bridge.cfg.rpcUrl,
+        token: expectedToken,
+        siteUrl: payload.site_url || bridge.cfg.siteUrl,
+        homeUrl: payload.home_url || bridge.cfg.homeUrl,
+        themeSlug: bundle.themeSlug,
+        parentThemeSlug: bundle.parentThemeSlug || bundle.themeSlug,
+      });
+      rBridge.moduleSlug = bridge.moduleSlug;
+      const rState: RequestState = {
+        query: null,
+        posts: [],
+        postIdx: -1,
+        currentPost: null,
+        user: payload.user ?? null,
+        themeSlug: bundle.themeSlug,
+        parentThemeSlug: bundle.parentThemeSlug || bundle.themeSlug,
+        isAdmin: false,
+      };
+      installWordPressAPI(rCtx, rBridge, rState);
+      if (Array.isArray(bundle.vfsPaths) && bundle.vfsPaths.length > 0) {
+        rCtx.registerVfsPaths(bundle.vfsPaths);
+      }
+      rCtx.lazyLoader = makeLazyLoader(rBridge);
+      bundle.registerAll(rCtx);
+
+      if (payload.options) {
+        rBridge.seedOptions(payload.options);
+      } else {
+        const seedObj: Record<string, string> = {};
+        for (const [k, v] of bridge.optionCache.entries()) seedObj[k] = v;
+        rBridge.seedOptions(seedObj);
+      }
+      for (const [feat, val] of bridge.themeSupports.entries()) {
+        rBridge.themeSupports.set(feat, val);
+      }
+      if (Array.isArray(payload.theme_supports)) {
+        for (const feat of payload.theme_supports) {
+          if (typeof feat === "string" && feat) rBridge.themeSupports.set(feat, true);
+        }
+      }
+      rCtx.setGlobal("_SERVER", PhpArray.from({
+        REQUEST_URI: "/wp-json/",
+        REQUEST_METHOD: "GET",
+        HTTP_HOST: rBridge.cfg.homeUrl.replace(/^https?:\/\//, "").replace(/\/.*$/, ""),
+        SCRIPT_NAME: "/index.php",
+        PHP_SELF: "/index.php",
+        REMOTE_ADDR: "127.0.0.1",
+      }));
+
+      for (const p of bundle.pluginEntries) {
+        rBridge.currentSource = `slicevm:plugin:${p.slug}`;
+        try { rCtx.requireFile(p.entry, true, true); } catch (e) { if (!(e instanceof PhpExitSignal)) {} }
+      }
+      try { rCtx.callFn("do_action", ["plugins_loaded"]); } catch {}
+      try { rCtx.callFn("do_action", ["wp_roles_init", rCtx.callFn("wp_roles", [])]); } catch {}
+      try { rCtx.callFn("do_action", ["setup_theme"]); } catch {}
+      try { rCtx.callFn("do_action", ["after_setup_theme"]); } catch {}
+
+      const preRestSnap = snapshotBootHeap(rCtx, rBridge);
+      const preRestIds = new Set<string>();
+      for (const list of rBridge.hooks.values()) {
+        for (const rec of list) preRestIds.add(rec.id);
+      }
+      try { rCtx.callFn("do_action", ["init"]); } catch {}
+      try { rCtx.callFn("do_action", ["rest_api_init", rCtx.callFn("rest_get_server")]); } catch {}
+      const rBootRestHooks: Array<{ tag: string; rec: any }> = [];
+      for (const [tag, list] of rBridge.hooks.entries()) {
+        for (const rec of list) {
+          if (!preRestIds.has(rec.id)) rBootRestHooks.push({ tag, rec });
+        }
+      }
+      restoreBootHeap(preRestSnap, rCtx, rBridge);
+      rCtx.resetOutput();
+      rBridge.pendingRedirect = null;
+      rBridge.pendingHeaders = {};
+      rCtx.responseHeaders.length = 0;
+      rCtx.responseStatusCode = 200;
+
+      restEnv = {
+        ctx: rCtx,
+        bridge: rBridge,
+        state: rState,
+        bootHeap: preRestSnap,
+        bootRestHooks: rBootRestHooks,
+        lastOptionsVer: typeof payload.options_ver === "number" ? payload.options_ver : lastOptionsVer,
+        heapDirty: false,
+      };
+    }
+
+    const env = restEnv;
+    if (env.heapDirty) {
+      restoreBootHeap(env.bootHeap, env.ctx, env.bridge);
+      env.heapDirty = false;
+    }
+    env.heapDirty = true;
+    env.ctx.resetOutput();
+    env.ctx.responseHeaders.length = 0;
+    env.ctx.responseStatusCode = 200;
+    env.bridge.reqId = typeof payload.req_id === "string" ? payload.req_id : "";
+    env.bridge.pendingRedirect = null;
+    env.bridge.pendingHeaders = {};
+    env.bridge.runtimeCache.clear();
+    env.bridge.cacheMissKeys.clear();
+    env.bridge.reqReadCache.clear();
+    env.bridge.enqueuedStyles = [];
+    env.bridge.enqueuedScripts = [];
+    env.bridge.localizedScripts = [];
+    env.bridge.inlineStyles.clear();
+    env.bridge.inlineScripts.clear();
+    env.bridge.printedStyles.clear();
+    env.bridge.printedScripts.clear();
+
+    if (payload.rpc_url) env.bridge.cfg.rpcUrl = payload.rpc_url;
+    if (payload.site_url) env.bridge.cfg.siteUrl = payload.site_url;
+    if (payload.home_url) env.bridge.cfg.homeUrl = payload.home_url;
+    const incomingOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
+    if (payload.options) {
+      env.bridge.seedOptions(payload.options);
+      if (incomingOptsVer > 0) env.lastOptionsVer = incomingOptsVer;
+    } else if (incomingOptsVer > 0 && incomingOptsVer !== env.lastOptionsVer && env.bridge.cfg.rpcUrl) {
+      const meta = env.bridge.callHost("get_routing_meta", {});
+      if (meta && meta.options) {
+        env.bridge.seedOptions(meta.options);
+        if (typeof meta.options_ver === "number") env.lastOptionsVer = meta.options_ver;
+      }
+    }
+
+    env.state.isAdmin = false;
+    env.state.user = payload.user ?? null;
+    env.ctx.setGlobal("_GET", PhpArray.from(payload.get ?? {}));
+    env.ctx.setGlobal("_POST", PhpArray.from(payload.post ?? {}));
+    env.ctx.setGlobal("_COOKIE", PhpArray.from(payload.cookies ?? {}));
+    env.ctx.setGlobal("_REQUEST", PhpArray.from({ ...(payload.get ?? {}), ...(payload.post ?? {}) }));
+    env.ctx.rawInputBody = phpStr(payload.raw_body ?? payload.request?.raw_body ?? "");
+    const reqUri = typeof payload.url === "string" && payload.url ? payload.url : "/wp-json/";
+    const hostHeader = payload.headers?.host || env.bridge.cfg.homeUrl.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+    const srvMap: Record<string, string> = {
+      REQUEST_URI: reqUri,
+      REQUEST_METHOD: payload.method || payload.request?.method || "GET",
+      HTTP_HOST: hostHeader,
+      SERVER_NAME: hostHeader.split(":")[0],
+      SERVER_PORT: hostHeader.includes(":") ? hostHeader.split(":")[1] : "80",
+      HTTPS: env.bridge.cfg.homeUrl.startsWith("https://") ? "on" : "",
+      QUERY_STRING: reqUri.includes("?") ? reqUri.split("?")[1] : "",
+      SCRIPT_NAME: "/index.php",
+      PHP_SELF: "/index.php",
+      REMOTE_ADDR: "127.0.0.1",
+    };
+    if (payload.headers && typeof payload.headers === "object") {
+      for (const [hk, hv] of Object.entries(payload.headers)) {
+        srvMap["HTTP_" + hk.toUpperCase().replace(/-/g, "_")] = phpStr(hv);
+      }
+    }
+    if (payload.request?.headers && typeof payload.request.headers === "object") {
+      for (const [hk, hv] of Object.entries(payload.request.headers)) {
+        const key = "HTTP_" + hk.toUpperCase().replace(/-/g, "_");
+        if (!srvMap[key]) srvMap[key] = phpStr(hv);
       }
     }
     env.ctx.setGlobal("_SERVER", PhpArray.from(srvMap));
@@ -968,18 +1329,35 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             const args = Array.isArray(payload.args) ? payload.args : [];
             const res = ctx.callFn(fnName, args);
             const plain = res instanceof PhpArray ? res.toPlain() : res;
-            return jsonResponse({ ok: true, value: plain, output: ctx.flushRootOutput() });
+            return jsonResponse({ ok: true, value: plain, output: ctx.flushRootOutput(), ...drainResponseMeta() });
           }
 
           case "invoke_hook_batch": {
             resetPerRequest(payload);
             const hookTag = typeof payload.hook === "string" ? payload.hook : "";
+            ensureFrontHooksReplayed(hookTag, payload);
+            if (hookTag) localDidActions.add(hookTag);
             if (hookTag === "shutdown" && reqFiredActions.has("__rest_shutdown_done")) {
               return jsonResponse({ ok: true, value: payload.value, output: "", exited: false, ...drainResponseMeta() });
             }
+            if (hookTag.startsWith("wp_ajax_")) {
+              if ((bridge.didActionCounts.get("init") ?? 0) === 0) {
+                try { ctx.callFn("do_action", ["init"]); } catch {}
+              }
+              if ((bridge.didActionCounts.get("wp_loaded") ?? 0) === 0) {
+                try { ctx.callFn("do_action", ["wp_loaded"]); } catch {}
+              }
+              if ((bridge.didActionCounts.get("admin_init") ?? 0) === 0) {
+                try { ctx.callFn("do_action", ["admin_init"]); } catch {}
+              }
+            }
             const cbIds: string[] = Array.isArray(payload.callback_ids) ? payload.callback_ids : [];
             const isAction = Boolean(payload.is_action);
-            const baseArgs = Array.isArray(payload.args) ? payload.args : [];
+            const rawBaseArgs = Array.isArray(payload.args) ? payload.args : [];
+            const baseArgs =
+              (hookTag === "pre_get_posts" || hookTag === "parse_query") && ctx.getGlobal("wp_query")
+                ? [ctx.getGlobal("wp_query"), ...rawBaseArgs.slice(1)]
+                : rawBaseArgs;
             let curVal: any = payload.value;
             let didExit = false;
             if (isAction && hookTag && !reqFiredActions.has(hookTag)) {
@@ -1019,7 +1397,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
                 hookTag === "wp_enqueue_scripts" ||
                 hookTag === "wp_head" ||
                 hookTag === "wp_footer" ||
-                hookTag === "body_class") &&
+                hookTag === "body_class" ||
+                hookTag === "the_content" ||
+                hookTag.startsWith("wp_ajax_")) &&
               !reqFiredActions.has(`__dyn_${hookTag}`)
             ) {
               reqFiredActions.add(`__dyn_${hookTag}`);
@@ -1040,6 +1420,10 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             const plain = curVal !== undefined ? (curVal instanceof PhpArray ? curVal.toPlain() : curVal) : payload.value;
             const outText = ctx.flushRootOutput();
             const meta = drainResponseMeta();
+            const qVarsOut =
+              (hookTag === "pre_get_posts" || hookTag === "parse_query") && ctx.getGlobal("wp_query")?.query_vars instanceof PhpArray
+                ? ctx.getGlobal("wp_query").query_vars.toPlain()
+                : undefined;
             if (didExit) {
               try { ctx.callFn("do_action", ["shutdown"]); } catch {}
               const lateMeta = drainResponseMeta();
@@ -1051,18 +1435,87 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
               value: plain,
               output: outText,
               exited: didExit,
+              ...(qVarsOut ? { query_vars: qVarsOut } : {}),
               ...(dynErrors.length > 0 ? { prof: dynErrors } : {}),
               ...meta,
             });
           }
 
           case "invoke_hook": {
+            const incomingHook = typeof payload.hook === "string" ? payload.hook : "";
+            // Canonical WordPress: wp-admin/admin-ajax.php defines WP_ADMIN + DOING_AJAX.
+            // Execute wp_ajax_* handlers inside the isolated adminEnv so admin-only AJAX
+            // controllers are loaded and concurrent AJAX calls NEVER wipe frontend `ctx`!
+            if (incomingHook.startsWith("wp_ajax_") && !incomingHook.startsWith("wp_ajax_nopriv_")) {
+              const env = ensureAdminEnv({
+                ...payload,
+                pagenow: "admin-ajax.php",
+                url: payload.url || "/wp-admin/admin-ajax.php",
+              });
+              const aCtx = env.ctx;
+              const aBridge = env.bridge;
+              aCtx.constants.set("DOING_AJAX", true);
+              try {
+                if ((aBridge.didActionCounts.get("init") ?? 0) === 0) {
+                  try { aCtx.callFn("do_action", ["init"]); } catch {}
+                }
+                if ((aBridge.didActionCounts.get("wp_loaded") ?? 0) === 0) {
+                  try { aCtx.callFn("do_action", ["wp_loaded"]); } catch {}
+                }
+                if ((aBridge.didActionCounts.get("admin_init") ?? 0) === 0) {
+                  try { aCtx.callFn("do_action", ["admin_init"]); } catch {}
+                }
+                const ajaxList = (aBridge.hooks.get(incomingHook) ?? []).slice();
+                let didExit = false;
+                for (const hRec of ajaxList) {
+                  try {
+                    aCtx.callCallable(hRec.cb, []);
+                  } catch (e) {
+                    if (e instanceof PhpExitSignal) {
+                      didExit = true;
+                      break;
+                    }
+                    throw e;
+                  }
+                }
+                const outText = aCtx.flushRootOutput();
+                const meta = drainResponseMeta(aCtx, aBridge);
+                if (didExit) {
+                  try { aCtx.callFn("do_action", ["shutdown"]); } catch {}
+                  const lateMeta = drainResponseMeta(aCtx, aBridge);
+                  meta.response_headers.push(...lateMeta.response_headers);
+                  Object.assign(meta.headers, lateMeta.headers);
+                }
+                return jsonResponse({
+                  ok: true,
+                  value: payload.value,
+                  output: outText,
+                  exited: didExit,
+                  ...meta,
+                });
+              } finally {
+                aCtx.constants.delete("DOING_AJAX");
+              }
+            }
             resetPerRequest(payload);
             const rec = bridge.callbacksById.get(payload.callback_id);
             if (!rec) return jsonResponse({ ok: true, value: payload.value, output: "", ...drainResponseMeta() });
-            const hookTag = typeof payload.hook === "string" && payload.hook ? payload.hook : rec.tag;
+            const hookTag = incomingHook || rec.tag;
+            ensureFrontHooksReplayed(hookTag, payload);
+            if (hookTag) localDidActions.add(hookTag);
             if (hookTag === "shutdown" && reqFiredActions.has("__rest_shutdown_done")) {
               return jsonResponse({ ok: true, value: payload.value, output: "", exited: false, ...drainResponseMeta() });
+            }
+            if (hookTag.startsWith("wp_ajax_")) {
+              if ((bridge.didActionCounts.get("init") ?? 0) === 0) {
+                try { ctx.callFn("do_action", ["init"]); } catch {}
+              }
+              if ((bridge.didActionCounts.get("wp_loaded") ?? 0) === 0) {
+                try { ctx.callFn("do_action", ["wp_loaded"]); } catch {}
+              }
+              if ((bridge.didActionCounts.get("admin_init") ?? 0) === 0) {
+                try { ctx.callFn("do_action", ["admin_init"]); } catch {}
+              }
             }
             const liveList = bridge.hooks.get(hookTag) ?? [];
             let liveRec = liveList.find((r) => r.id === rec.id);
@@ -1072,41 +1525,48 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
                 liveRec = liveList.find((r) => callableSignature(r.cb) === sig);
               }
             }
-            if (!liveRec) {
+            const hasDynHook =
+              hookTag === "shutdown" ||
+              hookTag === "wp_enqueue_scripts" ||
+              hookTag === "wp_head" ||
+              hookTag === "wp_footer" ||
+              hookTag === "body_class" ||
+              hookTag === "the_content" ||
+              hookTag.startsWith("wp_ajax_");
+            if (!liveRec && (!hasDynHook || reqFiredActions.has(`__dyn_${hookTag}`))) {
               return jsonResponse({ ok: true, value: payload.value, output: "", ...drainResponseMeta() });
             }
             if (payload.is_action && hookTag && !reqFiredActions.has(hookTag)) {
               reqFiredActions.add(hookTag);
               bridge.didActionCounts.set(hookTag, (bridge.didActionCounts.get(hookTag) ?? 0) + 1);
             }
-            const args = payload.is_action
+            const rawArgs = payload.is_action
               ? (Array.isArray(payload.args) ? payload.args : [])
               : [payload.value, ...(Array.isArray(payload.args) ? payload.args : [])];
+            const args =
+              payload.is_action && (hookTag === "pre_get_posts" || hookTag === "parse_query") && ctx.getGlobal("wp_query")
+                ? [ctx.getGlobal("wp_query"), ...rawArgs.slice(1)]
+                : rawArgs;
             let res: any = payload.value;
             let didExit = false;
-            try {
-              res = ctx.callCallable(liveRec.cb, args.slice(0, Math.max(payload.is_action ? 0 : 1, liveRec.acceptedArgs)));
-            } catch (e) {
-              if (e instanceof PhpExitSignal) {
-                didExit = true;
-              } else {
-                throw e;
+            if (liveRec) {
+              try {
+                res = ctx.callCallable(liveRec.cb, args.slice(0, Math.max(payload.is_action ? 0 : 1, liveRec.acceptedArgs)));
+              } catch (e) {
+                if (e instanceof PhpExitSignal) {
+                  didExit = true;
+                } else {
+                  throw e;
+                }
               }
             }
-            // Also execute dynamically registered request-time hooks (e.g. shutdown, wp_enqueue_scripts, wp_head, wp_footer, body_class)
+            // Also execute dynamically registered request-time hooks (e.g. shutdown, wp_enqueue_scripts, wp_head, wp_footer, body_class, the_content)
             const dynErrors: string[] = [];
-            if (
-              (hookTag === "shutdown" ||
-                hookTag === "wp_enqueue_scripts" ||
-                hookTag === "wp_head" ||
-                hookTag === "wp_footer" ||
-                hookTag === "body_class") &&
-              !reqFiredActions.has(`__dyn_${hookTag}`)
-            ) {
+            if (hasDynHook && !reqFiredActions.has(`__dyn_${hookTag}`)) {
               reqFiredActions.add(`__dyn_${hookTag}`);
               const bootIds = bootHeap?.callbackIds;
               for (const dyn of (bridge.hooks.get(hookTag) ?? []).slice()) {
-                if (dyn.id === liveRec.id || (bootIds && bootIds.has(dyn.id))) continue;
+                if ((liveRec && dyn.id === liveRec.id) || (bootIds && bootIds.has(dyn.id))) continue;
                 const dynArgs = payload.is_action
                   ? (Array.isArray(payload.args) ? payload.args : [])
                   : [res, ...(Array.isArray(payload.args) ? payload.args : [])];
@@ -1123,6 +1583,10 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             const plain = res !== undefined ? (res instanceof PhpArray ? res.toPlain() : res) : payload.value;
             const outText = ctx.flushRootOutput();
             const meta = drainResponseMeta();
+            const qVarsOutSingle =
+              (hookTag === "pre_get_posts" || hookTag === "parse_query") && ctx.getGlobal("wp_query")?.query_vars instanceof PhpArray
+                ? ctx.getGlobal("wp_query").query_vars.toPlain()
+                : undefined;
             if (didExit) {
               try { ctx.callFn("do_action", ["shutdown"]); } catch {}
               const lateMeta = drainResponseMeta();
@@ -1134,6 +1598,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
               value: plain,
               output: outText,
               exited: didExit,
+              ...(qVarsOutSingle ? { query_vars: qVarsOutSingle } : {}),
               ...(dynErrors.length > 0 ? { prof: dynErrors } : {}),
               ...meta,
             });
@@ -1141,6 +1606,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
 
           case "render_template": {
             resetPerRequest(payload);
+            ensureFrontHooksReplayed("render_template", payload);
             try {
               // Run ONLY local theme wp_enqueue_scripts callbacks if Go Core did not already run them
               // for this request (Go Core already dispatched plugin wp_enqueue_scripts prior to render_template).
@@ -1151,12 +1617,46 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
                   ctx.callCallable(rec.cb, []);
                 }
               }
-              // Child theme first, then parent theme fallback
-              const slug = payload.theme_slug || bundle.themeSlug;
-              const childRel = `themes/${slug}/${payload.template_rel}`;
-              const parentRel = `themes/${bundle.parentThemeSlug || slug}/${payload.template_rel}`;
-              if (ctx.requireFile(childRel, false, true) === false) {
-                ctx.requireFile(parentRel, false, false);
+              // Child theme first, then parent theme fallback (or direct plugin template path via template_include)
+              const tplRel = phpStr(payload.template_rel || "");
+              if (tplRel.startsWith("plugins/") || tplRel.startsWith("themes/")) {
+                ctx.requireFile(tplRel, false, false);
+              } else {
+                const slug = payload.theme_slug || bundle.themeSlug;
+                const childRel = `themes/${slug}/${tplRel}`;
+                const parentRel = `themes/${bundle.parentThemeSlug || slug}/${tplRel}`;
+                if (ctx.requireFile(childRel, false, true) === false) {
+                  ctx.requireFile(parentRel, false, false);
+                }
+              }
+            } catch (e) {
+              if (!(e instanceof PhpExitSignal)) throw e;
+            }
+            return jsonResponse({
+              ok: true,
+              html: ctx.flushRootOutput(),
+              ...drainResponseMeta(),
+            });
+          }
+
+          case "render_theme_part": {
+            resetPerRequest(payload);
+            try {
+              const kind = phpStr(payload.kind || "header");
+              const name = phpStr(payload.name || "");
+              if (kind === "header") {
+                if (!reqFiredActions.has("wp_enqueue_scripts")) {
+                  reqFiredActions.add("wp_enqueue_scripts");
+                  bridge.didActionCounts.set("wp_enqueue_scripts", (bridge.didActionCounts.get("wp_enqueue_scripts") ?? 0) + 1);
+                  for (const rec of (bridge.hooks.get("wp_enqueue_scripts") ?? []).slice()) {
+                    ctx.callCallable(rec.cb, []);
+                  }
+                }
+                ctx.callFn("get_header", [name]);
+              } else if (kind === "footer") {
+                ctx.callFn("get_footer", [name]);
+              } else if (kind === "sidebar") {
+                ctx.callFn("get_sidebar", [name]);
               }
             } catch (e) {
               if (!(e instanceof PhpExitSignal)) throw e;
@@ -1181,32 +1681,45 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           }
 
           case "invoke_rest": {
-            resetPerRequest(payload);
-            // Ensure init has fired on this isolate for the current request so request-scoped
-            // services/sessions are initialized, then reuse boot-cached REST route controllers &
-            // rest_api_init hooks in O(1) (falling back to full rest_api_init only for dynamic routes).
-            if ((bridge.didActionCounts.get("init") ?? 0) === 0) {
-              try { ctx.callFn("do_action", ["init"]); } catch {}
+            const env = ensureRestEnv(payload);
+            const rCtx = env.ctx;
+            const rBridge = env.bridge;
+            // Ensure init has fired on the isolated REST env, then reuse boot-cached REST route
+            // controllers & rest_api_init hooks in O(1) without ever disturbing frontend `ctx`!
+            if ((rBridge.didActionCounts.get("init") ?? 0) === 0) {
+              try { rCtx.callFn("do_action", ["init"]); } catch {}
             }
-            if ((bridge.didActionCounts.get("rest_api_init") ?? 0) === 0) {
-              if (bridge.restRoutes.has(payload.callback_id)) {
-                bridge.didActionCounts.set("rest_api_init", 1);
-                for (let i = 0; i < bootRestHooks.length; i++) {
-                  const { tag, rec } = bootRestHooks[i];
-                  const list = bridge.hooks.get(tag) ?? [];
+            if ((rBridge.didActionCounts.get("rest_api_init") ?? 0) === 0) {
+              if (rBridge.restRoutes.has(payload.callback_id)) {
+                rBridge.didActionCounts.set("rest_api_init", 1);
+                for (let i = 0; i < env.bootRestHooks.length; i++) {
+                  const { tag, rec } = env.bootRestHooks[i];
+                  const list = rBridge.hooks.get(tag) ?? [];
                   if (!list.some((r) => r.id === rec.id)) {
                     list.push(rec);
                     list.sort((a, b) => a.priority - b.priority);
-                    bridge.hooks.set(tag, list);
+                    rBridge.hooks.set(tag, list);
                   }
                 }
               } else {
-                try { ctx.callFn("do_action", ["rest_api_init", ctx.callFn("rest_get_server")]); } catch {}
+                try { rCtx.callFn("do_action", ["rest_api_init", rCtx.callFn("rest_get_server")]); } catch {}
               }
             }
-            const route = bridge.restRoutes.get(payload.callback_id);
+            let route = rBridge.restRoutes.get(payload.callback_id);
+            if (!route) {
+              // Fallback match by original frontend route's (namespace, route, methods) signature
+              const frontRoute = bridge.restRoutes.get(payload.callback_id);
+              if (frontRoute) {
+                for (const cand of rBridge.restRoutes.values()) {
+                  if (cand.namespace === frontRoute.namespace && cand.route === frontRoute.route && cand.methods.join(",") === frontRoute.methods.join(",")) {
+                    route = cand;
+                    break;
+                  }
+                }
+              }
+            }
             if (!route) return jsonResponse({ ok: false, error: "rest callback not found" }, 404);
-            const ReqCls = ctx.getClass("WP_REST_Request", false);
+            const ReqCls = rCtx.getClass("WP_REST_Request", false);
             const wpReq = ReqCls ? new ReqCls(payload.request?.method ?? "GET", payload.request?.route ?? "") : {};
             if (typeof wpReq.set_url_params === "function") wpReq.set_url_params(payload.request?.params ?? {});
             if (typeof wpReq.set_query_params === "function") wpReq.set_query_params(payload.request?.query ?? {});
@@ -1221,56 +1734,91 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
               }
               if (defs.length > 0) wpReq.set_default_params(defs);
             }
-            const RespCls = ctx.getClass("WP_REST_Response", false);
-            const ErrCls = ctx.getClass("WP_Error", false);
+            const RespCls = rCtx.getClass("WP_REST_Response", false);
+            const ErrCls = rCtx.getClass("WP_Error", false);
             let rawRes: any = null;
             let allowed = true;
             if (route.permissionCb) {
-              const perm = ctx.callCallable(route.permissionCb, [wpReq]);
+              const perm = rCtx.callCallable(route.permissionCb, [wpReq]);
               if (ErrCls && perm instanceof ErrCls) {
                 rawRes = perm;
                 allowed = false;
               } else if (perm === false || perm === null || perm === 0 || perm === "") {
-                const code = ctx.callFn("rest_authorization_required_code");
+                const code = rCtx.callFn("rest_authorization_required_code");
                 rawRes = ErrCls ? new ErrCls("rest_forbidden", "Sorry, you are not allowed to do that.", PhpArray.from({ status: code })) : { code: "rest_forbidden", status: code };
                 allowed = false;
               }
             }
             if (allowed) {
-              rawRes = ctx.callCallable(route.cb, [wpReq]);
+              rawRes = rCtx.callCallable(route.cb, [wpReq]);
             }
-            let ensured = ctx.callFn("rest_ensure_response", [rawRes]);
-            ensured = ctx.callFn("apply_filters", ["rest_post_dispatch", ensured, ctx.callFn("rest_get_server"), wpReq]);
+            let ensured = rCtx.callFn("rest_ensure_response", [rawRes]);
+            ensured = rCtx.callFn("apply_filters", ["rest_post_dispatch", ensured, rCtx.callFn("rest_get_server"), wpReq]);
             let status = 200;
             let data: any = ensured;
-            if (RespCls && ensured instanceof RespCls) {
-              status = Number(ensured.get_status?.() ?? 200) || 200;
-              data = ensured.get_data?.();
-              const hdrs = ensured.get_headers?.();
+            const isRestResp =
+              (RespCls && ensured instanceof RespCls) ||
+              (ensured && typeof ensured === "object" && (typeof ensured.get_data === "function" || typeof ensured.__m_get_data === "function"));
+            if (isRestResp) {
+              const stFn = typeof ensured.get_status === "function" ? ensured.get_status : ensured.__m_get_status;
+              const dtFn = typeof ensured.get_data === "function" ? ensured.get_data : ensured.__m_get_data;
+              const hdFn = typeof ensured.get_headers === "function" ? ensured.get_headers : ensured.__m_get_headers;
+              status = Number(typeof stFn === "function" ? stFn.call(ensured) : ensured.status ?? 200) || 200;
+              data = typeof dtFn === "function" ? dtFn.call(ensured) : ensured.data;
+              const hdrs = typeof hdFn === "function" ? hdFn.call(ensured) : ensured.headers;
               if (hdrs instanceof PhpArray) {
                 for (const [hk, hv] of hdrs.entries()) {
-                  bridge.pendingHeaders[phpStr(hk)] = phpStr(hv);
+                  rBridge.pendingHeaders[phpStr(hk)] = phpStr(hv);
                 }
               }
-            } else if (ErrCls && ensured instanceof ErrCls) {
+            } else if ((ErrCls && ensured instanceof ErrCls) || (ensured && typeof ensured === "object" && typeof ensured.get_error_code === "function")) {
               const code = ensured.get_error_code?.() || "rest_error";
               const msg = ensured.get_error_message?.() || "REST error";
               const errDataRaw = ensured.error_data?.[code];
-              const errData = errDataRaw instanceof PhpArray ? errDataRaw.toPlain() : errDataRaw;
+              const errData = deepToPlain(errDataRaw);
               status = Number(errData?.status ?? 400) || 400;
               data = { code, message: msg, data: errData ?? { status } };
             }
-            const plain = data instanceof PhpArray ? data.toPlain() : data;
-            const meta = drainResponseMeta();
+            const plain = deepToPlain(data);
+            const meta = drainResponseMeta(rCtx, rBridge);
             // Fire dynamically-registered in-sandbox shutdown hooks (e.g. session/cart persistence) before returning!
-            try { ctx.callFn("do_action", ["shutdown"]); } catch {}
-            reqFiredActions.add("shutdown");
-            reqFiredActions.add("__dyn_shutdown");
-            reqFiredActions.add("__rest_shutdown_done");
-            const lateMeta = drainResponseMeta();
+            try { rCtx.callFn("do_action", ["shutdown"]); } catch {}
+            const lateMeta = drainResponseMeta(rCtx, rBridge);
             meta.response_headers.push(...lateMeta.response_headers);
             Object.assign(meta.headers, lateMeta.headers);
             return jsonResponse({ ok: true, status, data: plain, ...meta });
+          }
+
+          case "apply_admin_filter": {
+            const env = ensureAdminEnv({
+              ...payload,
+              pagenow: "admin-ajax.php",
+              url: payload.url || "/wp-admin/admin-ajax.php",
+            });
+            const aCtx = env.ctx;
+            const aBridge = env.bridge;
+            const tag = phpStr(payload.hook ?? "");
+            aCtx.constants.set("DOING_AJAX", true);
+            try {
+              if ((aBridge.didActionCounts.get("init") ?? 0) === 0) {
+                try { aCtx.callFn("do_action", ["init"]); } catch {}
+              }
+              if ((aBridge.didActionCounts.get("wp_loaded") ?? 0) === 0) {
+                try { aCtx.callFn("do_action", ["wp_loaded"]); } catch {}
+              }
+              if ((aBridge.didActionCounts.get("admin_init") ?? 0) === 0) {
+                try { aCtx.callFn("do_action", ["admin_init"]); } catch {}
+              }
+              if (!tag || (aBridge.hooks.get(tag)?.length ?? 0) === 0) {
+                return jsonResponse({ ok: true, value: payload.value, ...drainResponseMeta(aCtx, aBridge) });
+              }
+              const phpVal = toPhpDeep(payload.value);
+              const phpArgs = (Array.isArray(payload.args) ? payload.args : []).map((a: any) => toPhpDeep(a));
+              const res = aCtx.callFn("apply_filters", [tag, phpVal, ...phpArgs]);
+              return jsonResponse({ ok: true, value: deepToPlain(res), ...drainResponseMeta(aCtx, aBridge) });
+            } finally {
+              aCtx.constants.delete("DOING_AJAX");
+            }
           }
 
           case "invoke_cron": {
@@ -1344,17 +1892,31 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           }
 
           case "invoke_admin_notices": {
-            resetPerRequest({ ...payload, is_admin: true });
-            ctx.setGlobal("pagenow", phpStr(payload.pagenow || "index.php"));
-            if ((bridge.didActionCounts.get("init") ?? 0) === 0) {
-              try { ctx.callFn("do_action", ["init"]); } catch {}
+            // Run inside the isolated admin VM context so frontend ctx/is_admin() state is NEVER mutated
+            // and cross-sandbox do_remote_action fan-out cannot AB-BA deadlock parallel plugin calls.
+            const env = ensureAdminEnv({ ...payload, pagenow: phpStr(payload.pagenow || "index.php"), url: "/wp-admin/index.php" });
+            const aCtx = env.ctx;
+            const aBridge = env.bridge;
+            aCtx.setGlobal("pagenow", phpStr(payload.pagenow || "index.php"));
+            aCtx.setGlobal("typenow", "");
+            aCtx.setGlobal("taxnow", "");
+            aCtx.setGlobal("hook_suffix", phpStr(payload.pagenow || "index.php"));
+            aCtx.callFn("set_current_screen", ["dashboard"]);
+            try {
+              if ((aBridge.didActionCounts.get("init") ?? 0) === 0) {
+                aCtx.callFn("do_action", ["init"]);
+              }
+              aCtx.callFn("do_action", ["admin_head"]);
+              aCtx.callFn("do_action", ["admin_notices"]);
+            } catch (e) {
+              if (!(e instanceof PhpExitSignal)) {
+                // Non-fatal notice errors should not break admin bootstrap
+              }
             }
-            ctx.callFn("do_action", ["admin_head"]);
-            ctx.callFn("do_action", ["admin_notices"]);
             return jsonResponse({
               ok: true,
-              html: ctx.flushRootOutput(),
-              admin_menus: bridge.adminMenus.map((m) => ({
+              html: aCtx.flushRootOutput(),
+              admin_menus: aBridge.adminMenus.map((m) => ({
                 parent_slug: m.parentSlug,
                 title: m.title,
                 menu_title: m.menuTitle,
@@ -1432,6 +1994,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
               for (const [k, v] of aBridge.inlineScripts.entries()) inlineScriptsObj[k] = v;
               const resolvedStyles = expandAssets(aBridge.enqueuedStyles, aBridge.registeredStyles);
               const resolvedScripts = expandAssets(aBridge.enqueuedScripts, aBridge.registeredScripts);
+              const localizedCopy = aBridge.localizedScripts.slice();
               return {
                 ok: true,
                 found: Boolean(menu && (menu.cb || (aBridge.hooks.get(hookSuffix)?.length ?? 0) > 0)),
@@ -1447,7 +2010,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
                 scripts: resolvedScripts,
                 inline_styles: inlineStylesObj,
                 inline_scripts: inlineScriptsObj,
-                localized: aBridge.localizedScripts,
+                localized: localizedCopy,
                 exited: didExit,
                 ...drainResponseMeta(aCtx, aBridge),
               };
@@ -1459,6 +2022,36 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
               }
               if ((aBridge.didActionCounts.get("wp_loaded") ?? 0) === 0) {
                 aCtx.callFn("do_action", ["wp_loaded"]);
+              }
+              // Canonical WordPress admin_action_{$action} support (e.g. /wp-admin/post.php?post=100&action=elementor)
+              if (slug.startsWith("admin_action:")) {
+                const actionName = slug.slice("admin_action:".length);
+                const actionHook = `admin_action_${actionName}`;
+                aCtx.callFn("do_action", ["admin_menu"]);
+                aCtx.callFn("set_current_screen", [pagenow]);
+                aCtx.callFn("do_action", ["admin_init"]);
+                if (aBridge.pendingRedirect) {
+                  try { aCtx.callFn("do_action", ["shutdown"]); } catch {}
+                  menu = { slug, title: actionName, menuTitle: actionName, capability: "edit_posts", hookSuffix: actionHook };
+                  return jsonResponse(serializeAdminResult());
+                }
+                if ((aBridge.hooks.get(actionHook)?.length ?? 0) > 0) {
+                  hookSuffix = actionHook;
+                  menu = { slug, title: actionName, menuTitle: actionName, capability: "edit_posts", hookSuffix: actionHook };
+                  aCtx.resetOutput();
+                  try {
+                    aCtx.callFn("do_action", [actionHook]);
+                  } catch (ae) {
+                    if (ae instanceof PhpExitSignal) {
+                      didExit = true;
+                    } else {
+                      throw ae;
+                    }
+                  }
+                  bodyHtml = aCtx.flushRootOutput();
+                  return jsonResponse(serializeAdminResult());
+                }
+                return jsonResponse(serializeAdminResult());
               }
               aCtx.callFn("do_action", ["admin_menu"]);
               // Match exact slug, query-carrying slug (e.g. `wc-admin&path=/extensions`), or base slug prefix

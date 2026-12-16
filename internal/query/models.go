@@ -119,6 +119,7 @@ type PostTypeDef struct {
 	MenuIcon     string  `json:"menu_icon,omitempty"`
 	MenuPosition float64 `json:"menu_position,omitempty"`
 	RewriteSlug  string  `json:"rewrite_slug,omitempty"`
+	HasArchive   string  `json:"has_archive,omitempty"`
 	ShowInRest   bool    `json:"show_in_rest"`
 	RestBase     string  `json:"rest_base"`
 	Hierarchical bool    `json:"hierarchical"`

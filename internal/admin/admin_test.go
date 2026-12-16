@@ -195,6 +195,9 @@ func (m *mockAdminRuntime) RenderAdminPage(_ context.Context, req lifecycle.Admi
 	}
 	return &lifecycle.AdminPageResult{Found: false}, nil
 }
+func (m *mockAdminRuntime) ApplyAdminFilter(_ context.Context, _ string, val any, _ []any) (any, error) {
+	return val, nil
+}
 
 func TestDynamicPluginAdminHostMenusAndEmbeddedRedirects(t *testing.T) {
 	eng, _, cookie, u := setupAdminTest(t)

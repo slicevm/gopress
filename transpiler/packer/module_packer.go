@@ -49,7 +49,9 @@ func DefaultOCapForModule(kind string, fileCount int) ModuleOCap {
 	// Large enterprise plugins (e.g. e-commerce / social networks / LMS with 500+ PHP files)
 	if fileCount >= 500 {
 		fuel := uint64(1_000_000_000)
-		if fileCount > 1000 {
+		if fileCount > 2000 {
+			fuel = 5_000_000_000
+		} else if fileCount > 1000 {
 			fuel = 2_000_000_000
 		}
 		return ModuleOCap{
@@ -356,7 +358,11 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	if existing, err := os.ReadFile(manPath); err == nil {
 		var prev ModuleManifest
 		if json.Unmarshal(existing, &prev) == nil && prev.OCap.FuelLimit > 0 {
+			minFuel := ocap.FuelLimit
 			ocap = prev.OCap
+			if ocap.FuelLimit < minFuel {
+				ocap.FuelLimit = minFuel
+			}
 		}
 	}
 

@@ -28,11 +28,16 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.constants.set("WP_CONTENT_URL", `${bridge.cfg.siteUrl}/wp-content`);
   ctx.constants.set("WP_PLUGIN_URL", `${bridge.cfg.siteUrl}/wp-content/plugins`);
   ctx.constants.set("WP_DEBUG", true);
+  ctx.constants.set("MINUTE_IN_SECONDS", 60);
   ctx.constants.set("HOUR_IN_SECONDS", 3600);
   ctx.constants.set("DAY_IN_SECONDS", 86400);
   ctx.constants.set("WEEK_IN_SECONDS", 604800);
   ctx.constants.set("MONTH_IN_SECONDS", 2592000);
   ctx.constants.set("YEAR_IN_SECONDS", 31536000);
+  ctx.constants.set("KB_IN_BYTES", 1024);
+  ctx.constants.set("MB_IN_BYTES", 1048576);
+  ctx.constants.set("GB_IN_BYTES", 1073741824);
+  ctx.constants.set("TB_IN_BYTES", 1099511627776);
   const cookieHash = phpStr(ctx.callFn("md5", [bridge.cfg.siteUrl]));
   ctx.constants.set("COOKIEHASH", cookieHash);
   ctx.constants.set("COOKIEPATH", "/");
@@ -407,6 +412,26 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     return ctx.callFn("do_action", [tag, ...list]);
   });
 
+  // Only values that survive JSON IPC without losing PHP class prototypes/methods
+  // (primitives, PhpArray, Array, plain objects) may cross sandbox boundaries via
+  // apply_remote_filters / do_remote_action. Live PHP objects like WP_REST_Response,
+  // WP_Query, WP_Error, or WC_Product must stay intact inside their owning sandbox.
+  const isCrossSandboxSerializable = (v: any): boolean => {
+    const d = deref(v);
+    if (d === null || d === undefined) return true;
+    const t = typeof d;
+    if (t === "boolean" || t === "number" || t === "string") return true;
+    if (t !== "object") return false;
+    if (d instanceof PhpArray || Array.isArray(d)) return true;
+    const proto = Object.getPrototypeOf(d);
+    return proto === Object.prototype || proto === null;
+  };
+  const toCrossSandboxArg = (v: any): any => {
+    const d = deref(v);
+    if (d instanceof PhpArray) return d.toPlain();
+    return isCrossSandboxSerializable(d) ? d : null;
+  };
+
   ctx.defineFn("apply_filters", (tag: string, value: any, ...args: any[]) => {
     const t = phpStr(tag);
     const list = bridge.hooks.get(t);
@@ -426,9 +451,9 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
         bridge.filterStack.pop();
       }
     }
-    if (bridge.remoteHookTags.has(t)) {
+    if (bridge.remoteHookTags.has(t) && isCrossSandboxSerializable(cur)) {
       const plainCur = cur instanceof PhpArray ? cur.toPlain() : cur;
-      const plainArgs = args.map((a) => (a instanceof PhpArray ? a.toPlain() : a));
+      const plainArgs = args.map(toCrossSandboxArg);
       const remoteRes = bridge.callHost("apply_remote_filters", {
         tag: t,
         value: plainCur,
@@ -461,7 +486,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       }
     }
     if (bridge.remoteHookTags.has(t)) {
-      const plainArgs = args.map((a) => (a instanceof PhpArray ? a.toPlain() : a));
+      const plainArgs = args.map(toCrossSandboxArg);
       const remoteRes = bridge.callHost("do_remote_action", {
         tag: t,
         args: plainArgs,
@@ -934,6 +959,13 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     });
     const ptMap = ctx.getGlobal("wp_post_types");
     if (ptMap instanceof PhpArray) ptMap.set(n, obj);
+    const rawHasArchive = deref(a.get("has_archive"));
+    const hasArchiveSlug =
+      typeof rawHasArchive === "string"
+        ? rawHasArchive.replace(/^\/+|\/+$/g, "")
+        : rawHasArchive === true
+          ? (rewriteSlug || n)
+          : "";
     bridge.callHostOnce(`cpt:${n}`, "register_post_type", {
       name: n,
       label: obj.label,
@@ -945,6 +977,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       menu_icon: obj.menu_icon,
       menu_position: obj.menu_position,
       rewrite_slug: rewriteSlug,
+      has_archive: hasArchiveSlug,
       show_in_rest: obj.show_in_rest,
       hierarchical: obj.hierarchical,
     });
@@ -1271,7 +1304,10 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.defineFn("wp_die", (msg: any = "", _title = "", args?: any) => {
     if (msg) ctx.echo(phpStr(msg));
     if (args instanceof PhpArray && args.has("response")) {
-      ctx.responseStatusCode = phpInt(args.get("response")) || 500;
+      const respCode = deref(args.get("response"));
+      if (respCode !== null && respCode !== undefined && respCode !== false && respCode !== "") {
+        ctx.responseStatusCode = phpInt(respCode) || 500;
+      }
     }
     throw new PhpExitSignal(0);
   });

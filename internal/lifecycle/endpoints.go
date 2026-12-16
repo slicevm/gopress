@@ -120,6 +120,52 @@ func (e *Engine) handleAdminAjax(ctx context.Context, w http.ResponseWriter, r *
 		_, _ = w.Write([]byte("0"))
 		return
 	}
+	// Canonical WordPress Core built-in admin-ajax actions (wp-admin/includes/ajax-actions.php)
+	if action == "heartbeat" {
+		resp := map[string]any{}
+		nested := parseNestedFormValues(r.PostForm)
+		hbData, _ := nested["data"].(map[string]any)
+		if hbData == nil {
+			hbData = map[string]any{}
+		}
+		screenID := r.FormValue("screen_id")
+		if user != nil {
+			if adminRT, ok := e.Runtime.(AdminRuntimeBridge); ok {
+				if filtered, err := adminRT.ApplyAdminFilter(ctx, "heartbeat_received", resp, []any{hbData, screenID}); err == nil {
+					if m, ok := filtered.(map[string]any); ok {
+						resp = m
+					}
+				}
+			}
+			if reqHooks.HasFilter("heartbeat_received") {
+				if filtered, err := reqHooks.ApplyFilters(ctx, "heartbeat_received", resp, hbData, screenID); err == nil {
+					if m, ok := filtered.(map[string]any); ok {
+						resp = m
+					}
+				}
+			}
+		} else if reqHooks.HasFilter("heartbeat_nopriv_received") {
+			if filtered, err := reqHooks.ApplyFilters(ctx, "heartbeat_nopriv_received", resp, hbData, screenID); err == nil {
+				if m, ok := filtered.(map[string]any); ok {
+					resp = m
+				}
+			}
+		}
+		resp["server_time"] = time.Now().Unix()
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		_ = json.NewEncoder(w).Encode(resp)
+		return
+	}
+	if action == "rest-nonce" && user != nil {
+		w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
+		_, _ = w.Write([]byte(e.Auth.CreateNonce("wp_rest", user.ID, "", time.Now())))
+		return
+	}
+	// Canonical WordPress admin-ajax.php order: fire admin_init before wp_ajax_{$action}
+	if rc != nil {
+		rc.RecordAction("admin_init")
+	}
+	_ = reqHooks.DoAction(ctx, "admin_init")
 	hookTag := "wp_ajax_nopriv_" + action
 	if user != nil {
 		hookTag = "wp_ajax_" + action
@@ -244,6 +290,51 @@ func flattenPostForm(r *http.Request) map[string]string {
 		}
 	}
 	return out
+}
+
+// parseNestedFormValues decodes PHP-style bracketed form keys (e.g. `data[elementor_post_lock][post_ID]=100`)
+// into nested map[string]any structures matching PHP's $_POST / parse_str semantics.
+func parseNestedFormValues(vals url.Values) map[string]any {
+	root := make(map[string]any)
+	for rawKey, vs := range vals {
+		if len(vs) == 0 {
+			continue
+		}
+		val := vs[len(vs)-1]
+		if !strings.Contains(rawKey, "[") {
+			root[rawKey] = val
+			continue
+		}
+		var keys []string
+		if br := strings.IndexByte(rawKey, '['); br > 0 {
+			keys = append(keys, rawKey[:br])
+			rest := rawKey[br:]
+			for len(rest) > 0 && rest[0] == '[' {
+				end := strings.IndexByte(rest, ']')
+				if end < 0 {
+					break
+				}
+				keys = append(keys, rest[1:end])
+				rest = rest[end+1:]
+			}
+		}
+		if len(keys) == 0 {
+			root[rawKey] = val
+			continue
+		}
+		cur := root
+		for i := 0; i < len(keys)-1; i++ {
+			k := keys[i]
+			next, ok := cur[k].(map[string]any)
+			if !ok {
+				next = make(map[string]any)
+				cur[k] = next
+			}
+			cur = next
+		}
+		cur[keys[len(keys)-1]] = val
+	}
+	return root
 }
 
 func flattenHeaders(r *http.Request) map[string]string {

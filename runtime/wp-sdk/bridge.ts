@@ -85,6 +85,8 @@ export class HostBridge {
   inlineStyles: Map<string, string[]> = new Map();
   inlineScripts: Map<string, { before: string[]; after: string[] }> = new Map();
   localizedScripts: Array<{ handle: string; objectName: string; data: any }> = [];
+  printedStyles: Set<string> = new Set();
+  printedScripts: Set<string> = new Set();
   themeSupports: Map<string, any> = new Map();
   navMenus: Map<string, string> = new Map();
   sidebars: Array<any> = [];

@@ -71,7 +71,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Any WordPress plugin admin screen (/wp-admin/admin.php?page=... or parent.php?page=...)
-	if path == "admin.php" || r.URL.Query().Get("page") != "" {
+	// or custom WordPress admin_action_{$action} handler (e.g. /wp-admin/post.php?post=100&action=elementor)
+	actParam := strings.TrimSpace(r.URL.Query().Get("action"))
+	isCustomAdminAction := (path == "post.php" || path == "admin.php" || path == "admin-post.php" || path == "edit.php") &&
+		actParam != "" && actParam != "edit" && actParam != "post" && actParam != "editpost" && actParam != "trash" && actParam != "untrash" && actParam != "delete"
+	if path == "admin.php" || path == "admin-post.php" || isCustomAdminAction || r.URL.Query().Get("page") != "" {
 		h.handlePluginPage(ctx, w, r, user, tok, siteName, path)
 		return
 	}
@@ -619,6 +623,11 @@ func preserveEmbeddedQuery(target string, embedded bool, theme string) string {
 
 func (h *Handler) handlePluginPage(ctx context.Context, w http.ResponseWriter, r *http.Request, user *auth.User, _ string, siteName, pagenow string) {
 	slug := r.URL.Query().Get("page")
+	if slug == "" {
+		if act := strings.TrimSpace(r.URL.Query().Get("action")); act != "" {
+			slug = "admin_action:" + act
+		}
+	}
 	embedded := r.URL.Query().Get("embedded") == "1"
 	themeParam := r.URL.Query().Get("theme")
 	darkMode := themeParam == "dark"
@@ -768,6 +777,15 @@ func (h *Handler) handlePluginPage(ctx context.Context, w http.ResponseWriter, r
 
 	if res != nil && res.StatusCode >= 400 {
 		w.WriteHeader(res.StatusCode)
+	}
+	// Full standalone HTML documents emitted by custom admin_action_{$action} handlers (e.g. Elementor
+	// visual builder at /wp-admin/post.php?post=ID&action=elementor) render directly without double-wrapping.
+	trimmedBody := strings.TrimSpace(body)
+	if strings.HasPrefix(slug, "admin_action:") &&
+		(strings.HasPrefix(strings.ToLower(trimmedBody), "<!doctype") || strings.HasPrefix(strings.ToLower(trimmedBody), "<html")) {
+		outHTML := security.RedactSecrets(body, h.engine.Cfg.SecretList())
+		writeAdminHTML(w, outHTML)
+		return
 	}
 	restNonce := h.engine.Auth.CreateNonce("wp_rest", user.ID, "", time.Now())
 	if embedded {

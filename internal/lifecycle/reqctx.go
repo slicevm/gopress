@@ -48,7 +48,10 @@ type RequestContext struct {
 	statusCode      int
 	earlyExit       bool
 	capturedOutput  strings.Builder
-	activeSandboxes map[string]int
+	activeSandboxes    map[string]int
+	didActions         map[string]int
+	preRenderedContent map[int64]string
+	extraBodyClasses   []string
 }
 
 var nextReqID atomic.Uint64
@@ -78,6 +81,86 @@ func (rc *RequestContext) Query() *query.WPQuery {
 	rc.mu.RLock()
 	defer rc.mu.RUnlock()
 	return rc.query
+}
+
+// RecordAction records that a canonical WordPress Core lifecycle action fired on this request
+// so every isolated plugin/theme sandbox sees accurate did_action() counts even if it registered no callback.
+func (rc *RequestContext) RecordAction(tag string) {
+	if rc == nil || tag == "" {
+		return
+	}
+	rc.mu.Lock()
+	if rc.didActions == nil {
+		rc.didActions = make(map[string]int, 8)
+	}
+	rc.didActions[tag]++
+	rc.mu.Unlock()
+}
+
+// DidActionsSnapshot returns a shallow copy of the request's canonical lifecycle action counts.
+func (rc *RequestContext) DidActionsSnapshot() map[string]int {
+	if rc == nil {
+		return nil
+	}
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	if len(rc.didActions) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(rc.didActions))
+	for k, v := range rc.didActions {
+		out[k] = v
+	}
+	return out
+}
+
+// SetPreRenderedContent caches the filtered `the_content` output for a post on this request
+// (evaluated directly from Go so themes avoid nested synchronous RPC timeouts and duplicate work).
+func (rc *RequestContext) SetPreRenderedContent(postID int64, html string) {
+	if rc == nil || postID <= 0 {
+		return
+	}
+	rc.mu.Lock()
+	if rc.preRenderedContent == nil {
+		rc.preRenderedContent = make(map[int64]string, 2)
+	}
+	rc.preRenderedContent[postID] = html
+	rc.mu.Unlock()
+}
+
+// PreRenderedContent returns the cached filtered `the_content` for postID if already computed.
+func (rc *RequestContext) PreRenderedContent(postID int64) (string, bool) {
+	if rc == nil || postID <= 0 {
+		return "", false
+	}
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	v, ok := rc.preRenderedContent[postID]
+	return v, ok
+}
+
+// SetExtraBodyClasses stores plugin-contributed body classes (e.g. woocommerce, woocommerce-page)
+// evaluated prior to plugin template rendering so delegated theme headers include them cleanly.
+func (rc *RequestContext) SetExtraBodyClasses(classes []string) {
+	if rc == nil {
+		return
+	}
+	rc.mu.Lock()
+	rc.extraBodyClasses = append([]string(nil), classes...)
+	rc.mu.Unlock()
+}
+
+// ExtraBodyClasses returns a copy of any pre-computed plugin body classes.
+func (rc *RequestContext) ExtraBodyClasses() []string {
+	if rc == nil {
+		return nil
+	}
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	if len(rc.extraBodyClasses) == 0 {
+		return nil
+	}
+	return append([]string(nil), rc.extraBodyClasses...)
 }
 
 // EnterSandbox marks a sandbox slug as actively executing on this request's synchronous call stack

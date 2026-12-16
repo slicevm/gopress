@@ -40,9 +40,13 @@ func (s *SPAHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rel = strings.TrimPrefix(rel, "/")
 
 	// Delegate classic SSR admin (?classic=1), WordPress Settings API (/wp-admin/options.php),
+	// custom plugin admin_action_{$action} routes (e.g. /wp-admin/post.php?post=100&action=elementor),
 	// and all WordPress plugin admin pages (/wp-admin/admin.php, options-general.php?page=..., tools.php?page=..., etc.)
 	// directly to the WordPress Admin host handler.
-	isPluginAdminPage := rel == "admin.php" || (strings.HasSuffix(rel, ".php") && r.URL.Query().Get("page") != "")
+	actParam := strings.TrimSpace(r.URL.Query().Get("action"))
+	isCustomAdminAction := (rel == "post.php" || rel == "admin.php" || rel == "admin-post.php" || rel == "edit.php") &&
+		actParam != "" && actParam != "edit" && actParam != "post" && actParam != "editpost" && actParam != "trash" && actParam != "untrash" && actParam != "delete"
+	isPluginAdminPage := rel == "admin.php" || rel == "admin-post.php" || isCustomAdminAction || (strings.HasSuffix(rel, ".php") && r.URL.Query().Get("page") != "")
 	if r.URL.Query().Get("classic") == "1" || rel == "options.php" || isPluginAdminPage {
 		s.legacy.ServeHTTP(w, r)
 		return

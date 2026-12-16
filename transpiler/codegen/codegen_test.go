@@ -1604,3 +1604,142 @@ console.log(ctx.flushRootOutput());
 		}
 	}
 }
+
+func TestPhpStrictEqTraitPrecedenceClosureAndWpCompatInSliceVM(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+trait DefaultBehavior {
+    public function label() { return 'from-trait'; }
+    public function onlyTrait() { return 'trait-only'; }
+}
+class BaseItem {
+    public function label() { return 'from-parent'; }
+}
+class OverrideItem extends BaseItem {
+    use DefaultBehavior;
+    public function label() { return 'from-class'; }
+}
+class InheritTraitItem extends BaseItem {
+    use DefaultBehavior;
+}
+class SecretBox {
+    private $secret = 's3cr3t';
+    public function reveal() { return $this->secret; }
+}
+
+$emptyA = [];
+$emptyB = [];
+$arr1 = ['a' => 1, 'b' => 2];
+$arr2 = ['a' => 1, 'b' => 2];
+$arrReordered = ['b' => 2, 'a' => 1];
+
+$box = new SecretBox();
+$reader = Closure::bind(function () { return $this->secret; }, $box, SecretBox::class);
+$fromCb = Closure::fromCallable([$box, 'reveal']);
+
+$merged = array_merge_recursive(['k' => ['a' => 1]], ['k' => ['b' => 2]]);
+
+wp_register_script('demo-remove', '/demo.js', [], '1.0', false);
+wp_enqueue_script('demo-remove');
+$wasEnqueued = wp_script_is('demo-remove', 'enqueued');
+wp_dequeue_script('demo-remove');
+$afterDequeue = wp_script_is('demo-remove', 'enqueued');
+
+$deepCleaned = wp_kses_post_deep(['nonce' => 'abc123', 'nested' => ['html' => '<b>ok</b><script>bad()</script>']]);
+
+echo json_encode([
+    'empty_strict_eq' => ($emptyA === $emptyB),
+    'empty_strict_neq' => ([] !== $emptyA),
+    'arr_strict_eq' => ($arr1 === $arr2),
+    'arr_order_neq' => ($arr1 !== $arrReordered),
+    'class_overrides_trait' => (new OverrideItem())->label(),
+    'trait_overrides_parent' => (new InheritTraitItem())->label(),
+    'trait_method' => (new OverrideItem())->onlyTrait(),
+    'closure_bind' => $reader(),
+    'closure_from_callable' => $fromCb(),
+    'ucwords_sep' => ucwords('foo-bar_baz', '-_'),
+    'merge_rec_a' => $merged['k']['a'],
+    'merge_rec_b' => $merged['k']['b'],
+    'has_reveal' => in_array('reveal', get_class_methods(SecretBox::class), true),
+    'was_enqueued' => $wasEnqueued,
+    'after_dequeue' => $afterDequeue,
+    'deep_nonce' => $deepCleaned['nonce'],
+    'deep_html' => $deepCleaned['nested']['html'],
+]);
+`
+	astFile, err := parser.ParseSource(ctx, "compat.php", phpCode)
+	if err != nil || len(astFile.Errors) > 0 {
+		t.Fatalf("parse php: err=%v errs=%v", err, astFile.Errors)
+	}
+	tmpDir := t.TempDir()
+	for _, sub := range []string{"php-rt", "wp-sdk"} {
+		srcDir := filepath.Join(repoRoot, "runtime", sub)
+		entries, _ := os.ReadDir(srcDir)
+		_ = os.MkdirAll(filepath.Join(tmpDir, sub), 0o755)
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+				data, _ := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+				_ = os.WriteFile(filepath.Join(tmpDir, sub, ent.Name()), data, 0o644)
+			}
+		}
+	}
+	tsCode, _ := EmitFile(*astFile, "compat.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "compat.ts"), []byte(tsCode), 0o644)
+
+	runner := `
+import { PhpContext } from "./php-rt/context.ts";
+import { HostBridge } from "./wp-sdk/bridge.ts";
+import { installWordPressAPI } from "./wp-sdk/wp_api.ts";
+import { register } from "./compat.ts";
+const ctx = new PhpContext();
+const bridge = new HostBridge({ rpcUrl: "", token: "", homeUrl: "http://localhost:8080", siteUrl: "http://localhost:8080", themeSlug: "", parentThemeSlug: "" });
+const state = { query: null, posts: [], postIdx: -1, currentPost: null, user: null, themeSlug: "", parentThemeSlug: "", isAdmin: false };
+installWordPressAPI(ctx, bridge, state);
+register(ctx);
+ctx.requireFile("compat.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "run.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "npx.cmd", "--yes", "@slicevm/cli", "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, "npx", "--yes", "@slicevm/cli", "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s", err, string(outBytes))
+	}
+	gotStr := strings.TrimSpace(string(outBytes))
+	for _, want := range []string{
+		`"empty_strict_eq":true`,
+		`"empty_strict_neq":false`,
+		`"arr_strict_eq":true`,
+		`"arr_order_neq":true`,
+		`"class_overrides_trait":"from-class"`,
+		`"trait_overrides_parent":"from-trait"`,
+		`"trait_method":"trait-only"`,
+		`"closure_bind":"s3cr3t"`,
+		`"closure_from_callable":"s3cr3t"`,
+		`"ucwords_sep":"Foo-Bar_Baz"`,
+		`"merge_rec_a":1`,
+		`"merge_rec_b":2`,
+		`"has_reveal":true`,
+		`"was_enqueued":true`,
+		`"after_dequeue":false`,
+		`"deep_nonce":"abc123"`,
+		`"deep_html":"<b>ok</b>bad()"`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing %s in output:\n%s", want, gotStr)
+		}
+	}
+}

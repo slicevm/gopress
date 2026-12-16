@@ -193,9 +193,10 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 		}
 	}
 
-	// Apply any traits used by this class (both instance and static methods)
+	// Apply any traits used by this class (PHP precedence: own class methods override trait methods,
+	// while trait methods override inherited parent class methods).
 	for _, tr := range traitUses {
-		e.line("{ const __tr = $ctx.getClass(%s); if (__tr) { Object.assign(%s.prototype, __tr); Object.assign(%s, __tr); } }", jsStr(tr), jsCls, jsCls)
+		e.line("{ const __tr = $ctx.getClass(%s); if (__tr) { for (const __k of Object.keys(__tr)) { if (!Object.prototype.hasOwnProperty.call(%s.prototype, __k)) %s.prototype[__k] = __tr[__k]; if (!Object.prototype.hasOwnProperty.call(%s, __k)) %s[__k] = __tr[__k]; } } }", jsStr(tr), jsCls, jsCls, jsCls, jsCls)
 	}
 
 	if !isAnon {

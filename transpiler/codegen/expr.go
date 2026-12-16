@@ -215,9 +215,17 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 	case "Expr_BinaryOp_NotEqual":
 		return fmt.Sprintf("!phpEq(%s, %s)", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
 	case "Expr_BinaryOp_Identical":
-		return fmt.Sprintf("(deref(%s) === deref(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		ln, rn := asNode(n["left"]), asNode(n["right"])
+		if isDefinitelyNonArray(ln) || isDefinitelyNonArray(rn) {
+			return fmt.Sprintf("(deref(%s) === deref(%s))", e.emitExpr(ln), e.emitExpr(rn))
+		}
+		return fmt.Sprintf("phpStrictEq(%s, %s)", e.emitExpr(ln), e.emitExpr(rn))
 	case "Expr_BinaryOp_NotIdentical":
-		return fmt.Sprintf("(deref(%s) !== deref(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
+		ln, rn := asNode(n["left"]), asNode(n["right"])
+		if isDefinitelyNonArray(ln) || isDefinitelyNonArray(rn) {
+			return fmt.Sprintf("(deref(%s) !== deref(%s))", e.emitExpr(ln), e.emitExpr(rn))
+		}
+		return fmt.Sprintf("!phpStrictEq(%s, %s)", e.emitExpr(ln), e.emitExpr(rn))
 	case "Expr_BinaryOp_Smaller":
 		return fmt.Sprintf("(phpNum(%s) < phpNum(%s))", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
 	case "Expr_BinaryOp_SmallerOrEqual":
@@ -862,6 +870,10 @@ func (e *Emitter) emitClosure(n astbridge.Node) string {
 	var fnExpr string
 	if cScope.isGenerator {
 		fnExpr = fmt.Sprintf("((%s) => new PhpGenerator((function*() {\n%s%s%s})))", paramsSig, paramSetup, hoisted.String(), body)
+	} else if cScope.inClass == "" {
+		// Outside a class, emit a regular ES2022 function (no TS-only `this: any` annotation
+		// so lazy_mods.bin compiles cleanly in pure JS) so Closure::bind() / call() can rebind `this`.
+		fnExpr = fmt.Sprintf("(function(%s) {\n%s%s%s})", paramsSig, paramSetup, hoisted.String(), body)
 	} else {
 		fnExpr = fmt.Sprintf("((%s) => {\n%s%s%s})", paramsSig, paramSetup, hoisted.String(), body)
 	}
@@ -1021,4 +1033,27 @@ var pureValueBuiltins = map[string]bool{
 	"wp_nonce_field": true, "wp_create_nonce": true, "wp_verify_nonce": true,
 	"wp_enqueue_script": true, "wp_enqueue_style": true, "wp_register_script": true, "wp_register_style": true,
 	"wp_localize_script": true, "register_rest_route": true, "add_shortcode": true,
+}
+
+// isDefinitelyNonArray reports whether a PHP AST expression is statically guaranteed to evaluate
+// to a non-array value (scalar, null, bool, int, float, string) so `===`/`!==` can emit a zero-overhead
+// JS strict comparison instead of calling phpStrictEq() for PHP array value equality.
+func isDefinitelyNonArray(n astbridge.Node) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Type() {
+	case "Scalar_String", "Scalar_LNumber", "Scalar_Int", "Scalar_DNumber", "Scalar_Float",
+		"Scalar_Encapsed", "Scalar_MagicConst_Class", "Scalar_MagicConst_Dir", "Scalar_MagicConst_File",
+		"Scalar_MagicConst_Function", "Scalar_MagicConst_Line", "Scalar_MagicConst_Method",
+		"Scalar_MagicConst_Namespace", "Scalar_MagicConst_Trait",
+		"Expr_BinaryOp_Concat", "Expr_BooleanNot", "Expr_UnaryMinus", "Expr_UnaryPlus",
+		"Expr_Cast_String", "Expr_Cast_Int", "Expr_Cast_Double", "Expr_Cast_Bool",
+		"Expr_Isset", "Expr_Empty", "Expr_Instanceof":
+		return true
+	case "Expr_ConstFetch":
+		name := strings.ToLower(strings.TrimLeft(extractName(asNode(n["name"])), `\`))
+		return name == "true" || name == "false" || name == "null"
+	}
+	return false
 }

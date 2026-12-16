@@ -182,3 +182,24 @@ func TestFullWordPressExecutionLifecycle(t *testing.T) {
 		t.Fatalf("init early-exit + raw body + shutdown failed: code=%d body=%s raw=%q shutdowns=%d", wInit.Code, wInit.Body.String(), capturedRaw, shutdownCount)
 	}
 }
+
+func TestParseNestedFormValues(t *testing.T) {
+	vals := map[string][]string{
+		"action":                            {"heartbeat"},
+		"screen_id":                         {"post"},
+		"data[elementor_post_lock][post_ID]": {"100"},
+		"data[wp_autosave][post_id]":        {"100"},
+	}
+	parsed := parseNestedFormValues(vals)
+	if parsed["action"] != "heartbeat" {
+		t.Fatalf("expected action=heartbeat, got %v", parsed["action"])
+	}
+	dataMap, ok := parsed["data"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected nested data map, got %T", parsed["data"])
+	}
+	lockMap, ok := dataMap["elementor_post_lock"].(map[string]any)
+	if !ok || lockMap["post_ID"] != "100" {
+		t.Fatalf("expected data[elementor_post_lock][post_ID]=100, got %#v", dataMap["elementor_post_lock"])
+	}
+}

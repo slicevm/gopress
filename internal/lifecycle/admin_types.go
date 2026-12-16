@@ -109,4 +109,5 @@ type AdminNavNode struct {
 type AdminRuntimeBridge interface {
 	DiscoverAdminMenus(ctx context.Context, user *auth.User) ([]AdminMenuItem, error)
 	RenderAdminPage(ctx context.Context, req AdminPageRequest) (*AdminPageResult, error)
+	ApplyAdminFilter(ctx context.Context, tag string, val any, args []any) (any, error)
 }

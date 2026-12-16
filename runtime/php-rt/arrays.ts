@@ -382,28 +382,25 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
       return acc;
     },
     array_merge_recursive: (...arrs) => {
-      const out = new PhpArray();
-      for (const raw of arrs) {
-        for (const [k, v] of PhpArray.from(deref(raw)).entries()) {
-          if (typeof k === "number") out.push(v);
-          else if (out.has(k)) {
+      const mergeRec = (a: PhpArray, b: PhpArray): PhpArray => {
+        const out = a.clone();
+        for (const [k, v] of b.entries()) {
+          if (typeof k === "number") {
+            out.push(v);
+          } else if (out.has(k)) {
             const cur = out.get(k);
-            if (cur instanceof PhpArray && v instanceof PhpArray) {
-              const merged = cur.clone();
-              for (const [ck, cv] of v.entries()) {
-                if (typeof ck === "number") merged.push(cv);
-                else merged.set(ck, cv);
-              }
-              out.set(k, merged);
-            } else {
-              out.set(k, PhpArray.from([cur, v]));
-            }
+            const curArr = cur instanceof PhpArray ? cur : PhpArray.from([cur]);
+            const vArr = v instanceof PhpArray ? v : PhpArray.from([v]);
+            out.set(k, mergeRec(curArr, vArr));
           } else {
             out.set(k, v);
           }
         }
-      }
-      return out;
+        return out;
+      };
+      let acc = new PhpArray();
+      for (const raw of arrs) acc = mergeRec(acc, PhpArray.from(deref(raw)));
+      return acc;
     },
     array_reduce: (arr, cb, init = null) => {
       let acc = init;

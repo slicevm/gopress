@@ -21,9 +21,32 @@ export class WP_Post_Type {
   menu_icon = "";
   menu_position = 0;
   _builtin = false;
+  capability_type = "post";
+  cap: Record<string, string> = {};
   [key: string]: any;
   constructor(init?: Record<string, any>) {
     if (init && typeof init === "object") Object.assign(this, init);
+    const capType = typeof this.capability_type === "string" && this.capability_type ? this.capability_type : (this.name === "page" ? "page" : "post");
+    const plural = capType === "page" ? "pages" : `${capType}s`;
+    if (!this.cap || Object.keys(this.cap).length === 0) {
+      this.cap = {
+        edit_post: `edit_${capType}`,
+        read_post: `read_${capType}`,
+        delete_post: `delete_${capType}`,
+        edit_posts: `edit_${plural}`,
+        edit_others_posts: `edit_others_${plural}`,
+        delete_posts: `delete_${plural}`,
+        publish_posts: `publish_${plural}`,
+        read_private_posts: `read_private_${plural}`,
+        read: "read",
+        delete_private_posts: `delete_private_${plural}`,
+        delete_published_posts: `delete_published_${plural}`,
+        delete_others_posts: `delete_others_${plural}`,
+        edit_private_posts: `edit_private_${plural}`,
+        edit_published_posts: `edit_published_${plural}`,
+        create_posts: `edit_${plural}`,
+      };
+    }
   }
 }
 
@@ -187,6 +210,7 @@ export interface RequestState {
   themeSlug: string;
   parentThemeSlug: string;
   isAdmin: boolean;
+  extraBodyClasses?: string[];
 }
 
 // WordPress Core _wp_specialchars(..., ENT_QUOTES, 'UTF-8', false):

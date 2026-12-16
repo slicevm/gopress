@@ -18,19 +18,28 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
   };
 
   ctx.defineFn("get_header", (name = "") => {
-    ctx.callFn("do_action", ["get_header", name]);
-    if (name && requireThemeFile(`header-${phpStr(name)}.php`)) return;
-    requireThemeFile("header.php");
+    const n = phpStr(name);
+    ctx.callFn("do_action", ["get_header", n]);
+    if (n && requireThemeFile(`header-${n}.php`)) return;
+    if (requireThemeFile("header.php")) return;
+    const remote = bridge.callHost("render_theme_part", { kind: "header", name: n });
+    if (typeof remote === "string" && remote) ctx.echo(remote);
   });
   ctx.defineFn("get_footer", (name = "") => {
-    ctx.callFn("do_action", ["get_footer", name]);
-    if (name && requireThemeFile(`footer-${phpStr(name)}.php`)) return;
-    requireThemeFile("footer.php");
+    const n = phpStr(name);
+    ctx.callFn("do_action", ["get_footer", n]);
+    if (n && requireThemeFile(`footer-${n}.php`)) return;
+    if (requireThemeFile("footer.php")) return;
+    const remote = bridge.callHost("render_theme_part", { kind: "footer", name: n });
+    if (typeof remote === "string" && remote) ctx.echo(remote);
   });
   ctx.defineFn("get_sidebar", (name = "") => {
-    ctx.callFn("do_action", ["get_sidebar", name]);
-    if (name && requireThemeFile(`sidebar-${phpStr(name)}.php`)) return;
-    requireThemeFile("sidebar.php");
+    const n = phpStr(name);
+    ctx.callFn("do_action", ["get_sidebar", n]);
+    if (n && requireThemeFile(`sidebar-${n}.php`)) return;
+    if (requireThemeFile("sidebar.php")) return;
+    const remote = bridge.callHost("render_theme_part", { kind: "sidebar", name: n });
+    if (typeof remote === "string" && remote) ctx.echo(remote);
   });
   ctx.defineFn("get_template_part", (slug: string, name = "", args: any = new PhpArray()) => {
     const s = phpStr(slug);
@@ -96,51 +105,41 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
       : siteName;
     ctx.echo(`<title>${title}</title>\n`);
     ctx.callFn("do_action", ["wp_head"]);
-    // Print cross-sandbox plugin stylesheets/scripts collected by Go Core BEFORE theme stylesheets
-    // so active theme CSS cascades after plugin defaults (canonical WordPress order).
-    const localStyleHandles = bridge.enqueuedStyles.map((s) => s.handle);
-    const localScriptHandles = bridge.enqueuedScripts.filter((s) => !s.inFooter).map((s) => s.handle);
-    const crossHead = bridge.callHost("render_enqueued_assets", {
-      in_footer: false,
-      exclude_styles: localStyleHandles,
-      exclude_scripts: localScriptHandles,
-    });
-    if (crossHead && typeof crossHead === "object") {
-      if (typeof crossHead.styles_html === "string" && crossHead.styles_html) ctx.echo(crossHead.styles_html);
-      if (typeof crossHead.scripts_html === "string" && crossHead.scripts_html) ctx.echo(crossHead.scripts_html);
-    }
-    for (const s of bridge.enqueuedStyles) {
-      if (s.src) {
-        const href = s.ver ? `${s.src}${s.src.includes("?") ? "&" : "?"}ver=${encodeURIComponent(s.ver)}` : s.src;
-        ctx.echo(`<link rel='stylesheet' id='${escHtml(s.handle)}-css' href='${escUrl(href)}' media='${escHtml(s.media)}' />\n`);
-      }
-      const inline = bridge.inlineStyles.get(s.handle);
-      if (inline && inline.length > 0) {
-        ctx.echo(`<style id='${escHtml(s.handle)}-inline-css'>\n${inline.join("\n")}\n</style>\n`);
+    if (!state.isAdmin) {
+      // Print cross-sandbox plugin stylesheets/scripts collected by Go Core BEFORE theme stylesheets
+      // so active theme CSS cascades after plugin defaults (canonical WordPress order).
+      const localStyleHandles = bridge.enqueuedStyles.map((s) => s.handle);
+      const localScriptHandles = bridge.enqueuedScripts.filter((s) => !s.inFooter).map((s) => s.handle);
+      const crossHead = bridge.callHost("render_enqueued_assets", {
+        in_footer: false,
+        exclude_styles: localStyleHandles,
+        exclude_scripts: localScriptHandles,
+      });
+      if (crossHead && typeof crossHead === "object") {
+        if (typeof crossHead.styles_html === "string" && crossHead.styles_html) ctx.echo(crossHead.styles_html);
+        if (typeof crossHead.scripts_html === "string" && crossHead.scripts_html) ctx.echo(crossHead.scripts_html);
       }
     }
-    for (const s of bridge.enqueuedScripts) {
-      if (!s.inFooter && s.src) {
-        ctx.echo(`<script src='${escUrl(s.src)}' id='${escHtml(s.handle)}-js'></script>\n`);
-      }
-    }
+    renderLocalStyles();
+    renderLocalScripts(false);
   });
   ctx.defineFn("wp_footer", () => {
     ctx.callFn("do_action", ["wp_footer"]);
-    const localFooterHandles = bridge.enqueuedScripts.filter((s) => s.inFooter).map((s) => s.handle);
-    const crossFoot = bridge.callHost("render_enqueued_assets", {
-      in_footer: true,
-      exclude_scripts: localFooterHandles,
-    });
-    if (crossFoot && typeof crossFoot === "object" && typeof crossFoot.scripts_html === "string" && crossFoot.scripts_html) {
-      ctx.echo(crossFoot.scripts_html);
+    if (!state.isAdmin) {
+      const localStyleHandles = bridge.enqueuedStyles.map((s) => s.handle);
+      const localFooterHandles = bridge.enqueuedScripts.filter((s) => s.inFooter).map((s) => s.handle);
+      const crossFoot = bridge.callHost("render_enqueued_assets", {
+        in_footer: true,
+        exclude_styles: localStyleHandles,
+        exclude_scripts: localFooterHandles,
+      });
+      if (crossFoot && typeof crossFoot === "object") {
+        if (typeof crossFoot.styles_html === "string" && crossFoot.styles_html) ctx.echo(crossFoot.styles_html);
+        if (typeof crossFoot.scripts_html === "string" && crossFoot.scripts_html) ctx.echo(crossFoot.scripts_html);
+      }
     }
-    for (const loc of bridge.localizedScripts) {
-      ctx.echo(`<script id='${escHtml(loc.handle)}-js-extra'>var ${loc.objectName} = ${JSON.stringify(loc.data)};</script>\n`);
-    }
-    for (const s of bridge.enqueuedScripts) {
-      if (s.inFooter && s.src) ctx.echo(`<script src='${escUrl(s.src)}' id='${escHtml(s.handle)}-js'></script>\n`);
-    }
+    renderLocalStyles();
+    renderLocalScripts(true);
   });
   ctx.defineFn("wp_body_open", () => ctx.callFn("do_action", ["wp_body_open"]));
   ctx.defineFn("get_body_class", (extra: any = "") => {
@@ -150,6 +149,11 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     if (state.query?.IsPage) classes.push("page");
     if (state.query?.IsArchive) classes.push("archive");
     if (state.query?.Is404) classes.push("error404");
+    if (Array.isArray(state.extraBodyClasses)) {
+      for (const c of state.extraBodyClasses) {
+        if (c && !classes.includes(c)) classes.push(c);
+      }
+    }
     if (extra) {
       if (extra instanceof PhpArray) classes.push(...extra.values().map(phpStr));
       else classes.push(...phpStr(extra).split(/\s+/).filter(Boolean));
@@ -172,7 +176,11 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
   });
 
   // Theme Support, Menus & Sidebars
-  ctx.defineFn("add_theme_support", (feat: string, ...args: any[]) => { bridge.themeSupports.set(phpStr(feat), args.length ? args : true); });
+  ctx.defineFn("add_theme_support", (feat: string, ...args: any[]) => {
+    const f = phpStr(feat);
+    bridge.themeSupports.set(f, args.length ? args : true);
+    bridge.callHostOnce(`theme_support:${f}`, "register_theme_support", { feature: f });
+  });
   ctx.defineFn("current_theme_supports", (feat: string) => bridge.themeSupports.has(phpStr(feat)));
   ctx.defineFn("get_theme_support", (feat: string) => {
     const v = bridge.themeSupports.get(phpStr(feat));
@@ -340,16 +348,40 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     }
     return true;
   });
+  ctx.defineFn("wp_dequeue_style", (handle: string) => {
+    const h = phpStr(handle);
+    if (!h) return;
+    bridge.enqueuedStyles = bridge.enqueuedStyles.filter((e) => e.handle !== h);
+  });
+  ctx.defineFn("wp_deregister_style", (handle: string) => {
+    const h = phpStr(handle);
+    if (!h) return;
+    bridge.registeredStyles.delete(h);
+    bridge.enqueuedStyles = bridge.enqueuedStyles.filter((e) => e.handle !== h);
+  });
+  ctx.defineFn("wp_dequeue_script", (handle: string) => {
+    const h = phpStr(handle);
+    if (!h) return;
+    bridge.enqueuedScripts = bridge.enqueuedScripts.filter((e) => e.handle !== h);
+  });
+  ctx.defineFn("wp_deregister_script", (handle: string) => {
+    const h = phpStr(handle);
+    if (!h) return;
+    bridge.registeredScripts.delete(h);
+    bridge.enqueuedScripts = bridge.enqueuedScripts.filter((e) => e.handle !== h);
+  });
   ctx.defineFn("wp_style_is", (handle: string, list = "enqueued") => {
     const h = phpStr(handle);
     const l = phpStr(list) || "enqueued";
     if (l === "registered") return bridge.registeredStyles.has(h);
+    if (l === "done") return bridge.printedStyles.has(h);
     return bridge.enqueuedStyles.some((e) => e.handle === h);
   });
   ctx.defineFn("wp_script_is", (handle: string, list = "enqueued") => {
     const h = phpStr(handle);
     const l = phpStr(list) || "enqueued";
     if (l === "registered") return bridge.registeredScripts.has(h);
+    if (l === "done") return bridge.printedScripts.has(h);
     return bridge.enqueuedScripts.some((e) => e.handle === h);
   });
   ctx.defineFn("wp_localize_script", (handle: string, objName: string, data: any) => {
@@ -362,8 +394,327 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
   });
   ctx.defineFn("wp_script_add_data", () => true);
   ctx.defineFn("wp_set_script_translations", () => true);
-  ctx.defineFn("wp_print_styles", () => true);
-  ctx.defineFn("wp_print_scripts", () => true);
+  // Pre-register WordPress Core canonical default styles & scripts (mirroring wp_default_styles / wp_default_scripts)
+  // so standalone editors & admin_action_* views resolve jQuery, Backbone, Underscore, React, jQuery UI, and @wordpress/* deps.
+  const coreDefaultStyles: Array<[string, string, string[]]> = [
+    ["dashicons", "/wp-includes/css/dashicons.min.css", []],
+    ["buttons", "/wp-includes/css/buttons.min.css", []],
+    ["common", "/wp-admin/css/common.min.css", []],
+    ["forms", "/wp-admin/css/forms.min.css", []],
+    ["wp-color-picker", "/wp-admin/css/color-picker.min.css", []],
+    ["wp-components", "/wp-includes/css/dist/components/style.min.css", ["dashicons"]],
+    ["wp-auth-check", "/wp-includes/css/wp-auth-check.min.css", ["dashicons"]],
+    ["media-views", "/wp-includes/css/media-views.min.css", ["buttons", "dashicons"]],
+    ["imgareaselect", "/wp-includes/js/imgareaselect/imgareaselect.css", []],
+    ["editor-buttons", "/wp-includes/css/editor.min.css", ["dashicons"]],
+  ];
+  for (const [h, rel, deps] of coreDefaultStyles) {
+    if (!bridge.registeredStyles.has(h)) {
+      bridge.registeredStyles.set(h, { handle: h, src: rel, deps, ver: "", media: "all" });
+    }
+  }
+  const coreDefaultScripts: Array<[string, string, string[]]> = [
+    ["jquery-core", "/wp-includes/js/jquery/jquery.min.js", []],
+    ["jquery-migrate", "/wp-includes/js/jquery/jquery-migrate.min.js", ["jquery-core"]],
+    ["jquery", "", ["jquery-core", "jquery-migrate"]],
+    ["underscore", "/wp-includes/js/underscore.min.js", []],
+    ["backbone", "/wp-includes/js/backbone.min.js", ["underscore", "jquery"]],
+    ["wp-util", "/wp-includes/js/wp-util.min.js", ["underscore", "jquery"]],
+    ["wp-backbone", "/wp-includes/js/wp-backbone.min.js", ["backbone", "wp-util"]],
+    ["lodash", "/wp-includes/js/dist/vendor/lodash.min.js", []],
+    ["moment", "/wp-includes/js/dist/vendor/moment.min.js", []],
+    ["regenerator-runtime", "/wp-includes/js/dist/vendor/regenerator-runtime.min.js", []],
+    ["wp-polyfill", "/wp-includes/js/dist/vendor/wp-polyfill.min.js", ["regenerator-runtime"]],
+    ["react", "/wp-includes/js/dist/vendor/react.min.js", []],
+    ["react-dom", "/wp-includes/js/dist/vendor/react-dom.min.js", ["react"]],
+    ["react-jsx-runtime", "/wp-includes/js/dist/vendor/react-jsx-runtime.min.js", ["react"]],
+    ["imagesloaded", "/wp-includes/js/imagesloaded.min.js", []],
+    ["masonry", "/wp-includes/js/masonry.min.js", ["imagesloaded"]],
+    ["hoverIntent", "/wp-includes/js/hoverIntent.min.js", ["jquery"]],
+    ["heartbeat", "/wp-includes/js/heartbeat.min.js", ["jquery", "wp-hooks"]],
+    ["utils", "/wp-includes/js/utils.min.js", []],
+    ["common", "/wp-admin/js/common.min.js", ["jquery", "hoverIntent", "utils", "wp-a11y"]],
+    ["quicktags", "/wp-includes/js/quicktags.min.js", ["jquery"]],
+    ["wplink", "/wp-includes/js/wplink.min.js", ["jquery", "wp-a11y", "wp-i18n", "jquery-ui-autocomplete"]],
+    ["jquery-ui-core", "/wp-includes/js/jquery/ui/core.min.js", ["jquery"]],
+    ["jquery-ui-mouse", "/wp-includes/js/jquery/ui/mouse.min.js", ["jquery-ui-core"]],
+    ["jquery-ui-draggable", "/wp-includes/js/jquery/ui/draggable.min.js", ["jquery-ui-core", "jquery-ui-mouse"]],
+    ["jquery-ui-droppable", "/wp-includes/js/jquery/ui/droppable.min.js", ["jquery-ui-draggable"]],
+    ["jquery-ui-resizable", "/wp-includes/js/jquery/ui/resizable.min.js", ["jquery-ui-core", "jquery-ui-mouse"]],
+    ["jquery-ui-selectable", "/wp-includes/js/jquery/ui/selectable.min.js", ["jquery-ui-core", "jquery-ui-mouse"]],
+    ["jquery-ui-sortable", "/wp-includes/js/jquery/ui/sortable.min.js", ["jquery-ui-core", "jquery-ui-mouse"]],
+    ["jquery-ui-slider", "/wp-includes/js/jquery/ui/slider.min.js", ["jquery-ui-core", "jquery-ui-mouse"]],
+    ["jquery-ui-datepicker", "/wp-includes/js/jquery/ui/datepicker.min.js", ["jquery-ui-core"]],
+    ["jquery-ui-dialog", "/wp-includes/js/jquery/ui/dialog.min.js", ["jquery-ui-core", "jquery-ui-draggable", "jquery-ui-resizable"]],
+    ["jquery-ui-tabs", "/wp-includes/js/jquery/ui/tabs.min.js", ["jquery-ui-core"]],
+    ["jquery-ui-tooltip", "/wp-includes/js/jquery/ui/tooltip.min.js", ["jquery-ui-core"]],
+    ["jquery-ui-menu", "/wp-includes/js/jquery/ui/menu.min.js", ["jquery-ui-core"]],
+    ["jquery-ui-autocomplete", "/wp-includes/js/jquery/ui/autocomplete.min.js", ["jquery-ui-core", "jquery-ui-menu"]],
+    ["jquery-ui-accordion", "/wp-includes/js/jquery/ui/accordion.min.js", ["jquery-ui-core"]],
+    ["jquery-ui-button", "/wp-includes/js/jquery/ui/button.min.js", ["jquery-ui-core"]],
+    ["jquery-ui-progressbar", "/wp-includes/js/jquery/ui/progressbar.min.js", ["jquery-ui-core"]],
+    ["jquery-ui-spinner", "/wp-includes/js/jquery/ui/spinner.min.js", ["jquery-ui-core", "jquery-ui-button"]],
+    ["jquery-ui-widget", "", ["jquery-ui-core"]],
+    ["jquery-ui-position", "", ["jquery-ui-core"]],
+    ["iris", "/wp-admin/js/iris.min.js", ["jquery-ui-draggable", "jquery-ui-slider"]],
+    ["wp-color-picker", "/wp-admin/js/color-picker.min.js", ["iris", "wp-i18n"]],
+    ["wp-hooks", "/wp-includes/js/dist/hooks.min.js", []],
+    ["wp-i18n", "/wp-includes/js/dist/i18n.min.js", ["wp-hooks"]],
+    ["wp-dom-ready", "/wp-includes/js/dist/dom-ready.min.js", []],
+    ["wp-url", "/wp-includes/js/dist/url.min.js", []],
+    ["wp-escape-html", "/wp-includes/js/dist/escape-html.min.js", []],
+    ["wp-html-entities", "/wp-includes/js/dist/html-entities.min.js", []],
+    ["wp-is-shallow-equal", "/wp-includes/js/dist/is-shallow-equal.min.js", []],
+    ["wp-deprecated", "/wp-includes/js/dist/deprecated.min.js", ["wp-hooks"]],
+    ["wp-warning", "/wp-includes/js/dist/warning.min.js", []],
+    ["wp-priority-queue", "/wp-includes/js/dist/priority-queue.min.js", []],
+    ["wp-private-apis", "/wp-includes/js/dist/private-apis.min.js", []],
+    ["wp-a11y", "/wp-includes/js/dist/a11y.min.js", ["wp-dom-ready", "wp-i18n"]],
+    ["wp-dom", "/wp-includes/js/dist/dom.min.js", ["wp-deprecated"]],
+    ["wp-keycodes", "/wp-includes/js/dist/keycodes.min.js", ["wp-i18n"]],
+    ["wp-blob", "/wp-includes/js/dist/blob.min.js", []],
+    ["wp-undo-manager", "/wp-includes/js/dist/undo-manager.min.js", ["wp-is-shallow-equal"]],
+    ["wp-element", "/wp-includes/js/dist/element.min.js", ["react", "react-dom", "react-jsx-runtime", "wp-escape-html"]],
+    ["wp-theme", "/wp-includes/js/dist/theme.min.js", ["wp-element", "wp-private-apis"]],
+    ["wp-primitives", "/wp-includes/js/dist/primitives.min.js", ["wp-element"]],
+    ["wp-compose", "/wp-includes/js/dist/compose.min.js", ["react", "react-jsx-runtime", "wp-deprecated", "wp-dom", "wp-element", "wp-is-shallow-equal", "wp-keycodes", "wp-priority-queue", "wp-private-apis", "wp-undo-manager"]],
+    ["wp-redux-routine", "/wp-includes/js/dist/redux-routine.min.js", []],
+    ["wp-data", "/wp-includes/js/dist/data.min.js", ["wp-compose", "wp-deprecated", "wp-element", "wp-is-shallow-equal", "wp-priority-queue", "wp-private-apis", "wp-redux-routine"]],
+    ["wp-api-fetch", "/wp-includes/js/dist/api-fetch.min.js", ["wp-hooks", "wp-i18n", "wp-private-apis", "wp-url"]],
+    ["wp-date", "/wp-includes/js/dist/date.min.js", ["moment", "wp-deprecated"]],
+    ["wp-rich-text", "/wp-includes/js/dist/rich-text.min.js", ["wp-a11y", "wp-deprecated", "wp-element", "wp-escape-html", "wp-i18n", "wp-keycodes", "wp-private-apis"]],
+    ["wp-notices", "/wp-includes/js/dist/notices.min.js", ["wp-a11y", "wp-data"]],
+    ["wp-components", "/wp-includes/js/dist/components.min.js", ["react", "react-dom", "react-jsx-runtime", "wp-a11y", "wp-compose", "wp-date", "wp-deprecated", "wp-dom", "wp-element", "wp-escape-html", "wp-hooks", "wp-html-entities", "wp-i18n", "wp-is-shallow-equal", "wp-keycodes", "wp-primitives", "wp-private-apis", "wp-rich-text", "wp-theme", "wp-warning"]],
+    ["wp-core-data", "/wp-includes/js/dist/core-data.min.js", ["wp-api-fetch", "wp-data", "wp-deprecated", "wp-html-entities", "wp-private-apis", "wp-url"]],
+    ["wp-blocks", "/wp-includes/js/dist/blocks.min.js", ["wp-blob", "wp-data", "wp-deprecated", "wp-dom", "wp-element", "wp-hooks", "wp-html-entities", "wp-i18n", "wp-is-shallow-equal", "wp-private-apis", "wp-rich-text", "wp-warning"]],
+    ["wp-plugins", "/wp-includes/js/dist/plugins.min.js", ["wp-compose", "wp-deprecated", "wp-element", "wp-hooks", "wp-is-shallow-equal", "wp-primitives"]],
+    ["wp-preferences", "/wp-includes/js/dist/preferences.min.js", ["wp-data", "wp-deprecated", "wp-private-apis"]],
+    ["wp-viewport", "/wp-includes/js/dist/viewport.min.js", ["wp-compose", "wp-data", "wp-element"]],
+    ["wp-wordcount", "/wp-includes/js/dist/wordcount.min.js", []],
+    ["wp-shortcode", "/wp-includes/js/dist/shortcode.min.js", []],
+    ["wp-autop", "/wp-includes/js/dist/autop.min.js", []],
+    ["wp-token-list", "/wp-includes/js/dist/token-list.min.js", []],
+    ["wp-keyboard-shortcuts", "/wp-includes/js/dist/keyboard-shortcuts.min.js", ["wp-data", "wp-element", "wp-keycodes"]],
+    ["wp-commands", "/wp-includes/js/dist/commands.min.js", ["react-jsx-runtime", "wp-components", "wp-data", "wp-element", "wp-i18n", "wp-keyboard-shortcuts", "wp-keycodes", "wp-primitives", "wp-private-apis"]],
+    ["wp-router", "/wp-includes/js/dist/router.min.js", ["react-jsx-runtime", "wp-element", "wp-private-apis", "wp-url"]],
+    ["wp-auth-check", "/wp-includes/js/wp-auth-check.min.js", ["heartbeat"]],
+    ["shortcode", "/wp-includes/js/shortcode.min.js", ["underscore"]],
+    ["wp-api-request", "/wp-includes/js/api-request.min.js", ["jquery"]],
+    ["clipboard", "/wp-includes/js/clipboard.min.js", []],
+    ["media-models", "/wp-includes/js/media-models.min.js", ["wp-backbone"]],
+    ["media-views", "/wp-includes/js/media-views.min.js", ["utils", "media-models", "jquery-ui-sortable", "wp-api-request", "wp-a11y", "clipboard"]],
+    ["media-editor", "/wp-includes/js/media-editor.min.js", ["shortcode", "media-views"]],
+    ["editor", "/wp-admin/js/editor.min.js", ["utils", "jquery"]],
+  ];
+  for (const [h, rel, deps] of coreDefaultScripts) {
+    if (!bridge.registeredScripts.has(h)) {
+      bridge.registeredScripts.set(h, { handle: h, src: rel, deps, ver: "", inFooter: false });
+    }
+  }
+  // Canonical WordPress Core wp_editor() (wp-includes/general-template.php + class-wp-editor.php)
+  ctx.defineFn("wp_editor", (content: any = "", editorId: any = "content", settings: any = new PhpArray()) => {
+    const id = phpStr(editorId) || "content";
+    const s = settings instanceof PhpArray ? settings : PhpArray.from(deref(settings) ?? {});
+    const name = phpStr(s.get("textarea_name") ?? id) || id;
+    const rows = phpInt(s.get("textarea_rows") ?? 10) || 10;
+    const edClass = phpStr(s.get("editor_class") ?? "");
+    const safeId = escHtml(id);
+    const safeName = escHtml(name);
+    ctx.callFn("wp_enqueue_script", ["quicktags"]);
+    ctx.callFn("wp_localize_script", [
+      "quicktags",
+      "quicktagsL10n",
+      PhpArray.from({
+        closeAllOpenTags: "Close all open tags",
+        closeTags: "close tags",
+        enterURL: "Enter the URL",
+        enterImageURL: "Enter the URL of the image",
+        enterImageDescription: "Enter a description of the image",
+        textdirection: "text direction",
+        toggleTextdirection: "Toggle Editor Text Direction",
+        dfw: "Distraction-free writing mode",
+        strong: "Bold",
+        strongClose: "Close bold tag",
+        em: "Italic",
+        emClose: "Close italic tag",
+        link: "Insert link",
+        blockquote: "Blockquote",
+        blockquoteClose: "Close blockquote tag",
+        del: "Deleted text (strikethrough)",
+        delClose: "Close deleted text tag",
+        ins: "Inserted text",
+        insClose: "Close inserted text tag",
+        image: "Insert image",
+        ul: "Bulleted list",
+        ulClose: "Close bulleted list tag",
+        ol: "Numbered list",
+        olClose: "Close numbered list tag",
+        li: "List item",
+        liClose: "Close list item tag",
+        code: "Code",
+        codeClose: "Close code tag",
+        more: "Insert Read More tag",
+      }),
+    ]);
+    ctx.callFn("wp_enqueue_script", ["wplink"]);
+    ctx.callFn("wp_enqueue_script", ["editor"]);
+    ctx.echo(
+      `<div id="wp-${safeId}-wrap" class="wp-core-ui wp-editor-wrap html-active">` +
+        `<div id="wp-${safeId}-editor-container" class="wp-editor-container">` +
+        `<textarea class="wp-editor-area ${escHtml(edClass)}" rows="${rows}" autocomplete="off" cols="40" name="${safeName}" id="${safeId}">${escHtml(phpStr(content))}</textarea>` +
+        `</div></div>`
+    );
+  });
+
+  const escAssetAttr = (s: string) =>
+    s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const resolveAssetUrl = (src: string, ver: string): string => {
+    if (!src) return "";
+    let full = src;
+    if (full.startsWith("/")) {
+      const base = (bridge.cfg.siteUrl || "").replace(/\/+$/, "");
+      if (base) full = base + full;
+    }
+    return ver ? `${full}${full.includes("?") ? "&" : "?"}ver=${encodeURIComponent(ver)}` : full;
+  };
+  const expandLocalQueue = <T extends { handle: string; deps?: string[] }>(
+    queue: T[],
+    reg: Map<string, T>
+  ): T[] => {
+    const out: T[] = [];
+    const seen = new Set<string>();
+    const visiting = new Set<string>();
+    const visit = (item: T) => {
+      if (!item || !item.handle || seen.has(item.handle) || visiting.has(item.handle)) return;
+      visiting.add(item.handle);
+      for (const dep of item.deps ?? []) {
+        const d = reg.get(dep);
+        if (d) visit(d);
+      }
+      visiting.delete(item.handle);
+      seen.add(item.handle);
+      out.push(item);
+    };
+    for (const item of queue) visit(item);
+    return out;
+  };
+  const renderLocalStyles = (handles?: any): string[] => {
+    const printed: string[] = [];
+    const roots = handles
+      ? (handles instanceof PhpArray ? handles.values().map(phpStr) : [phpStr(handles)])
+          .map((h) => bridge.enqueuedStyles.find((s) => s.handle === h) || bridge.registeredStyles.get(h))
+          .filter(Boolean) as any[]
+      : bridge.enqueuedStyles;
+    const list = expandLocalQueue(roots, bridge.registeredStyles);
+    for (const st of list) {
+      if (!st || bridge.printedStyles.has(st.handle)) continue;
+      bridge.printedStyles.add(st.handle);
+      printed.push(st.handle);
+      if (st.src) {
+        const href = resolveAssetUrl(st.src, st.ver);
+        ctx.echo(`<link rel='stylesheet' id='${escAssetAttr(st.handle)}-css' href='${escAssetAttr(href)}' media='${escAssetAttr(st.media || "all")}' />\n`);
+      }
+      const inlines = bridge.inlineStyles.get(st.handle);
+      if (inlines && inlines.length > 0) {
+        ctx.echo(`<style id='${escAssetAttr(st.handle)}-inline-css'>\n${inlines.join("\n")}\n</style>\n`);
+      }
+    }
+    return printed;
+  };
+  const emitAdminGlobalsOnce = () => {
+    if (!state.isAdmin || bridge.printedScripts.has("__gp_admin_globals")) return;
+    bridge.printedScripts.add("__gp_admin_globals");
+    const siteBase = (bridge.cfg.siteUrl || "").replace(/\/+$/, "");
+    const restNonce = phpStr(ctx.callFn("wp_create_nonce", ["wp_rest"]));
+    const ajaxUrl = `${siteBase}/wp-admin/admin-ajax.php`;
+    const restRoot = `${siteBase}/wp-json/`;
+    const pagenow = phpStr(ctx.getGlobal("pagenow") || "admin.php");
+    const typenow = phpStr(ctx.getGlobal("typenow") || "");
+    ctx.echo(
+      `<script id='gopress-wp-admin-env'>\n` +
+        `window.ajaxurl = ${JSON.stringify(ajaxUrl)};\n` +
+        `window.pagenow = ${JSON.stringify(pagenow)};\n` +
+        `window.typenow = ${JSON.stringify(typenow)};\n` +
+        `window.adminpage = ${JSON.stringify(pagenow.replace(/\./g, "-"))};\n` +
+        `window.wpApiSettings = ${JSON.stringify({ root: restRoot, nonce: restNonce, versionString: "wp/v2/" })};\n` +
+        `</script>\n`
+    );
+  };
+  const renderLocalScripts = (inFooter: boolean, handles?: any): string[] => {
+    emitAdminGlobalsOnce();
+    const printed: string[] = [];
+    const roots = handles
+      ? (handles instanceof PhpArray ? handles.values().map(phpStr) : [phpStr(handles)])
+          .map((h) => bridge.enqueuedScripts.find((s) => s.handle === h) || bridge.registeredScripts.get(h))
+          .filter(Boolean) as any[]
+      : inFooter
+        ? bridge.enqueuedScripts
+        : bridge.enqueuedScripts.filter((s) => !s.inFooter);
+    const list = expandLocalQueue(roots, bridge.registeredScripts);
+    for (const sc of list) {
+      if (!sc || bridge.printedScripts.has(sc.handle)) continue;
+      bridge.printedScripts.add(sc.handle);
+      printed.push(sc.handle);
+      for (const loc of bridge.localizedScripts) {
+        if (loc.handle === sc.handle && loc.objectName) {
+          ctx.echo(`<script id='${escAssetAttr(sc.handle)}-js-extra'>\nvar ${loc.objectName} = ${JSON.stringify(loc.data ?? {})};\n</script>\n`);
+        }
+      }
+      const inl = bridge.inlineScripts.get(sc.handle);
+      if (inl?.before?.length) {
+        ctx.echo(`<script id='${escAssetAttr(sc.handle)}-js-before'>\n${inl.before.join("\n")}\n</script>\n`);
+      }
+      if (sc.src) {
+        const src = resolveAssetUrl(sc.src, sc.ver);
+        ctx.echo(`<script src='${escAssetAttr(src)}' id='${escAssetAttr(sc.handle)}-js'></script>\n`);
+      }
+      if (sc.handle === "wp-api-fetch") {
+        const siteBase = (bridge.cfg.siteUrl || "").replace(/\/+$/, "");
+        const restNonce = phpStr(ctx.callFn("wp_create_nonce", ["wp_rest"]));
+        const restRoot = `${siteBase}/wp-json/`;
+        const ajaxUrl = `${siteBase}/wp-admin/admin-ajax.php?action=rest-nonce`;
+        ctx.echo(
+          `<script id='wp-api-fetch-js-after'>\n` +
+            `if (window.wp && window.wp.apiFetch) {\n` +
+            `  wp.apiFetch.use( wp.apiFetch.createRootURLMiddleware( ${JSON.stringify(restRoot)} ) );\n` +
+            `  wp.apiFetch.nonceMiddleware = wp.apiFetch.createNonceMiddleware( ${JSON.stringify(restNonce)} );\n` +
+            `  wp.apiFetch.use( wp.apiFetch.nonceMiddleware );\n` +
+            `  wp.apiFetch.use( wp.apiFetch.mediaUploadMiddleware );\n` +
+            `  wp.apiFetch.nonceEndpoint = ${JSON.stringify(ajaxUrl)};\n` +
+            `}\n` +
+            `</script>\n`
+        );
+      }
+      if (inl?.after?.length) {
+        ctx.echo(`<script id='${escAssetAttr(sc.handle)}-js-after'>\n${inl.after.join("\n")}\n</script>\n`);
+      }
+    }
+    return printed;
+  };
+  ctx.defineFn("wp_enqueue_scripts", () => {
+    ctx.callFn("do_action", ["wp_enqueue_scripts"]);
+  });
+  ctx.defineFn("wp_print_styles", (handles: any = false) => {
+    ctx.callFn("do_action", ["wp_print_styles"]);
+    return PhpArray.from(renderLocalStyles(handles || undefined));
+  });
+  ctx.defineFn("wp_print_scripts", (handles: any = false) => {
+    ctx.callFn("do_action", ["wp_print_scripts"]);
+    return PhpArray.from(renderLocalScripts(false, handles || undefined));
+  });
+  ctx.defineFn("wp_print_head_scripts", () => {
+    if (!ctx.callFn("did_action", ["wp_print_scripts"])) {
+      ctx.callFn("do_action", ["wp_print_scripts"]);
+    }
+    return PhpArray.from(renderLocalScripts(false));
+  });
+  ctx.defineFn("wp_print_footer_scripts", () => {
+    ctx.callFn("do_action", ["wp_print_footer_scripts"]);
+    renderLocalStyles();
+    return PhpArray.from(renderLocalScripts(true));
+  });
+  ctx.defineFn("wp_site_icon", () => {});
+  ctx.defineFn("wp_auth_check_html", () => {});
 
   // =========================================================================
   // WordPress Admin Menu, Screen & WP_List_Table Core APIs
@@ -578,13 +929,22 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
     private options: Map<string, any> = new Map();
 
     constructor(id = "admin") {
-      this.id = phpStr(id) || "admin";
+      const raw = phpStr(id) || "admin";
+      this.id = raw.replace(/\.php$/i, "");
       this.base = this.id;
     }
     static get(hookName: any = ""): WP_Screen {
       const id = hookName instanceof WP_Screen ? hookName.id : phpStr(hookName || ctx.getGlobal("hook_suffix") || "admin");
       const scr = new WP_Screen(id);
       scr.post_type = phpStr(ctx.getGlobal("typenow") || "");
+      if (!scr.post_type && scr.base === "post") {
+        const req = ctx.getGlobal("_REQUEST");
+        const pid = req instanceof PhpArray ? Number(req.get("post") || 0) : 0;
+        if (pid > 0) {
+          const p = ctx.callFn("get_post", [pid]);
+          if (p && p.post_type) scr.post_type = phpStr(p.post_type);
+        }
+      }
       scr.taxonomy = phpStr(ctx.getGlobal("taxnow") || "");
       scr.parent_file = phpStr(ctx.getGlobal("parent_file") || "");
       return scr;

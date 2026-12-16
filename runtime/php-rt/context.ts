@@ -5,7 +5,7 @@
  */
 
 import { PhpArray, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpClone, phpMarkByRef } from "./array.ts";
-import { phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpConcat, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsset, phpNum, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSetPath, phpStr, phpVal } from "./coercion.ts";
+import { phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpConcat, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsset, phpNum, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSetPath, phpStr, phpStrictEq, phpVal } from "./coercion.ts";
 import { buildPhpStdlib, formatPhpDate, phpUnserialize } from "./stdlib.ts";
 import { installReflectionClasses } from "./reflection.ts";
 
@@ -59,6 +59,18 @@ export function phpMethod(obj: any, name: string, args: any[]): any {
   }
   // PHP Magic Methods: __callStatic (when target is a class constructor) or __call (instance)
   if (typeof obj === "function") {
+    const lowName = name.toLowerCase();
+    if (lowName === "bindto") {
+      const newThis = deref(args[0]);
+      if (newThis && typeof newThis === "object") {
+        return (...callArgs: any[]) => obj.apply(newThis, callArgs);
+      }
+      return obj;
+    }
+    if (lowName === "call") {
+      const newThis = deref(args[0]);
+      return obj.apply(newThis, args.slice(1));
+    }
     if (typeof obj.__m___callStatic === "function") return obj.__m___callStatic(name, PhpArray.from(args));
     if (typeof obj.__callStatic === "function") return obj.__callStatic(name, PhpArray.from(args));
   } else {
@@ -187,6 +199,43 @@ export class PhpContext {
       const id = this.callFn("spl_object_id", [obj]);
       return String(id).padStart(32, "0");
     });
+    this.defineFn("get_class_methods", (objOrCls: any) => {
+      objOrCls = deref(objOrCls);
+      const cls = typeof objOrCls === "string" ? this.getClass(objOrCls, true) : typeof objOrCls === "function" ? objOrCls : objOrCls?.constructor;
+      if (!cls) return null;
+      const seen = new Set<string>();
+      const out: string[] = [];
+      const addName = (raw: string) => {
+        if (!raw || raw === "constructor" || raw === "__php_init_props") return;
+        const clean = raw.startsWith("__m_") ? raw.slice(4) : raw;
+        if (!clean || clean.startsWith("__php_") || clean.startsWith("__gp_")) return;
+        const low = clean.toLowerCase();
+        if (!seen.has(low)) {
+          seen.add(low);
+          out.push(clean);
+        }
+      };
+      let cur: any = cls;
+      while (cur && cur !== Function.prototype && cur !== Object.prototype) {
+        if (cur.__php_meta?.m && typeof cur.__php_meta.m === "object") {
+          for (const [mName, info] of Object.entries<any>(cur.__php_meta.m)) {
+            // Public methods (exclude private 4 / protected 2 when inspected externally, include public 1 or unspecified)
+            const flags = Number(info?.[0] ?? 1);
+            if ((flags & 4) === 0 && (flags & 2) === 0) addName(mName);
+          }
+        }
+        if (cur.prototype) {
+          for (const k of Object.getOwnPropertyNames(cur.prototype)) {
+            if (typeof cur.prototype[k] === "function") addName(k);
+          }
+        }
+        for (const k of Object.getOwnPropertyNames(cur)) {
+          if (k.startsWith("__m_") && typeof cur[k] === "function") addName(k);
+        }
+        cur = Object.getPrototypeOf(cur);
+      }
+      return PhpArray.from(out);
+    });
     this.defineFn("class_implements", (objOrCls: any, autoload = true) => {
       objOrCls = deref(objOrCls);
       const ctor = typeof objOrCls === "string" ? this.getClass(objOrCls, Boolean(autoload)) : objOrCls?.constructor;
@@ -284,7 +333,15 @@ export class PhpContext {
     });
     this.defineFn("get_object_vars", (obj: any) => {
       obj = deref(obj);
-      return obj && typeof obj === "object" ? PhpArray.from(obj) : new PhpArray();
+      if (!obj || typeof obj !== "object") return new PhpArray();
+      if (obj instanceof PhpArray) return obj.clone();
+      const out = new PhpArray();
+      for (const [k, v] of Object.entries(obj)) {
+        if (k.startsWith("__php_") || k.startsWith("__gp_") || k.startsWith("__m_")) continue;
+        if (typeof v === "function") continue;
+        out.set(k, v);
+      }
+      return out;
     });
     this.defineFn("phpversion", () => "8.4.11");
     this.defineFn("php_sapi_name", () => phpStr(this.constants.get("PHP_SAPI") ?? "fpm-fcgi"));
@@ -938,6 +995,30 @@ export class PhpContext {
     this.constants.set("GLOB_BRACE", 1024);
     this.constants.set("GLOB_ONLYDIR", 4096);
     this.constants.set("GLOB_ERR", 1);
+
+    // Canonical PHP Closure class (required by Composer 2.x static autoloaders via Closure::bind)
+    const selfCtx = this;
+    class PhpClosure {
+      static __php_meta = { n: "Closure", p: "", i: [], f: 4, file: "", m: { bind: [9, []], fromCallable: [9, []], bindTo: [1, []], call: [1, []] }, pr: {} };
+      static __m_bind(closure: any, newThis: any = null, _newScope: any = "static") {
+        const fn = deref(closure);
+        const boundThis = deref(newThis);
+        if (typeof fn !== "function") return null;
+        if (boundThis !== null && boundThis !== undefined && typeof boundThis === "object") {
+          return function (this: any, ...args: any[]) {
+            return fn.apply(boundThis, args);
+          };
+        }
+        return fn;
+      }
+      static bind = PhpClosure.__m_bind;
+      static __m_fromCallable(cb: any) {
+        const target = deref(cb);
+        return (...args: any[]) => selfCtx.callCallable(target, args);
+      }
+      static fromCallable = PhpClosure.__m_fromCallable;
+    }
+    this.defineClass("Closure", PhpClosure);
   }
 
   echo(...parts: any[]): void {
@@ -1096,6 +1177,12 @@ export class PhpContext {
 
   isInstanceOf(val: any, clsOrName: any): boolean {
     val = deref(val);
+    if (typeof val === "function") {
+      if (clsOrName === this.classes.get("closure")) return true;
+      const cn = typeof clsOrName === "string" ? clsOrName.replace(/^\\+/, "").toLowerCase() : "";
+      if (cn === "closure") return true;
+      return false;
+    }
     if (val === null || val === undefined || typeof val !== "object") return false;
     if (typeof clsOrName === "function") {
       if (val instanceof clsOrName) return true;
@@ -1276,7 +1363,7 @@ const LAZY_RT_NAMES = [
   "phpClone", "phpConcat", "phpEmpty", "phpEq", "phpFloat", "phpGet", "phpInt", "phpIsset",
   "phpMarkByRef", "phpMethod", "phpMethodHasByRef", "phpNum", "phpParentCall",
   "phpPropEnsureArr", "phpPropGet", "phpPropIsset", "phpPropSet", "phpPropUnset",
-  "phpSet", "phpSetPath", "phpStr", "phpVal",
+  "phpSet", "phpSetPath", "phpStr", "phpStrictEq", "phpVal",
 ];
 
 const LAZY_RT_VALS = [
@@ -1285,7 +1372,7 @@ const LAZY_RT_VALS = [
   phpClone, phpConcat, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsset,
   phpMarkByRef, phpMethod, phpMethodHasByRef, phpNum, phpParentCall,
   phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset,
-  phpSet, phpSetPath, phpStr, phpVal,
+  phpSet, phpSetPath, phpStr, phpStrictEq, phpVal,
 ];
 
 /** Compiles a pre-transpiled pure-JS PHP module body into a cached PhpModuleFn once on demand. */
@@ -1295,5 +1382,5 @@ export function compileLazyModule(jsBody: string): PhpModuleFn {
 }
 
 export * from "./array.ts";
-export { dirtyPropObjs, newPropObjs } from "./coercion.ts";
+export { dirtyPropObjs, newPropObjs, phpStrictEq } from "./coercion.ts";
 export * from "./stdlib.ts";

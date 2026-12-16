@@ -21,3 +21,17 @@ func TestAssetDependencySortingAndLocalization(t *testing.T) {
 		t.Fatalf("missing localized script payload:\n%s", out)
 	}
 }
+
+func TestRegisterDefaultWordPressAssets(t *testing.T) {
+	q := NewQueue()
+	q.RegisterDefaultWordPressAssets("http://127.0.0.1:8099")
+	q.EnqueueScript("wc-settings", "http://127.0.0.1:8099/wp-content/plugins/woocommerce/wc-settings.js", []string{"wp-hooks", "wp-i18n"}, "1.0", false)
+
+	out := q.RenderScripts(false)
+	hooksPos := strings.Index(out, "/wp-includes/js/dist/hooks.min.js")
+	i18nPos := strings.Index(out, "/wp-includes/js/dist/i18n.min.js")
+	wcPos := strings.Index(out, "wc-settings.js")
+	if hooksPos < 0 || i18nPos < 0 || wcPos < 0 || !(hooksPos < i18nPos && i18nPos < wcPos) {
+		t.Fatalf("expected hooks -> i18n -> wc-settings topological order, got:\n%s", out)
+	}
+}

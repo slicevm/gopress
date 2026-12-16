@@ -63,11 +63,36 @@ export function phpEq(a: any, b: any): boolean {
   a = deref(a);
   b = deref(b);
   if (a === b) return true;
-  if (a === null || a === undefined) return b === null || b === undefined || b === false || b === "" || b === 0;
-  if (b === null || b === undefined) return a === false || a === "" || a === 0;
+  if (a instanceof PhpArray && b instanceof PhpArray) {
+    if (a.length !== b.length) return false;
+    for (const [k, v] of a.entries()) {
+      if (!b.has(k) || !phpEq(v, b.get(k))) return false;
+    }
+    return true;
+  }
+  if (a === null || a === undefined) return b === null || b === undefined || b === false || b === "" || b === 0 || (b instanceof PhpArray && b.length === 0);
+  if (b === null || b === undefined) return a === false || a === "" || a === 0 || (a instanceof PhpArray && a.length === 0);
   if (typeof a === "boolean" || typeof b === "boolean") return phpBool(a) === phpBool(b);
   if (typeof a === "number" || typeof b === "number") return phpNum(a) === phpNum(b);
   return String(a) === String(b);
+}
+
+// Canonical PHP === / !==: scalars/objects compare strictly by identity, while PHP arrays
+// compare by value (same keys in the exact same order with strictly identical values).
+export function phpStrictEq(a: any, b: any): boolean {
+  a = deref(a);
+  b = deref(b);
+  if (a === b) return true;
+  if (a instanceof PhpArray && b instanceof PhpArray) {
+    if (a.length !== b.length) return false;
+    const ae = a.entries();
+    const be = b.entries();
+    for (let i = 0; i < ae.length; i++) {
+      if (ae[i][0] !== be[i][0] || !phpStrictEq(ae[i][1], be[i][1])) return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 export function phpAdd(a: any, b: any): any {

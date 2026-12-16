@@ -56,6 +56,31 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   );
   ctx.defineFn("wp_kses_post", (s: any) => wpKses(phpStr(s), ALLOWED_POST_TAGS, DEFAULT_ALLOWED_PROTOCOLS));
   ctx.defineFn("wp_kses_data", (s: any) => wpKses(phpStr(s), ALLOWED_DATA_TAGS, DEFAULT_ALLOWED_PROTOCOLS));
+  const mapDeepValue = (val: any, cb: any, depth = 0): any => {
+    const v = deref(val);
+    if (depth > 32 || v === null || v === undefined) return v;
+    if (v instanceof PhpArray) {
+      const out = new PhpArray();
+      for (const [k, item] of v.entries()) {
+        out.set(k, mapDeepValue(item, cb, depth + 1));
+      }
+      return out;
+    }
+    if (Array.isArray(v)) {
+      return v.map((item) => mapDeepValue(item, cb, depth + 1));
+    }
+    if (typeof v === "object") {
+      for (const k of Object.keys(v)) {
+        if (k.startsWith("__php_") || k.startsWith("__gp_") || k.startsWith("__m_")) continue;
+        v[k] = mapDeepValue(v[k], cb, depth + 1);
+      }
+      return v;
+    }
+    return ctx.callCallable(cb, [v]);
+  };
+  ctx.defineFn("map_deep", (value: any, callback: any) => mapDeepValue(value, callback));
+  ctx.defineFn("wp_kses_post_deep", (data: any) => mapDeepValue(data, "wp_kses_post"));
+  ctx.defineFn("wp_kses_data_deep", (data: any) => mapDeepValue(data, "wp_kses_data"));
   ctx.defineFn("wp_kses_allowed_html", (context: any = "") => allowedHtmlToPhpArray(phpStr(context)));
   ctx.defineFn("wp_kses_bad_protocol", (s: any, protos?: any) => wpKsesBadProtocol(phpStr(s), resolveProtocols(protos)));
   ctx.defineFn("wp_kses_bad_protocol_once", (s: any, protos?: any) => wpKsesBadProtocolOnce(phpStr(s), resolveProtocols(protos)));
@@ -239,6 +264,30 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
     return s;
   });
   ctx.defineFn("sanitize_option", (_opt: any, val: any) => val);
+  // Canonical WordPress Core HTML form attribute helpers (wp-includes/general-template.php)
+  const checkedSelectedHelper = (helper: any, current: any, display: any, type: string): string => {
+    const res = phpStr(deref(helper)) === phpStr(deref(current)) ? ` ${type}='${type}'` : "";
+    if (phpBool(display)) ctx.echo(res);
+    return res;
+  };
+  ctx.defineFn("__checked_selected_helper", (helper: any, current: any, display = true, type = "checked") =>
+    checkedSelectedHelper(helper, current, display, phpStr(type))
+  );
+  ctx.defineFn("checked", (checked: any, current: any = true, display = true) =>
+    checkedSelectedHelper(checked, current, display, "checked")
+  );
+  ctx.defineFn("selected", (selected: any, current: any = true, display = true) =>
+    checkedSelectedHelper(selected, current, display, "selected")
+  );
+  ctx.defineFn("disabled", (disabled: any, current: any = true, display = true) =>
+    checkedSelectedHelper(disabled, current, display, "disabled")
+  );
+  ctx.defineFn("wp_readonly", (readonly: any, current: any = true, display = true) =>
+    checkedSelectedHelper(readonly, current, display, "readonly")
+  );
+  ctx.defineFn("readonly", (readonly: any, current: any = true, display = true) =>
+    checkedSelectedHelper(readonly, current, display, "readonly")
+  );
   ctx.defineFn("wp_list_filter", (list: any, args: any = new PhpArray(), operator = "AND") => {
     const out = new PhpArray();
     const conds = PhpArray.from(deref(args)).entries();

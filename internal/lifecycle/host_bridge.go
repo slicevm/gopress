@@ -12,6 +12,7 @@ import (
 
 	"github.com/gopress/gopress/internal/auth"
 	"github.com/gopress/gopress/internal/db"
+	"github.com/gopress/gopress/internal/hooks"
 	"github.com/gopress/gopress/internal/httpapi"
 	"github.com/gopress/gopress/internal/query"
 	"github.com/gopress/gopress/internal/rest"
@@ -183,7 +184,16 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		if qa.PostsPerPage == 0 {
 			qa.PostsPerPage = 5
 		}
-		wpq, err := e.Repo.Execute(ctx, qa, e.BaseHooks, false)
+		// Canonical WordPress get_posts() defaults suppress_filters => true
+		suppress := true
+		if b, ok := p["suppress_filters"].(bool); ok {
+			suppress = b
+		}
+		var qHooks *hooks.Registry
+		if !suppress {
+			qHooks = e.BaseHooks
+		}
+		wpq, err := e.Repo.Execute(ctx, qa, qHooks, false)
 		if err != nil {
 			return wrapResp(nil, err)
 		}
@@ -197,7 +207,15 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		if qa.PostsPerPage == 0 {
 			qa.PostsPerPage = 10
 		}
-		wpq, err := e.Repo.Execute(ctx, qa, e.BaseHooks, false)
+		suppress := false
+		if b, ok := p["suppress_filters"].(bool); ok {
+			suppress = b
+		}
+		var qHooks *hooks.Registry
+		if !suppress {
+			qHooks = e.BaseHooks
+		}
+		wpq, err := e.Repo.Execute(ctx, qa, qHooks, false)
 		if err != nil {
 			return wrapResp(nil, err)
 		}
@@ -471,6 +489,12 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		e.Repo.RegisterTaxonomy(def)
 		return wrapResp(true, nil)
 
+	case "register_theme_support":
+		if feat := strArg(p, "feature"); feat != "" {
+			e.AddThemeSupport(feat)
+		}
+		return wrapResp(true, nil)
+
 	case "render_enqueued_assets":
 		rc := RequestContextFrom(ctx)
 		if rc == nil || rc.Assets == nil {
@@ -489,10 +513,9 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 				skipScripts[fmt.Sprint(item)] = true
 			}
 		}
-		stylesHTML := ""
-		if !inFooter {
-			stylesHTML = rc.Assets.RenderStylesExcluding(skipStyles)
-		}
+		// Render both wp_head and late-enqueued wp_footer styles (Queue tracks printedStyles to avoid duplicates)
+		// and header/footer scripts (Queue tracks printedScripts and flushes late-enqueued scripts in footer).
+		stylesHTML := rc.Assets.RenderStylesExcluding(skipStyles)
 		scriptsHTML := rc.Assets.RenderScriptsExcluding(inFooter, skipScripts)
 		return wrapResp(map[string]any{
 			"styles_html":  stylesHTML,
@@ -881,6 +904,46 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		}
 		_ = os.Remove(dst)
 		return wrapResp(true, nil)
+
+	case "read_module_file":
+		// Zero-trust read-only bridge for static non-PHP data assets bundled inside wp-content/plugins/ or themes/
+		// (e.g. Elementor Font Awesome SVG JSON maps, WooCommerce block.json/i18n JSON, theme.json).
+		// Security: strictly jailed inside ContentDir/{plugins,themes} and NEVER serves .php/.phtml/dotfiles.
+		rel := strings.TrimPrefix(strings.ReplaceAll(strArg(p, "rel"), `\`, "/"), "/")
+		if e.Cfg.ContentDir == "" || rel == "" ||
+			(!strings.HasPrefix(rel, "plugins/") && !strings.HasPrefix(rel, "themes/")) ||
+			strings.Contains(rel, "/.") || strings.HasPrefix(rel, ".") {
+			return wrapResp(nil, nil)
+		}
+		ext := strings.ToLower(filepath.Ext(rel))
+		switch ext {
+		case ".json", ".svg", ".css", ".js", ".txt", ".xml", ".csv", ".html", ".htm", ".md", ".map", ".mo", ".po", ".yml", ".yaml":
+		default:
+			return wrapResp(nil, nil)
+		}
+		dst, err := security.SafeJoin(e.Cfg.ContentDir, rel)
+		if err != nil {
+			return wrapResp(nil, nil)
+		}
+		raw, err := os.ReadFile(dst)
+		if err != nil {
+			return wrapResp(nil, nil)
+		}
+		return wrapResp(string(raw), nil)
+
+	case "render_theme_part":
+		// Cross-sandbox theme header/footer/part delegation when a plugin template (via template_include,
+		// e.g. WooCommerce archive-product.php) calls get_header() / get_footer() / get_sidebar().
+		e.mu.RLock()
+		rt := e.Runtime
+		e.mu.RUnlock()
+		if tp, ok := rt.(interface {
+			RenderThemePart(ctx context.Context, kind, name string) (string, error)
+		}); ok {
+			html, err := tp.RenderThemePart(ctx, strArg(p, "kind"), strArg(p, "name"))
+			return wrapResp(html, err)
+		}
+		return wrapResp("", nil)
 
 	default:
 		return HostCallResponse{OK: false, Error: "unknown host op: " + req.Op}

@@ -374,7 +374,7 @@ func (e *Emitter) methodMayBeByRef(nameNode any) bool {
 
 // RuntimeImportLine returns the canonical @gopress/php-rt import header used by emitted TS modules and chunks.
 func RuntimeImportLine(rtImport string) string {
-	return fmt.Sprintf("import { PhpArray, PhpContext, PhpExitSignal, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf, phpClone, phpConcat, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsset, phpMarkByRef, phpMethod, phpMethodHasByRef, phpNum, phpParentCall, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSetPath, phpStr, phpVal } from %s;\n", jsStr(rtImport))
+	return fmt.Sprintf("import { PhpArray, PhpContext, PhpExitSignal, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf, phpClone, phpConcat, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsset, phpMarkByRef, phpMethod, phpMethodHasByRef, phpNum, phpParentCall, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSetPath, phpStr, phpStrictEq, phpVal } from %s;\n", jsStr(rtImport))
 }
 
 // EmitModuleStmt transpiles a single FileAST into a standalone `$ctx.registerModule(...)` statement

@@ -16,6 +16,7 @@ import (
 
 	"github.com/gopress/gopress/internal/auth"
 	"github.com/gopress/gopress/internal/lifecycle"
+	"github.com/gopress/gopress/internal/query"
 	"github.com/gopress/gopress/internal/rest"
 	"github.com/gopress/gopress/internal/security"
 )
@@ -42,6 +43,9 @@ func (m *SandboxManager) basePayloadFor(inst *SliceInstance, op string) map[stri
 	if inst == nil || inst.lastOptionsVer.Load() != optsVer {
 		p["options"] = m.engine.Options.Snapshot()
 	}
+	if ts := m.engine.ThemeSupports(); len(ts) > 0 {
+		p["theme_supports"] = ts
+	}
 	return p
 }
 
@@ -61,7 +65,17 @@ func (m *SandboxManager) attachRequestContext(ctx context.Context, payload map[s
 	if rc == nil {
 		return func() {}
 	}
-	_, alreadyStored := m.activeReqs.LoadOrStore(rc.ID, rc)
+	m.activeReqMu.Lock()
+	if m.activeReqs == nil {
+		m.activeReqs = make(map[string]*activeReqEntry)
+	}
+	ent := m.activeReqs[rc.ID]
+	if ent == nil {
+		ent = &activeReqEntry{rc: rc}
+		m.activeReqs[rc.ID] = ent
+	}
+	ent.refs++
+	m.activeReqMu.Unlock()
 	payload["req_id"] = rc.ID
 	if rc.Method != "" {
 		payload["method"] = rc.Method
@@ -93,10 +107,22 @@ func (m *SandboxManager) attachRequestContext(ctx context.Context, payload map[s
 	if q := rc.Query(); q != nil {
 		payload["query"] = q
 	}
-	if alreadyStored {
-		return func() {}
+	if da := rc.DidActionsSnapshot(); len(da) > 0 {
+		payload["did_actions"] = da
 	}
-	return func() { m.activeReqs.Delete(rc.ID) }
+	if ebc := rc.ExtraBodyClasses(); len(ebc) > 0 {
+		payload["extra_body_classes"] = ebc
+	}
+	return func() {
+		m.activeReqMu.Lock()
+		if e := m.activeReqs[rc.ID]; e != nil {
+			e.refs--
+			if e.refs <= 0 {
+				delete(m.activeReqs, rc.ID)
+			}
+		}
+		m.activeReqMu.Unlock()
+	}
 }
 
 // handleHostRPC authenticates incoming synchronous RPC calls from isolated sandboxes, enforces
@@ -134,10 +160,11 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 	// see the exact live WP_Query, current post, URL, and user!
 	reqCtx := r.Context()
 	if req.ReqID != "" {
-		if v, ok := m.activeReqs.Load(req.ReqID); ok {
-			if rc, ok2 := v.(*lifecycle.RequestContext); ok2 {
-				reqCtx = lifecycle.WithRequestContext(reqCtx, rc)
-			}
+		m.activeReqMu.Lock()
+		ent := m.activeReqs[req.ReqID]
+		m.activeReqMu.Unlock()
+		if ent != nil && ent.rc != nil {
+			reqCtx = lifecycle.WithRequestContext(reqCtx, ent.rc)
 		}
 	}
 
@@ -238,6 +265,7 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 				"remote_classes":    remoteClasses,
 				"remote_shortcodes": remoteShortcodes,
 				"remote_hooks":      otherHooks,
+				"theme_supports":    m.engine.ThemeSupports(),
 			},
 		})
 		return
@@ -309,12 +337,19 @@ func (m *SandboxManager) InvokeRemoteFn(ctx context.Context, fnName string, args
 	if target == nil {
 		return nil, "", fmt.Errorf("remote fn %q not found", fnName)
 	}
+	if rc := lifecycle.RequestContextFrom(ctx); rc != nil && rc.IsSandboxActive(target.Manifest.Slug) {
+		return nil, "", nil
+	}
 	payload := m.basePayloadFor(target, "invoke_fn")
+	cleanup := m.attachRequestContext(ctx, payload)
+	defer cleanup()
 	payload["fn"] = fnName
 	payload["args"] = args
 	if postID > 0 {
-		if p, err := m.engine.Repo.GetPost(ctx, postID); err == nil && p != nil {
-			payload["query"] = map[string]any{"Posts": []any{p}}
+		if _, hasQuery := payload["query"]; !hasQuery {
+			if p, err := m.engine.Repo.GetPost(ctx, postID); err == nil && p != nil {
+				payload["query"] = map[string]any{"Posts": []any{p}}
+			}
 		}
 	}
 	var out struct {
@@ -322,11 +357,13 @@ func (m *SandboxManager) InvokeRemoteFn(ctx context.Context, fnName string, args
 		Value  any    `json:"value"`
 		Output string `json:"output"`
 		Error  string `json:"error"`
+		sandboxResponseMeta
 	}
 	if err := target.call(ctx, payload, &out); err != nil {
 		return nil, "", err
 	}
 	markOptionsSynced(target, payload)
+	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
 	if !out.OK {
 		return nil, "", fmt.Errorf("remote fn %s: %s", fnName, out.Error)
 	}
@@ -334,10 +371,19 @@ func (m *SandboxManager) InvokeRemoteFn(ctx context.Context, fnName string, args
 }
 
 func (m *SandboxManager) applyRemoteFilters(ctx context.Context, tag string, val any, args []any, excludeSlug string) any {
+	rc := lifecycle.RequestContextFrom(ctx)
+	if tag == "the_content" && rc != nil {
+		if q := rc.Query(); q != nil && q.IsSingular && len(q.Posts) == 1 {
+			if pre, ok := rc.PreRenderedContent(q.Posts[0].ID); ok {
+				if rawStr, isStr := val.(string); isStr && (rawStr == q.Posts[0].PostContent || rawStr == "") {
+					return pre
+				}
+			}
+		}
+	}
 	m.mu.RLock()
 	routes := m.hooksByTag[tag]
 	m.mu.RUnlock()
-	rc := lifecycle.RequestContextFrom(ctx)
 	cur := val
 	for _, hr := range routes {
 		if hr.moduleSlug == excludeSlug || rc.IsSandboxActive(hr.moduleSlug) {
@@ -510,17 +556,53 @@ func (m *SandboxManager) invokeHook(ctx context.Context, hookName, callbackID st
 	payload["is_action"] = isAction
 	payload["value"] = value
 	payload["args"] = args
+	var preQuery *query.WPQuery
+	if hookName == "pre_get_posts" || hookName == "parse_query" {
+		if q, ok := value.(*query.WPQuery); ok && q != nil {
+			preQuery = q
+			payload["query"] = q
+			payload["is_action"] = true
+		} else if len(args) > 0 {
+			if q, ok := args[0].(*query.WPQuery); ok && q != nil {
+				preQuery = q
+				payload["query"] = q
+				payload["is_action"] = true
+			}
+		}
+	}
 	var out struct {
-		OK     bool     `json:"ok"`
-		Value  any      `json:"value"`
-		Output string   `json:"output"`
-		Error  string   `json:"error"`
-		Prof   []string `json:"prof,omitempty"`
+		OK        bool           `json:"ok"`
+		Value     any            `json:"value"`
+		Output    string         `json:"output"`
+		Error     string         `json:"error"`
+		Prof      []string       `json:"prof,omitempty"`
+		QueryVars map[string]any `json:"query_vars,omitempty"`
 		sandboxResponseMeta
 	}
 	if err := inst.call(ctx, payload, &out); err != nil {
 		log.Printf("[gopress:sandbox] InvokeHook(%s, %s) FAILED: %v", hookName, callbackID, err)
 		return value, err
+	}
+	if preQuery != nil && len(out.QueryVars) > 0 {
+		if preQuery.QueryVars == nil {
+			preQuery.QueryVars = make(map[string]any, len(out.QueryVars))
+		}
+		for k, v := range out.QueryVars {
+			preQuery.QueryVars[k] = v
+		}
+		if ppp, ok := out.QueryVars["posts_per_page"]; ok {
+			var n int
+			_, _ = fmt.Sscan(fmt.Sprint(ppp), &n)
+			if n > 0 || n == -1 {
+				preQuery.Args.PostsPerPage = n
+			}
+		}
+		if ord, ok := out.QueryVars["order"].(string); ok && ord != "" {
+			preQuery.Args.Order = ord
+		}
+		if ob, ok := out.QueryVars["orderby"].(string); ok && ob != "" {
+			preQuery.Args.OrderBy = ob
+		}
 	}
 	if len(out.Prof) > 0 {
 		if profileRPC {
@@ -547,7 +629,24 @@ func (m *SandboxManager) RenderTemplate(ctx context.Context, req lifecycle.Templ
 	if slug == "" {
 		slug = m.activeTheme
 	}
-	inst := m.instances["theme:"+slug]
+	var inst *SliceInstance
+	// Canonical WordPress template_include support: when a plugin filter returns a PHP template inside
+	// plugins/<plugSlug>/... (e.g. WooCommerce archive-product.php), execute it inside the owning plugin sandbox
+	// while preserving theme_slug so get_header()/get_footer() delegate cleanly back to the active theme sandbox.
+	normRel := strings.ReplaceAll(req.TemplateRel, `\`, "/")
+	if strings.HasPrefix(normRel, "plugins/") {
+		rest := strings.TrimPrefix(normRel, "plugins/")
+		if slash := strings.IndexByte(rest, '/'); slash > 0 {
+			plugSlug := rest[:slash]
+			inst = m.bySlug[plugSlug]
+			if inst == nil {
+				inst = m.instances["plugin:"+plugSlug]
+			}
+		}
+	}
+	if inst == nil {
+		inst = m.instances["theme:"+slug]
+	}
 	if inst == nil {
 		inst = m.instances["theme:"+m.activeTheme]
 	}
@@ -564,7 +663,7 @@ func (m *SandboxManager) RenderTemplate(ctx context.Context, req lifecycle.Templ
 	payload := m.basePayloadFor(inst, "render_template")
 	cleanup := m.attachRequestContext(ctx, payload)
 	defer cleanup()
-	payload["template_rel"] = req.TemplateRel
+	payload["template_rel"] = normRel
 	payload["theme_slug"] = slug
 	payload["method"] = req.Method
 	payload["url"] = req.URL
@@ -599,7 +698,57 @@ func (m *SandboxManager) RenderTemplate(ctx context.Context, req lifecycle.Templ
 	inst.lastRoutingVer.Store(curRoutingVer)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
 	if !out.OK {
-		return "", fmt.Errorf("theme sandbox %s (%s): %s\n%s", slug, req.TemplateRel, out.Error, out.Stack)
+		return "", fmt.Errorf("sandbox %s (%s): %s\n%s", inst.Manifest.Slug, req.TemplateRel, out.Error, out.Stack)
+	}
+	return out.HTML, nil
+}
+
+// RenderThemePart delegates get_header()/get_footer()/get_sidebar() from a plugin template sandbox
+// into the active theme's warm sandbox so plugin templates render the active theme's chrome seamlessly.
+func (m *SandboxManager) RenderThemePart(ctx context.Context, kind, name string) (string, error) {
+	m.mu.RLock()
+	slug := m.activeTheme
+	inst := m.instances["theme:"+slug]
+	remoteFns := m.allRemoteFns
+	remoteClasses := m.allRemoteClasses
+	remoteShortcodes := m.allShortcodes
+	m.mu.RUnlock()
+	if inst == nil {
+		return "", nil
+	}
+	if rc := lifecycle.RequestContextFrom(ctx); rc != nil && rc.IsSandboxActive(inst.Manifest.Slug) {
+		return "", nil
+	}
+	curRoutingVer := m.routingVer.Load()
+	payload := m.basePayloadFor(inst, "render_theme_part")
+	cleanup := m.attachRequestContext(ctx, payload)
+	defer cleanup()
+	payload["kind"] = kind
+	payload["name"] = name
+	payload["theme_slug"] = slug
+	if inst.lastRoutingVer.Load() != curRoutingVer {
+		inst.mu.RLock()
+		otherHooks := inst.otherHooks
+		inst.mu.RUnlock()
+		payload["remote_fns"] = remoteFns
+		payload["remote_classes"] = remoteClasses
+		payload["remote_shortcodes"] = remoteShortcodes
+		payload["remote_hooks"] = otherHooks
+	}
+	var out struct {
+		OK    bool   `json:"ok"`
+		HTML  string `json:"html"`
+		Error string `json:"error"`
+		sandboxResponseMeta
+	}
+	if err := inst.call(ctx, payload, &out); err != nil {
+		return "", err
+	}
+	markOptionsSynced(inst, payload)
+	inst.lastRoutingVer.Store(curRoutingVer)
+	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
+	if !out.OK {
+		return "", fmt.Errorf("theme part %s(%s): %s", kind, name, out.Error)
 	}
 	return out.HTML, nil
 }
@@ -1009,4 +1158,46 @@ func (m *SandboxManager) InvokeCronHook(ctx context.Context, hookName string, ar
 		}
 	}
 	return firstErr
+}
+
+// ApplyAdminFilter applies a WordPress admin-context filter (e.g. `heartbeat_received`,
+// `wp_refresh_nonces`) sequentially across active plugin sandboxes inside their isolated
+// WP_ADMIN VM contexts without disturbing frontend render state.
+func (m *SandboxManager) ApplyAdminFilter(ctx context.Context, tag string, val any, args []any) (any, error) {
+	m.mu.RLock()
+	var plugins []*SliceInstance
+	for _, inst := range m.instances {
+		if inst.Manifest.Kind == "plugin" {
+			plugins = append(plugins, inst)
+		}
+	}
+	m.mu.RUnlock()
+	sort.Slice(plugins, func(i, j int) bool { return plugins[i].Manifest.Slug < plugins[j].Manifest.Slug })
+
+	cur := val
+	for _, inst := range plugins {
+		payload := m.basePayloadFor(inst, "apply_admin_filter")
+		cleanup := m.attachRequestContext(ctx, payload)
+		payload["is_admin"] = true
+		payload["is_ajax"] = true
+		payload["hook"] = tag
+		payload["value"] = cur
+		payload["args"] = args
+		var out struct {
+			OK    bool `json:"ok"`
+			Value any  `json:"value"`
+			sandboxResponseMeta
+		}
+		err := inst.call(ctx, payload, &out)
+		cleanup()
+		if err != nil {
+			continue
+		}
+		markOptionsSynced(inst, payload)
+		applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
+		if out.OK && out.Value != nil {
+			cur = out.Value
+		}
+	}
+	return cur, nil
 }

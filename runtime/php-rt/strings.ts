@@ -221,7 +221,26 @@ export function buildStringStdlib(): Record<string, (...args: any[]) => any> {
       const str = phpStr(s);
       return str ? str[0].toUpperCase() + str.slice(1) : "";
     },
-    ucwords: (s) => phpStr(s).replace(/\b\w/g, (c) => c.toUpperCase()),
+    ucwords: (s, separators = " \t\r\n\f\v") => {
+      const str = phpStr(s);
+      const sep = phpStr(separators);
+      if (!str) return "";
+      let out = "";
+      let capNext = true;
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        if (sep.includes(ch)) {
+          out += ch;
+          capNext = true;
+        } else if (capNext) {
+          out += ch.toUpperCase();
+          capNext = false;
+        } else {
+          out += ch;
+        }
+      }
+      return out;
+    },
     trim: (s, chars?) => {
       const str = phpStr(s);
       if (!chars) return str.trim();

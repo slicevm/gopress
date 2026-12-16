@@ -258,6 +258,27 @@ export function installUsersAndMediaAPI(ctx: PhpContext, bridge: HostBridge, sta
     const norm = ctx.normalizeVfsPath(phpStr(p));
     return norm.startsWith("uploads/") ? norm.slice("uploads/".length) : "";
   };
+  const STATIC_DATA_EXT_RE = /\.(json|svg|css|js|txt|xml|csv|html|htm|md|map|mo|po|ya?ml)$/i;
+  const moduleAssetRelOf = (p: any): string => {
+    const norm = ctx.normalizeVfsPath(phpStr(p));
+    if ((norm.startsWith("plugins/") || norm.startsWith("themes/")) && STATIC_DATA_EXT_RE.test(norm)) {
+      return norm;
+    }
+    return "";
+  };
+  const missingModuleAssets = new Set<string>();
+  const readModuleAssetCached = (modRel: string): string | null => {
+    const cached = ctx.vfsFiles.get(modRel);
+    if (cached !== undefined) return cached;
+    if (missingModuleAssets.has(modRel)) return null;
+    const raw = bridge.callHost("read_module_file", { rel: modRel });
+    if (typeof raw === "string") {
+      ctx.vfsFiles.set(modRel, raw);
+      return raw;
+    }
+    missingModuleAssets.add(modRel);
+    return null;
+  };
   const origPut = ctx.functions.get("file_put_contents");
   ctx.defineFn("file_put_contents", (p: string, data: any) => {
     const s = phpStr(data);
@@ -282,6 +303,11 @@ export function installUsersAndMediaAPI(ctx: PhpContext, bridge: HostBridge, sta
       }
       return false;
     }
+    const modRel = moduleAssetRelOf(p);
+    if (modRel) {
+      const raw = readModuleAssetCached(modRel);
+      if (raw !== null) return raw;
+    }
     return origGet ? origGet(p) : false;
   });
   const origExists = ctx.functions.get("file_exists");
@@ -296,7 +322,50 @@ export function installUsersAndMediaAPI(ctx: PhpContext, bridge: HostBridge, sta
       }
       return false;
     }
+    const modRel = moduleAssetRelOf(p);
+    if (modRel && readModuleAssetCached(modRel) !== null) return true;
     return origExists ? origExists(p) : false;
+  });
+  const readUploadAssetCached = (rel: string): string | null => {
+    const key = "uploads/" + rel;
+    const cached = ctx.vfsFiles.get(key);
+    if (cached !== undefined) return cached;
+    const raw = bridge.callHost("read_upload_file", { rel });
+    if (typeof raw === "string") {
+      ctx.vfsFiles.set(key, raw);
+      return raw;
+    }
+    return null;
+  };
+  const origIsFile = ctx.functions.get("is_file");
+  ctx.defineFn("is_file", (p: string) => {
+    const rel = uploadRelOf(p);
+    if (rel && readUploadAssetCached(rel) !== null) return true;
+    const modRel = moduleAssetRelOf(p);
+    if (modRel && readModuleAssetCached(modRel) !== null) return true;
+    return origIsFile ? origIsFile(p) : false;
+  });
+  const origIsReadable = ctx.functions.get("is_readable");
+  ctx.defineFn("is_readable", (p: string) => {
+    const rel = uploadRelOf(p);
+    if (rel && readUploadAssetCached(rel) !== null) return true;
+    const modRel = moduleAssetRelOf(p);
+    if (modRel && readModuleAssetCached(modRel) !== null) return true;
+    return origIsReadable ? origIsReadable(p) : false;
+  });
+  const origFilesize = ctx.functions.get("filesize");
+  ctx.defineFn("filesize", (p: string) => {
+    const rel = uploadRelOf(p);
+    if (rel) {
+      const raw = readUploadAssetCached(rel);
+      if (raw !== null) return raw.length;
+    }
+    const modRel = moduleAssetRelOf(p);
+    if (modRel) {
+      const raw = readModuleAssetCached(modRel);
+      if (raw !== null) return raw.length;
+    }
+    return origFilesize ? origFilesize(p) : false;
   });
   const origIsWritable = ctx.functions.get("is_writable");
   ctx.defineFn("wp_mkdir_p", (p: any) => {
