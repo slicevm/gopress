@@ -52,6 +52,7 @@ type SandboxRow struct {
 	WarmReady         bool     `json:"warm_ready"`
 	BootMs            int64    `json:"boot_ms"`
 	CASBytes          int64    `json:"cas_bytes"`
+	CASSHA256         string   `json:"cas_sha256,omitempty"`
 	TSFiles           int      `json:"ts_files"`
 	ExportedFunctions int      `json:"exported_functions"`
 	Shortcodes        []string `json:"shortcodes"`

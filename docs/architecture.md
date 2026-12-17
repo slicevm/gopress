@@ -40,8 +40,8 @@ gopress/
 
 | Package | Responsibility |
 | :--- | :--- |
-| `lifecycle` | Full WordPress request lifecycle, Gutenberg core blocks, shortcodes, Host RPC bridge |
-| `runtime` | Warm per-module SliceVM `.cas` pool, OCap enforcement, cross-sandbox RPC & lazy archive loader |
+| `lifecycle` | Full WordPress request lifecycle, purity-tracked MemoCache + nonce-splitting, Gutenberg core blocks, shortcodes, Host RPC bridge |
+| `runtime` | Shared `gopress-runtime.cas` + adaptive warm per-module SliceVM replica pool, OCap enforcement, cross-sandbox RPC & lazy archive loader |
 | `template` | WordPress template hierarchy, `theme.json` v3 Global Styles, WP 6.6+ block style variations & patterns |
 | `query` | `WP_Query`, posts/meta/taxonomies/users/comments repositories & SQL query builder |
 | `db` | MariaDB/MySQL & SQLite `WPDB`, parameterized `Prepare()`, `dbDelta()`, SQLite dialect normalization |
@@ -54,7 +54,7 @@ gopress/
 | `auth` | Session cookies, `phpass` + WP 6.8+ `bcrypt`, nonces, Application Passwords & capability checks |
 | `phpser` | Passive safe PHP `serialize()` / `unserialize()` (zero gadget instantiation) & URL rewriter |
 | `importer` | WordPress backup extraction, SQL import, URL rewriting & OCap readiness reporting |
-| `sitetemplates` | Registry & runner for full GitHub WordPress site templates (`realestate`, `community`) |
+| `sitetemplates` | Registry & runner for full GitHub WordPress site templates (`realestate`, `community`, `commerce`) |
 | `assets`, `content`, `cron`, `httpapi`, `i18n`, `media`, `observability`, `options`, `rewrite`, `showcase`, `config` | Focused WordPress subsystems (enqueued CSS/JS, `wpautop`/shortcodes, Go WP-Cron, safe `wp_remote_*`, GNU gettext `.mo`/`.l10n.php`, uploads, X-Ray traces, options, permalinks, `/_gopress/` UI) |
 
 ---

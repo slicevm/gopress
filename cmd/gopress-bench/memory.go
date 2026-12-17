@@ -25,7 +25,15 @@ type MemoryReport struct {
 func collectMemoryReport(ctx context.Context, oracleContainer string, status *GoPressStatus) MemoryReport {
 	var rep MemoryReport
 	var casBytes int64
+	seenCAS := make(map[string]bool)
 	for _, sb := range status.Sandboxes {
+		// Deduplicate shared `gopress-runtime.cas` archives mapped read-only across sandboxes
+		if sb.CASSHA256 != "" {
+			if seenCAS[sb.CASSHA256] {
+				continue
+			}
+			seenCAS[sb.CASSHA256] = true
+		}
 		casBytes += sb.CASBytes
 	}
 	rep.TotalCASMB = round2(float64(casBytes) / (1024 * 1024))
