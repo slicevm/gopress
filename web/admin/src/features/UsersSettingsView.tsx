@@ -94,6 +94,7 @@ export function SettingsView({
         blogname: settings.blogname,
         blogdescription: settings.blogdescription,
         posts_per_page: settings.posts_per_page,
+        ai_provider: settings.ai_provider,
         ai_base_url: settings.ai_base_url,
         ai_model: settings.ai_model,
         ...(apiKey.trim() ? { ai_api_key: apiKey.trim() } : {}),
@@ -119,7 +120,7 @@ export function SettingsView({
         <div>
           <h1 className="gp-page-title">Settings & AI Provider</h1>
           <p className="gp-page-subtitle">
-            Manage WordPress core options and configure OpenAI / OpenRouter compatible endpoints for the 3-Mode AI Agent.
+            Manage WordPress core options and configure Anthropic, Gemini, OpenAI, OpenRouter, or Ollama endpoints for the 4-Mode AI Agent.
           </p>
         </div>
         <Button variant="primary" type="submit" disabled={saving} icon={<Save size={14} />}>
@@ -184,8 +185,8 @@ export function SettingsView({
         </Card>
 
         <Card
-          title="AI Agent Provider (OpenAI / OpenRouter)"
-          subtitle="Supports OpenRouter, OpenAI, Groq, Together, and local Ollama"
+          title="AI Agent Provider (Anthropic / Gemini / OpenAI / OpenRouter / Ollama)"
+          subtitle="Native Anthropic Messages API, Google Gemini API, OpenRouter, OpenAI, and local Ollama"
           actions={
             <Badge tone={settings.ai_api_key_set ? 'success' : 'warning'}>
               <Bot size={11} /> {settings.ai_api_key_set ? 'API Key Configured' : 'Fallback Demo Mode'}
@@ -203,11 +204,13 @@ export function SettingsView({
                 onChange={(e) => setSettings({ ...settings, ai_base_url: e.target.value })}
                 placeholder="https://openrouter.ai/api/v1"
               />
-              <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+              <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
                 {[
-                  { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
-                  { label: 'OpenAI', url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
-                  { label: 'Ollama', url: 'http://localhost:11434/v1', model: 'llama3.1' },
+                  { label: 'Anthropic', provider: 'anthropic', url: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
+                  { label: 'Gemini', provider: 'gemini', url: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-flash' },
+                  { label: 'OpenRouter', provider: 'openai', url: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
+                  { label: 'OpenAI', provider: 'openai', url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+                  { label: 'Ollama', provider: 'ollama', url: 'http://localhost:11434/v1', model: 'qwen2.5-coder:14b' },
                 ].map((preset) => (
                   <Button
                     key={preset.label}
@@ -215,7 +218,12 @@ export function SettingsView({
                     size="sm"
                     variant="secondary"
                     onClick={() =>
-                      setSettings({ ...settings, ai_base_url: preset.url, ai_model: preset.model })
+                      setSettings({
+                        ...settings,
+                        ai_provider: preset.provider,
+                        ai_base_url: preset.url,
+                        ai_model: preset.model,
+                      })
                     }
                   >
                     {preset.label}

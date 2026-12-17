@@ -42,13 +42,17 @@ type Response struct {
 // HandlerFunc processes a REST API request.
 type HandlerFunc func(ctx context.Context, req *Request) (*Response, error)
 
+// StreamHandlerFunc processes a raw streaming REST API request (e.g., SSE) after auth and CSRF nonce checks.
+type StreamHandlerFunc func(ctx context.Context, w http.ResponseWriter, r *http.Request, req *Request)
+
 // RouteEntry defines a registered REST route (built-in or plugin-registered via register_rest_route).
 type RouteEntry struct {
-	Namespace string
-	Pattern   string
-	Regex     *regexp.Regexp
-	Methods   []string
-	Handler   HandlerFunc
+	Namespace     string
+	Pattern       string
+	Regex         *regexp.Regexp
+	Methods       []string
+	Handler       HandlerFunc
+	StreamHandler StreamHandlerFunc
 }
 
 // Server implements WordPress's WP_REST_Server (/wp-json/*).
@@ -102,6 +106,35 @@ func (s *Server) RegisterRoute(namespace, route string, methods []string, fn Han
 		Regex:     re,
 		Methods:   methods,
 		Handler:   fn,
+	})
+	return nil
+}
+
+// RegisterStreamRoute registers a streaming HTTP handler (e.g. Server-Sent Events) on the REST server.
+func (s *Server) RegisterStreamRoute(namespace, route string, methods []string, fn StreamHandlerFunc) error {
+	ns := strings.Trim(namespace, "/")
+	rt := "/" + strings.TrimLeft(route, "/")
+	full := "/" + ns + rt
+	if rt == "/" {
+		full = "/" + ns
+	}
+	pat := strings.TrimRight(strings.TrimSuffix(strings.TrimPrefix(full, "^"), "$"), "/")
+	pat = phpNamedGroupRe.ReplaceAllString(pat, "(?P<$1>")
+	re, err := regexp.Compile("^" + pat + "/?$")
+	if err != nil {
+		return fmt.Errorf("rest: invalid stream route pattern %q: %w", full, err)
+	}
+	if len(methods) == 0 {
+		methods = []string{http.MethodPost}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.routes = append(s.routes, RouteEntry{
+		Namespace:     ns,
+		Pattern:       full,
+		Regex:         re,
+		Methods:       methods,
+		StreamHandler: fn,
 	})
 	return nil
 }
@@ -173,6 +206,10 @@ func (s *Server) ServeREST(ctx context.Context, restRoute string, w http.Respons
 			if i > 0 && name != "" && i < len(m) {
 				req.Params[name] = m[i]
 			}
+		}
+		if entry.StreamHandler != nil {
+			entry.StreamHandler(ctx, w, r, req)
+			return
 		}
 		resp, err := entry.Handler(ctx, req)
 		if err != nil {

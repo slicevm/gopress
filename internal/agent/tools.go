@@ -42,10 +42,25 @@ func (o *Orchestrator) toolsForMode(mode Mode) []ToolDef {
 		}
 	case ModeEditor:
 		return []ToolDef{
+			fn("editor_list_posts", "List posts, pages, or custom post types with optional status and search filters.",
+				map[string]any{
+					"post_type": map[string]any{"type": "string"},
+					"status":    map[string]any{"type": "string"},
+					"search":    map[string]any{"type": "string"},
+					"limit":     map[string]any{"type": "integer"},
+				}, nil),
 			fn("editor_get_post", "Read a post or page by ID including Gutenberg content and ACF custom fields.",
 				map[string]any{"post_id": map[string]any{"type": "integer"}}, []string{"post_id"}),
 			fn("editor_search_posts", "Search existing posts/pages on this site for internal links or tone matching.",
 				map[string]any{"query": map[string]any{"type": "string"}}, nil),
+			fn("editor_create_post", "Propose creating a new post, page, or custom post type with Gutenberg block markup (HITL Accept/Reject).",
+				map[string]any{
+					"title":     map[string]any{"type": "string"},
+					"content":   map[string]any{"type": "string"},
+					"excerpt":   map[string]any{"type": "string"},
+					"post_type": map[string]any{"type": "string"},
+					"status":    map[string]any{"type": "string", "enum": []string{"draft", "publish", "pending", "private"}},
+				}, []string{"title"}),
 			fn("editor_propose_edit", "Propose updated title, Gutenberg block content, or ACF metadata as an Accept/Reject draft card.",
 				map[string]any{
 					"post_id":          map[string]any{"type": "integer"},
@@ -54,33 +69,89 @@ func (o *Orchestrator) toolsForMode(mode Mode) []ToolDef {
 					"article_subtitle": map[string]any{"type": "string"},
 					"reading_minutes":  map[string]any{"type": "string"},
 				}, []string{"post_id"}),
+			fn("editor_manage_terms", "List, create, or assign WordPress categories, tags, or custom taxonomy terms.",
+				map[string]any{
+					"action":   map[string]any{"type": "string", "enum": []string{"list", "create", "assign"}},
+					"taxonomy": map[string]any{"type": "string"},
+					"name":     map[string]any{"type": "string"},
+					"slug":     map[string]any{"type": "string"},
+					"post_id":  map[string]any{"type": "integer"},
+					"terms":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				}, []string{"action"}),
+			fn("editor_list_media", "Search WordPress Media Library attachments (URLs, alt text, MIME types) for embedding in Gutenberg blocks.",
+				map[string]any{"search": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"}}, nil),
+			fn("editor_read_theme_json", "Read the active FSE theme's theme.json v2/v3 design tokens (palette, typography, spacing, layout).", map[string]any{}, nil),
+			fn("editor_propose_theme_json_edit", "Propose an updated FSE theme.json JSON document (HITL Accept/Reject).",
+				map[string]any{"theme_json": map[string]any{"type": "string"}}, []string{"theme_json"}),
+			fn("editor_read_fse_template", "List or read active FSE block templates (templates/*.html) or template parts (parts/*.html).",
+				map[string]any{"kind": map[string]any{"type": "string", "enum": []string{"wp_template", "wp_template_part"}}, "slug": map[string]any{"type": "string"}}, nil),
+			fn("editor_propose_fse_template_edit", "Propose updating an FSE block template or template part override (HITL Accept/Reject).",
+				map[string]any{
+					"kind":    map[string]any{"type": "string", "enum": []string{"wp_template", "wp_template_part"}},
+					"slug":    map[string]any{"type": "string"},
+					"title":   map[string]any{"type": "string"},
+					"content": map[string]any{"type": "string"},
+				}, []string{"slug", "content"}),
 		}
 	case ModeAdmin:
 		return []ToolDef{
 			fn("admin_site_health", "Inspect GoPress site health, DB counts, SliceVM isolate telemetry, active theme/plugins, and recent traces.", map[string]any{}, nil),
 			fn("admin_transpiler_xray", "Read transpiler compatibility metrics (clean files, unsupported nodes, top API calls).", map[string]any{}, nil),
+			fn("admin_xray_traces", "Inspect recent GoPress HTTP request traces, SQL query counts, latency, and L1/Valkey/MemoCache hit rates.",
+				map[string]any{"limit": map[string]any{"type": "integer"}}, nil),
+			fn("admin_list_plugins", "List active plugins, warm SliceVM sandbox telemetry, fuel/memory caps, shortcodes, and REST namespaces.", map[string]any{}, nil),
 			fn("admin_toggle_plugin", "Propose activating or deactivating a WordPress plugin (requires human approval).",
 				map[string]any{"file": map[string]any{"type": "string"}, "active": map[string]any{"type": "boolean"}}, []string{"file", "active"}),
+			fn("admin_update_ocap_policy", "Propose updating a plugin's SliceVM zero-trust OCap capability policy (allow_net, fuel_limit, memory_mb, allow_db_write, allow_mail).",
+				map[string]any{
+					"slug":           map[string]any{"type": "string"},
+					"allow_net":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"fuel_limit":     map[string]any{"type": "integer"},
+					"memory_mb":      map[string]any{"type": "integer"},
+					"allow_db_write": map[string]any{"type": "boolean"},
+					"allow_mail":     map[string]any{"type": "boolean"},
+				}, []string{"slug"}),
+			fn("admin_purge_caches", "Purge GoPress L1/Valkey PageCache, MemoCache, and ObjectCache immediately.", map[string]any{}, nil),
+			fn("admin_list_users", "List WordPress users and their roles (strictly read-only, zero password hashes).", map[string]any{}, nil),
 			fn("admin_update_setting", "Propose updating a WordPress general option like blogname or blogdescription (requires human approval).",
 				map[string]any{"name": map[string]any{"type": "string"}, "value": map[string]any{"type": "string"}}, []string{"name", "value"}),
 		}
 	case ModeDeveloper:
 		return []ToolDef{
-			fn("site_inspect_architecture", "Inspect live GoPress architecture: active/parent theme, active plugins, CPTs, shortcodes, REST namespaces, workspace repo map, and available GoPress engineering skills.", map[string]any{}, nil),
-			fn("site_read_skill", "Load a GoPress progressive-disclosure engineering skill playbook (e.g. gopress-plugin-authoring, gopress-fse-theming, gopress-woocommerce-ext, gopress-debugging).",
+			fn("site_inspect_architecture", "Inspect live GoPress architecture: active/parent theme, active plugins, CPTs, shortcodes, REST namespaces, workspace repo map, available skills, and external ACP harnesses.", map[string]any{}, nil),
+			fn("site_read_skill", "Load a GoPress progressive-disclosure engineering skill playbook (e.g. gopress-plugin-authoring, gopress-native-ts-plugins, gopress-fse-theming, gopress-woocommerce-ext, gopress-debugging).",
 				map[string]any{"name": map[string]any{"type": "string"}}, []string{"name"}),
-			fn("fs_list_tree", "List files and directories inside the jailed site workspace (plugins/ or themes/). Leave path empty for the full workspace repo map.",
+			fn("fs_list_tree", "List files and directories inside the jailed site workspace (plugins/ or themes/, overlaid with staging edits).",
 				map[string]any{"path": map[string]any{"type": "string"}, "max_depth": map[string]any{"type": "integer"}}, nil),
-			fn("fs_grep", "Search for a regex or literal string across site plugins/ or themes/ files (returns file, line number, and snippet).",
+			fn("fs_grep", "Search for a regex or literal string across site plugins/ or themes/ files (including staged edits).",
 				map[string]any{"pattern": map[string]any{"type": "string"}, "path": map[string]any{"type": "string"}}, []string{"pattern"}),
-			fn("fs_read_file", "Read numbered lines from a file inside plugins/ or themes/ (max 250 lines per call).",
+			fn("fs_read_file", "Read numbered lines from a file inside plugins/ or themes/ (reads staging overlay first if modified).",
 				map[string]any{"path": map[string]any{"type": "string"}, "start_line": map[string]any{"type": "integer"}, "end_line": map[string]any{"type": "integer"}}, []string{"path"}),
-			fn("fs_edit_file", "Propose an exact search/replace patch to an existing file in plugins/ or themes/ (gated behind HITL approval).",
-				map[string]any{"path": map[string]any{"type": "string"}, "target": map[string]any{"type": "string"}, "replacement": map[string]any{"type": "string"}}, []string{"path", "target", "replacement"}),
-			fn("fs_write_file", "Propose creating or overwriting a file in plugins/ or themes/ with OCap static safety checks (gated behind HITL approval).",
-				map[string]any{"path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}, []string{"path", "content"}),
-			fn("verify_transpile_and_pack", "Run GoPress PHP->ES2022 transpiler & SliceVM .cas packer on a plugin or theme to verify zero parse errors and bundle size.",
+			fn("fs_edit_file", "Patch an existing file in plugins/ or themes/. Pass staged=true to edit inside the isolated session staging sandbox without interrupting for per-file approval, then call verify_* and stage_promote.",
+				map[string]any{"path": map[string]any{"type": "string"}, "target": map[string]any{"type": "string"}, "replacement": map[string]any{"type": "string"}, "staged": map[string]any{"type": "boolean"}}, []string{"path", "target", "replacement"}),
+			fn("fs_write_file", "Create or overwrite a file in plugins/ or themes/ with OCap safety checks. Pass staged=true to write freely into the isolated staging sandbox before testing and calling stage_promote.",
+				map[string]any{"path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}, "staged": map[string]any{"type": "boolean"}}, []string{"path", "content"}),
+			fn("fs_delete_file", "Delete a file inside plugins/ or themes/ (supports staged=true inside the session staging sandbox).",
+				map[string]any{"path": map[string]any{"type": "string"}, "staged": map[string]any{"type": "boolean"}}, []string{"path"}),
+			fn("fs_move_file", "Move or rename a file inside plugins/ or themes/ (supports staged=true inside the session staging sandbox).",
+				map[string]any{"from": map[string]any{"type": "string"}, "to": map[string]any{"type": "string"}, "staged": map[string]any{"type": "boolean"}}, []string{"from", "to"}),
+			fn("workspace_checkpoint", "Save a named snapshot of the current staging workspace so you can safely experiment and roll back if tests fail.",
+				map[string]any{"name": map[string]any{"type": "string"}}, nil),
+			fn("workspace_diff", "Inspect unified diffs of all pending staged file changes vs live site disk plus latest verification status.", map[string]any{}, nil),
+			fn("workspace_rollback", "Roll back the staging workspace to a named checkpoint, or pass 'live' (or empty) to discard all staged edits.",
+				map[string]any{"checkpoint": map[string]any{"type": "string"}}, nil),
+			fn("stage_promote", "Queue ONE atomic HITL approval card containing the full multi-file unified diff + test badge. Upon Approve & Hot-Deploy, writes to live disk, packs .cas modules, hot-swaps warm SliceVM sandboxes, and purges caches.", map[string]any{}, nil),
+			fn("verify_transpile_and_pack", "Run GoPress PHP->ES2022 transpiler & SliceVM .cas packer on a plugin or theme (automatically tests staged edits if present) to verify zero parse errors.",
 				map[string]any{"kind": map[string]any{"type": "string", "enum": []string{"plugin", "theme"}}, "slug": map[string]any{"type": "string"}}, []string{"slug"}),
+			fn("verify_pack_ts_plugin", "Syntax-check (`slice check`) and pack (`slice pack`) a GoPress Native TypeScript plugin into a zero-trust .cas archive (tests staged edits automatically).",
+				map[string]any{"slug": map[string]any{"type": "string"}}, []string{"slug"}),
+			fn("verify_run_plugin_test", "Run a PHP or TypeScript plugin test inside an ephemeral zero-trust SliceVM MicroVM (deterministic fuel/memory cap, deny-all network) against staged or live plugin code.",
+				map[string]any{
+					"slug":      map[string]any{"type": "string"},
+					"language":  map[string]any{"type": "string", "enum": []string{"ts", "php"}},
+					"test_file": map[string]any{"type": "string"},
+					"test_code": map[string]any{"type": "string"},
+				}, nil),
 			fn("verify_http_route", "Execute a live in-process HTTP GET against GoPress (e.g. '/', '/shop/', '/wp-json/wp/v2/posts') and inspect status, headers, and HTML preview.",
 				map[string]any{"path": map[string]any{"type": "string"}}, []string{"path"}),
 			fn("admin_transpiler_xray", "Read transpiler compatibility metrics (clean files, unsupported nodes, top API calls).", map[string]any{}, nil),
@@ -176,6 +247,10 @@ func (o *Orchestrator) executeTool(ctx context.Context, user *auth.User, mode Mo
 		ap := o.queueApproval(user, mode, name, fmt.Sprintf("Apply Editor Draft to Post #%d", id), "Review proposed content and ACF metadata updates before saving a new revision.", before, args, args)
 		return ToolTrace{Tool: name, Status: "pending_approval", Summary: "Draft edit queued for Accept/Reject"}, ap, map[string]any{"pending_approval_id": ap.ID}
 
+	case "editor_list_posts", "editor_create_post", "editor_manage_terms", "editor_list_media",
+		"editor_read_theme_json", "editor_propose_theme_json_edit", "editor_read_fse_template", "editor_propose_fse_template_edit":
+		return o.executeEditorTool(ctx, user, mode, name, args)
+
 	case "admin_site_health":
 		theme, _ := o.engine.ActiveTheme()
 		var rt map[string]any
@@ -211,7 +286,13 @@ func (o *Orchestrator) executeTool(ctx context.Context, user *auth.User, mode Mo
 		ap := o.queueApproval(user, mode, name, fmt.Sprintf("Update Setting %q", optName), "Modifies wp_options in the WordPress database.", map[string]any{optName: oldVal}, map[string]any{optName: optVal}, args)
 		return ToolTrace{Tool: name, Status: "pending_approval", Summary: "Awaiting admin confirmation"}, ap, map[string]any{"pending_approval_id": ap.ID}
 
-	case "site_inspect_architecture", "site_read_skill", "fs_list_tree", "fs_read_file", "fs_grep", "fs_edit_file", "fs_write_file", "verify_transpile_and_pack", "verify_http_route":
+	case "admin_xray_traces", "admin_list_plugins", "admin_update_ocap_policy", "admin_purge_caches", "admin_list_users":
+		return o.executeAdminTool(ctx, user, mode, name, args)
+
+	case "site_inspect_architecture", "site_read_skill", "fs_list_tree", "fs_read_file", "fs_grep",
+		"fs_edit_file", "fs_write_file", "fs_delete_file", "fs_move_file",
+		"workspace_checkpoint", "workspace_diff", "workspace_rollback", "stage_promote",
+		"verify_transpile_and_pack", "verify_pack_ts_plugin", "verify_run_plugin_test", "verify_http_route":
 		return o.executeCodingTool(ctx, user, mode, name, args)
 	}
 	return ToolTrace{Tool: name, Status: "error", Summary: "Unknown tool"}, nil, map[string]any{"error": "unknown tool"}
@@ -255,6 +336,9 @@ func (o *Orchestrator) executeApprovedMutation(ctx context.Context, user *auth.U
 		o.engine.ReloadSiteState(ctx)
 		return map[string]any{"active_plugins": next}, nil
 
+	case "admin_update_ocap_policy":
+		return o.executeApprovedAdminMutation(ctx, ap)
+
 	case "editor_propose_edit":
 		id := int64Field(ap.Args, "post_id")
 		updates := map[string]any{"post_modified": time.Now().UTC().Format("2006-01-02 15:04:05")}
@@ -278,8 +362,11 @@ func (o *Orchestrator) executeApprovedMutation(ctx context.Context, user *auth.U
 		_ = user
 		return map[string]any{"post_id": id, "saved": true}, nil
 
-	case "fs_edit_file", "fs_write_file":
-		return o.executeApprovedCodingMutation(ap)
+	case "editor_create_post", "editor_manage_terms", "editor_propose_theme_json_edit", "editor_propose_fse_template_edit":
+		return o.executeApprovedEditorMutation(ctx, user, ap)
+
+	case "fs_edit_file", "fs_write_file", "fs_delete_file", "fs_move_file", "stage_promote":
+		return o.executeApprovedCodingMutation(ctx, ap)
 	}
 	return nil, fmt.Errorf("unsupported approved mutation: %s", ap.Tool)
 }

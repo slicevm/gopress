@@ -258,6 +258,7 @@ export interface SettingsData {
   blogdescription: string;
   permalink_structure: string;
   posts_per_page: string;
+  ai_provider?: string;
   ai_base_url: string;
   ai_model: string;
   ai_api_key_set: boolean;
@@ -302,6 +303,37 @@ export interface AgentChatResponse {
   provider: string;
   tools_used?: ToolTrace[];
   approvals?: PendingApproval[];
+}
+
+export interface HarnessInfo {
+  id: string;
+  name: string;
+  kind: 'native' | 'acp' | string;
+  available: boolean;
+  command?: string;
+  args?: string[];
+  description: string;
+}
+
+export interface AgentHarnessesResponse {
+  harnesses: HarnessInfo[];
+  mcp_endpoint: string;
+  mcp_stdio: {
+    command: string;
+    args: string[];
+    env: Record<string, string>;
+  };
+}
+
+export interface AgentStreamEvent {
+  type: 'session' | 'token' | 'tool_start' | 'tool_done' | 'test_result' | 'approval_required' | 'done' | 'error';
+  session_id?: string;
+  provider?: string;
+  delta?: string;
+  tool?: ToolTrace;
+  approval?: PendingApproval;
+  result?: AgentChatResponse;
+  error?: string;
 }
 
 export interface SecurityAuditEvent {

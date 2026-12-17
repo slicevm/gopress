@@ -74,7 +74,22 @@ GoPress renders modern WordPress Block Themes natively in Go with zero PHP overh
 1. Call ` + "`site_inspect_architecture()`" + ` to inspect active theme, plugins, CPTs, shortcodes, REST namespaces, and recent HTTP traces.
 2. Call ` + "`admin_transpiler_xray()`" + ` to inspect clean vs unsupported AST nodes in ` + "`bundles/report.json`" + `.
 3. Use ` + "`fs_grep`" + ` + ` + "`fs_read_file`" + ` to pinpoint the exact PHP file and line before proposing edits.
-4. After patching, ALWAYS run ` + "`verify_transpile_and_pack`" + ` and ` + "`verify_http_route`" + ` to confirm the fix end-to-end.`,
+4. Use ` + "`staged: true`" + ` with ` + "`fs_write_file`" + `/` + "`fs_edit_file`" + `, run ` + "`verify_transpile_and_pack`" + ` and ` + "`verify_run_plugin_test`" + `, then call ` + "`stage_promote`" + ` for atomic hot-deploy.`,
+	},
+	"gopress-native-ts-plugins": {
+		Name:        "gopress-native-ts-plugins",
+		Description: "Guide for authoring ultra-fast GoPress Native TypeScript plugins compiled directly to zero-trust SliceVM .cas bundles with sub-millisecond execution.",
+		Content: `# GoPress Native TypeScript Plugin Skill
+
+## Structure
+- Place files in ` + "`plugins/<slug>/index.ts`" + ` and optional ` + "`plugins/<slug>/plugin.json`" + ` (` + "`{\"name\":\"...\",\"version\":\"1.0.0\",\"description\":\"...\"}`" + `).
+- Add unit tests in ` + "`plugins/<slug>/<slug>.test.ts`" + ` using standard assertions or ` + "`test(...)`" + ` blocks executed by SliceVM Time-Travel Tests (` + "`verify_run_plugin_test`" + `).
+
+## Workflow (Staging -> Test -> Atomic Hot-Deploy)
+1. Call ` + "`fs_write_file`" + ` with ` + "`staged: true`" + ` to write ` + "`plugins/<slug>/index.ts`" + `, ` + "`plugin.json`" + `, and ` + "`<slug>.test.ts`" + `.
+2. Call ` + "`workspace_checkpoint(name='v1')`" + ` before refactors.
+3. Call ` + "`verify_pack_ts_plugin(slug='<slug>')`" + ` (` + "`slice check`" + ` + ` + "`slice pack`" + `) and ` + "`verify_run_plugin_test(slug='<slug>', language='ts')`" + ` (ephemeral zero-trust SliceVM execution).
+4. Once green, call ` + "`stage_promote()`" + ` to present ONE atomic diff + verified test badge for Approve & Hot-Deploy.`,
 	},
 }
 

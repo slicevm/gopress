@@ -105,6 +105,7 @@ func main() {
 	}
 
 	repoRoot, _ := os.Getwd()
+	agentOrch.SetSandboxManager(sandboxMgr)
 	sandboxCtrl := admin.NewSandboxController(adminAPI, sandboxMgr, repoRoot, cfg.BundleDir)
 	sandboxCtrl.RegisterREST(engine.REST)
 

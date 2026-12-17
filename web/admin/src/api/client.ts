@@ -3,7 +3,9 @@ import type {
   AdminMenuItem,
   AdminNavNode,
   AgentChatResponse,
+  AgentHarnessesResponse,
   AgentMode,
+  AgentStreamEvent,
   AuditEntry,
   BootstrapData,
   CommentItem,
@@ -207,10 +209,83 @@ export const api = {
     message: string,
     context: Record<string, unknown> = {},
     sessionId?: string,
+    harness?: string,
   ): Promise<AgentChatResponse> {
     return apiFetch<AgentChatResponse>('/agent/chat', {
       method: 'POST',
-      body: JSON.stringify({ mode, message, context, session_id: sessionId || undefined }),
+      body: JSON.stringify({
+        mode,
+        message,
+        context,
+        session_id: sessionId || undefined,
+        harness: harness || undefined,
+      }),
+    });
+  },
+
+  async agentChatStream(
+    mode: AgentMode,
+    message: string,
+    context: Record<string, unknown>,
+    sessionId: string | undefined,
+    harness: string | undefined,
+    onEvent: (ev: AgentStreamEvent) => void,
+  ): Promise<void> {
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    if (csrfNonce) headers.set('X-WP-Nonce', csrfNonce);
+    const res = await fetch('/wp-json/gopress/v1/agent/stream', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: JSON.stringify({
+        mode,
+        message,
+        context,
+        session_id: sessionId || undefined,
+        harness: harness || undefined,
+      }),
+    });
+    if (res.status === 401) {
+      window.location.href = `/wp-login.php?redirect_to=${encodeURIComponent(window.location.pathname)}`;
+      throw new Error('Authentication required');
+    }
+    if (!res.ok || !res.body) {
+      const txt = await res.text();
+      throw new Error(txt || `HTTP ${res.status}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split('\n\n');
+      buffer = frames.pop() || '';
+      for (const frame of frames) {
+        const dataLine = frame
+          .split('\n')
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trim())
+          .join('\n');
+        if (!dataLine) continue;
+        try {
+          onEvent(JSON.parse(dataLine) as AgentStreamEvent);
+        } catch {
+          // Ignore malformed keepalive chunks
+        }
+      }
+    }
+  },
+
+  getAgentHarnesses(): Promise<AgentHarnessesResponse> {
+    return apiFetch<AgentHarnessesResponse>('/agent/harnesses');
+  },
+
+  rollbackAgentStaging(sessionId: string, checkpoint = 'live'): Promise<{ restored_to: string }> {
+    return apiFetch('/agent/staging/rollback', {
+      method: 'POST',
+      body: JSON.stringify({ session_id: sessionId, checkpoint }),
     });
   },
 

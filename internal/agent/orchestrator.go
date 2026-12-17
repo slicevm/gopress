@@ -4,9 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +17,7 @@ import (
 	"github.com/gopress/gopress/internal/lifecycle"
 	"github.com/gopress/gopress/internal/media"
 	"github.com/gopress/gopress/internal/rest"
+	gpruntime "github.com/gopress/gopress/internal/runtime"
 	"github.com/gopress/gopress/internal/security"
 )
 
@@ -33,7 +34,7 @@ const (
 // ToolTrace records a single tool execution returned to the UI for transparency.
 type ToolTrace struct {
 	Tool    string `json:"tool"`
-	Status  string `json:"status"` // "ok", "pending_approval", "blocked", "error"
+	Status  string `json:"status"` // "ok", "running", "pending_approval", "blocked", "error"
 	Summary string `json:"summary"`
 	Data    any    `json:"data,omitempty"`
 }
@@ -62,7 +63,7 @@ type AuditEntry struct {
 	Summary   string    `json:"summary"`
 }
 
-// ChatResult is returned by POST /wp-json/gopress/v1/agent/chat.
+// ChatResult is returned by POST /wp-json/gopress/v1/agent/chat and in the final SSE "done" event.
 type ChatResult struct {
 	Mode      Mode              `json:"mode"`
 	SessionID string            `json:"session_id,omitempty"`
@@ -72,13 +73,18 @@ type ChatResult struct {
 	Approvals []PendingApproval `json:"approvals,omitempty"`
 }
 
-// Orchestrator enforces mode-scoped RBAC, tool isolation, HITL approvals, multi-turn sessions, hooks, and audit logging.
+// Orchestrator enforces mode-scoped RBAC, tool isolation, HITL approvals, staging workspaces,
+// persistent multi-turn sessions, pluggable ACP harnesses, SSE streaming, hooks, and audit logging.
 type Orchestrator struct {
 	engine           *lifecycle.Engine
 	mediaSvc         *media.Service
+	sandboxMgr       *gpruntime.SandboxManager
 	vault            *importer.Vault
 	sessions         *SessionStore
+	staging          *StagingManager
 	overrideProvider Provider // Used in tests to inject a deterministic mock LLM
+	overrideACPCmd   string   // Used in tests to inject a deterministic mock ACP binary
+	overrideACPArgs  []string
 
 	mu          sync.RWMutex
 	hooks       []ToolHook
@@ -87,16 +93,38 @@ type Orchestrator struct {
 	audit       []AuditEntry
 }
 
-// NewOrchestrator creates the 4-Mode AI Agent orchestrator with stateful session compaction & MCP support.
+// NewOrchestrator creates the 4-Mode AI Agent orchestrator with staging sandbox, persistent sessions, ACP, and MCP support.
 func NewOrchestrator(eng *lifecycle.Engine, mediaSvc *media.Service) *Orchestrator {
+	var sessStore *SessionStore
+	if eng != nil && eng.Cfg.ContentDir != "" {
+		sessStore = NewPersistentSessionStore(40, filepath.Join(eng.Cfg.ContentDir, ".gopress-agent", "sessions"))
+	} else {
+		sessStore = NewSessionStore(40)
+	}
+	contentDir := ""
+	if eng != nil {
+		contentDir = eng.Cfg.ContentDir
+	}
 	return &Orchestrator{
 		engine:      eng,
 		mediaSvc:    mediaSvc,
 		vault:       importer.NewVault(30 * time.Minute),
-		sessions:    NewSessionStore(28),
+		sessions:    sessStore,
+		staging:     NewStagingManager(contentDir),
 		approvals:   make(map[string]*PendingApproval),
 		inventories: make(map[string]*importer.SiteInventory),
 	}
+}
+
+// SetSandboxManager connects the live per-module SandboxManager for zero-downtime hot-swapping & OCap inspection.
+func (o *Orchestrator) SetSandboxManager(mgr *gpruntime.SandboxManager) {
+	o.sandboxMgr = mgr
+}
+
+// SetACPCommand overrides the ACP subprocess command (used in deterministic tests).
+func (o *Orchestrator) SetACPCommand(cmd string, args ...string) {
+	o.overrideACPCmd = cmd
+	o.overrideACPArgs = args
 }
 
 // AddHook registers a PreToolUse / PostToolUse hook executed around every tool invocation.
@@ -117,11 +145,15 @@ func (o *Orchestrator) SetProvider(p Provider) {
 // RegisterREST mounts /wp-json/gopress/v1/agent/* and /wp-json/gopress/v1/mcp endpoints on WP_REST_Server.
 func (o *Orchestrator) RegisterREST(srv *rest.Server) {
 	_ = srv.RegisterRoute("gopress/v1", "/agent/chat", []string{"POST"}, o.handleChatHTTP)
+	_ = srv.RegisterStreamRoute("gopress/v1", "/agent/stream", []string{"POST"}, o.handleStreamHTTP)
 	_ = srv.RegisterRoute("gopress/v1", "/agent/approve", []string{"POST"}, o.handleApproveHTTP)
 	_ = srv.RegisterRoute("gopress/v1", "/agent/import/session", []string{"POST"}, o.handleCreateImportSession)
 	_ = srv.RegisterRoute("gopress/v1", "/agent/audit", []string{"GET"}, o.handleAuditHTTP)
 	_ = srv.RegisterRoute("gopress/v1", "/agent/skills", []string{"GET"}, o.handleSkillsHTTP)
+	_ = srv.RegisterRoute("gopress/v1", "/agent/harnesses", []string{"GET"}, o.handleHarnessesHTTP)
+	_ = srv.RegisterRoute("gopress/v1", "/agent/sessions", []string{"GET"}, o.handleListSessionsHTTP)
 	_ = srv.RegisterRoute("gopress/v1", "/agent/sessions/(?P<id>[a-zA-Z0-9_-]+)", []string{"DELETE"}, o.handleDeleteSessionHTTP)
+	_ = srv.RegisterRoute("gopress/v1", "/agent/staging/rollback", []string{"POST"}, o.handleStagingRollbackHTTP)
 	_ = srv.RegisterRoute("gopress/v1", "/mcp", []string{"POST"}, o.handleMCPHTTP)
 }
 
@@ -200,6 +232,9 @@ func (o *Orchestrator) handleChatHTTP(ctx context.Context, req *rest.Request) (*
 	if sid := strField(req.Body, "session_id"); sid != "" && strField(contextMap, "session_id") == "" {
 		contextMap["session_id"] = sid
 	}
+	if harness := strField(req.Body, "harness"); harness != "" && strField(contextMap, "harness") == "" {
+		contextMap["harness"] = harness
+	}
 	res, err := o.RunChat(ctx, req.User, mode, prompt, contextMap)
 	if err != nil {
 		return &rest.Response{Status: 500, Data: map[string]any{"error": err.Error()}}, nil
@@ -247,6 +282,43 @@ func (o *Orchestrator) handleSkillsHTTP(_ context.Context, req *rest.Request) (*
 	}, nil
 }
 
+func (o *Orchestrator) handleHarnessesHTTP(_ context.Context, req *rest.Request) (*rest.Response, error) {
+	if req.User == nil || !req.User.Can("edit_posts") {
+		return &rest.Response{Status: 403, Data: map[string]any{"error": "authentication required"}}, nil
+	}
+	siteURL := strings.TrimRight(o.engine.Cfg.SiteURL, "/")
+	if siteURL == "" {
+		siteURL = "http://localhost:8080"
+	}
+	mcpURL := siteURL + "/wp-json/gopress/v1/mcp"
+	return &rest.Response{
+		Status: 200,
+		Data: map[string]any{
+			"harnesses":    o.ListHarnesses(),
+			"mcp_endpoint": mcpURL,
+			"mcp_stdio": map[string]any{
+				"command": "gopress-mcp",
+				"args":    []string{"--url", mcpURL},
+				"env": map[string]string{
+					"GOPRESS_USER":         req.User.Login,
+					"GOPRESS_APP_PASSWORD": "<your-wp-application-password>",
+				},
+			},
+		},
+	}, nil
+}
+
+func (o *Orchestrator) handleListSessionsHTTP(_ context.Context, req *rest.Request) (*rest.Response, error) {
+	if req.User == nil {
+		return &rest.Response{Status: 401, Data: map[string]any{"error": "authentication required"}}, nil
+	}
+	mode := Mode(strings.TrimSpace(req.Query["mode"]))
+	return &rest.Response{
+		Status: 200,
+		Data:   o.sessions.ListForUser(req.User.ID, mode),
+	}, nil
+}
+
 func (o *Orchestrator) handleDeleteSessionHTTP(_ context.Context, req *rest.Request) (*rest.Response, error) {
 	if req.User == nil {
 		return &rest.Response{Status: 401, Data: map[string]any{"error": "authentication required"}}, nil
@@ -256,148 +328,30 @@ func (o *Orchestrator) handleDeleteSessionHTTP(_ context.Context, req *rest.Requ
 	}
 	sid := req.Params["id"]
 	deleted := o.sessions.Delete(sid, req.User.ID)
+	_, _ = o.staging.Rollback(sid, "live")
 	return &rest.Response{Status: 200, Data: map[string]any{"deleted": deleted, "session_id": sid}}, nil
 }
 
-// RunChat executes a user turn in the requested Mode with strict server-side tool allowlisting,
-// multi-turn session compaction, PreToolUse/PostToolUse hooks, and doom-loop protection.
+func (o *Orchestrator) handleStagingRollbackHTTP(_ context.Context, req *rest.Request) (*rest.Response, error) {
+	if errResp := o.requireModeAuth(req, ModeDeveloper, true); errResp != nil {
+		return errResp, nil
+	}
+	sid := strField(req.Body, "session_id")
+	if sid == "" {
+		sid = "default"
+	}
+	cp := strField(req.Body, "checkpoint")
+	res, err := o.staging.Rollback(sid, cp)
+	if err != nil {
+		return &rest.Response{Status: 400, Data: map[string]any{"error": err.Error()}}, nil
+	}
+	o.logAudit(req.User, ModeDeveloper, "workspace_rollback", "ok", fmt.Sprintf("Rolled back staging session %s to %v", sid, res["restored_to"]))
+	return &rest.Response{Status: 200, Data: res}, nil
+}
+
+// RunChat executes a user turn in the requested Mode using the unified streaming harness engine.
 func (o *Orchestrator) RunChat(ctx context.Context, user *auth.User, mode Mode, userPrompt string, uiCtx map[string]any) (*ChatResult, error) {
-	tools := o.toolsForMode(mode)
-	allowedNames := make(map[string]bool, len(tools))
-	for _, t := range tools {
-		allowedNames[t.Function.Name] = true
-	}
-
-	sess := o.sessions.GetOrCreate(strField(uiCtx, "session_id"), user.ID, mode)
-	prov, provLabel := o.resolveProvider(ctx)
-	res := &ChatResult{Mode: mode, SessionID: sess.ID, Provider: provLabel}
-
-	// If no API key is configured, run the deterministic built-in tool copilot so users can test every workflow immediately!
-	if prov == nil {
-		demoRes, err := o.runBuiltinDemoTurn(ctx, user, mode, userPrompt, uiCtx)
-		if err != nil {
-			return nil, err
-		}
-		demoRes.SessionID = sess.ID
-		o.sessions.AppendAndCompact(sess,
-			Message{Role: "user", Content: userPrompt},
-			Message{Role: "assistant", Content: demoRes.Reply},
-		)
-		return demoRes, nil
-	}
-
-	sysPrompt := o.systemPromptForMode(mode, uiCtx)
-	msgs := make([]Message, 0, len(sess.Messages)+2)
-	msgs = append(msgs, Message{Role: "system", Content: sysPrompt})
-	msgs = append(msgs, sess.Messages...)
-	userMsg := Message{Role: "user", Content: userPrompt}
-	msgs = append(msgs, userMsg)
-	turnMsgs := []Message{userMsg}
-
-	o.mu.RLock()
-	hooks := append([]ToolHook{}, o.hooks...)
-	o.mu.RUnlock()
-
-	var loopDetector DoomLoopDetector
-	maxSteps := 12
-
-	for step := 0; step < maxSteps; step++ {
-		comp, err := prov.Complete(ctx, msgs, tools)
-		if err != nil {
-			return nil, err
-		}
-		if len(comp.ToolCalls) == 0 {
-			res.Reply = security.RedactSecrets(comp.Content, o.engine.Cfg.SecretList())
-			turnMsgs = append(turnMsgs, Message{Role: "assistant", Content: res.Reply})
-			o.sessions.AppendAndCompact(sess, turnMsgs...)
-			return res, nil
-		}
-
-		assistantMsg := Message{Role: "assistant", Content: comp.Content, ToolCalls: comp.ToolCalls}
-		msgs = append(msgs, assistantMsg)
-		turnMsgs = append(turnMsgs, assistantMsg)
-
-		for _, tc := range comp.ToolCalls {
-			toolName := tc.Function.Name
-			// CRITICAL SECURITY CHECK: Server-side mode tool boundary (immune to prompt injection!)
-			if !allowedNames[toolName] {
-				o.logAudit(user, mode, toolName, "blocked", "Tool not permitted in "+string(mode)+" mode")
-				trace := ToolTrace{
-					Tool:    toolName,
-					Status:  "blocked",
-					Summary: fmt.Sprintf("Blocked: tool %q is not permitted in %s mode", toolName, mode),
-				}
-				res.ToolsUsed = append(res.ToolsUsed, trace)
-				tMsg := Message{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					Name:       toolName,
-					Content:    `{"error":"permission_denied: tool is outside current mode allowlist"}`,
-				}
-				msgs = append(msgs, tMsg)
-				turnMsgs = append(turnMsgs, tMsg)
-				continue
-			}
-
-			var args map[string]any
-			_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-			if args == nil {
-				args = map[string]any{}
-			}
-
-			// Run PreToolUse hooks
-			var hookErr error
-			for _, h := range hooks {
-				if err := h.PreToolUse(ctx, mode, toolName, args); err != nil {
-					hookErr = err
-					break
-				}
-			}
-
-			var trace ToolTrace
-			var approval *PendingApproval
-			var toolOut any
-			if hookErr != nil {
-				o.logAudit(user, mode, toolName, "blocked", "PreToolUse hook blocked: "+hookErr.Error())
-				trace = ToolTrace{Tool: toolName, Status: "blocked", Summary: hookErr.Error()}
-				toolOut = map[string]any{"error": "hook_blocked: " + hookErr.Error()}
-			} else {
-				trace, approval, toolOut = o.executeTool(ctx, user, mode, toolName, args)
-			}
-
-			// Run PostToolUse hooks
-			for _, h := range hooks {
-				h.PostToolUse(ctx, mode, toolName, trace)
-			}
-
-			res.ToolsUsed = append(res.ToolsUsed, trace)
-			if approval != nil {
-				res.Approvals = append(res.Approvals, *approval)
-			}
-			outBytes, _ := json.Marshal(toolOut)
-			outStr := security.RedactSecrets(string(outBytes), o.engine.Cfg.SecretList())
-
-			if loopDetector.Record(toolName, tc.Function.Arguments, trace.Status) {
-				outStr += "\n[HARNESS NOTICE] Identical failing tool call repeated consecutively. Stop repeating this call; inspect the exact file or architecture using fs_read_file, fs_list_tree, or site_read_skill before trying a different approach."
-			}
-
-			tMsg := Message{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Name:       toolName,
-				Content:    outStr,
-			}
-			msgs = append(msgs, tMsg)
-			turnMsgs = append(turnMsgs, tMsg)
-		}
-	}
-
-	if res.Reply == "" {
-		res.Reply = "Completed tool execution. Review any pending confirmation cards below."
-	}
-	turnMsgs = append(turnMsgs, Message{Role: "assistant", Content: res.Reply})
-	o.sessions.AppendAndCompact(sess, turnMsgs...)
-	return res, nil
+	return o.RunChatStream(ctx, user, mode, userPrompt, uiCtx, nil)
 }
 
 // ResolveApproval approves or rejects a HITL-gated action (enforcing owner user ID).
@@ -417,7 +371,7 @@ func (o *Orchestrator) ResolveApproval(ctx context.Context, user *auth.User, app
 	}
 	if !approve {
 		o.logAudit(user, ap.Mode, ap.Tool, "rejected", "User rejected: "+ap.Title)
-		return map[string]any{"status": "rejected", "id": approvalID}, nil
+		return map[string]any{"status": "rejected", "id": approvalID, "summary": "Rejected: " + ap.Title}, nil
 	}
 
 	// Execute approved mutating tool
@@ -427,22 +381,88 @@ func (o *Orchestrator) ResolveApproval(ctx context.Context, user *auth.User, app
 		return nil, err
 	}
 	o.logAudit(user, ap.Mode, ap.Tool, "approved_and_executed", ap.Title)
-	return map[string]any{"status": "executed", "id": approvalID, "result": result}, nil
+	return map[string]any{"status": "executed", "id": approvalID, "summary": "Applied: " + ap.Title, "result": result}, nil
 }
 
 func (o *Orchestrator) resolveProvider(ctx context.Context) (Provider, string) {
 	if o.overrideProvider != nil {
 		return o.overrideProvider, "mock/test"
 	}
-	apiKey := o.engine.Options.GetString(ctx, "gopress_ai_api_key", os.Getenv("OPENAI_API_KEY"))
-	if apiKey == "" {
-		return nil, "local-copilot (set OpenAI/OpenRouter API key in Settings for full LLM)"
+
+	provHint := strings.ToLower(strings.TrimSpace(o.engine.Options.GetString(ctx, "gopress_ai_provider", os.Getenv("GOPRESS_AI_PROVIDER"))))
+	apiKey := strings.TrimSpace(o.engine.Options.GetString(ctx, "gopress_ai_api_key", ""))
+	baseURL := strings.TrimSpace(o.engine.Options.GetString(ctx, "gopress_ai_base_url", os.Getenv("OPENAI_BASE_URL")))
+	model := strings.TrimSpace(o.engine.Options.GetString(ctx, "gopress_ai_model", os.Getenv("OPENAI_MODEL")))
+
+	// Auto-detect provider from explicit setting, key prefix, baseURL, or provider env vars
+	if provHint == "" {
+		switch {
+		case strings.Contains(strings.ToLower(baseURL), "anthropic.com") || strings.HasPrefix(apiKey, "sk-ant-"):
+			provHint = "anthropic"
+		case strings.Contains(strings.ToLower(baseURL), "generativelanguage.googleapis.com") || strings.HasPrefix(strings.ToLower(model), "gemini"):
+			provHint = "gemini"
+		case apiKey == "" && os.Getenv("ANTHROPIC_API_KEY") != "":
+			provHint = "anthropic"
+		case apiKey == "" && (os.Getenv("GEMINI_API_KEY") != "" || os.Getenv("GOOGLE_API_KEY") != ""):
+			provHint = "gemini"
+		case strings.Contains(strings.ToLower(baseURL), "11434") || strings.EqualFold(os.Getenv("GOPRESS_AI_PROVIDER"), "ollama"):
+			provHint = "ollama"
+		}
 	}
-	baseURL := o.engine.Options.GetString(ctx, "gopress_ai_base_url", os.Getenv("OPENAI_BASE_URL"))
+
+	switch provHint {
+	case "anthropic":
+		if apiKey == "" {
+			apiKey = strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+		}
+		if apiKey == "" {
+			return nil, "local-copilot (configure Anthropic/Gemini/OpenAI API key in Settings)"
+		}
+		if model == "" {
+			model = strings.TrimSpace(os.Getenv("ANTHROPIC_MODEL"))
+			if model == "" {
+				model = "claude-sonnet-4-5"
+			}
+		}
+		return NewAnthropicProvider(baseURL, apiKey, model), "anthropic/" + model
+
+	case "gemini", "google":
+		if apiKey == "" {
+			apiKey = strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+			if apiKey == "" {
+				apiKey = strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
+			}
+		}
+		if apiKey == "" {
+			return nil, "local-copilot (configure Gemini/Anthropic/OpenAI API key in Settings)"
+		}
+		if model == "" {
+			model = strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
+			if model == "" {
+				model = "gemini-2.5-flash"
+			}
+		}
+		return NewGeminiProvider(baseURL, apiKey, model), "gemini/" + model
+
+	case "ollama":
+		if baseURL == "" {
+			baseURL = "http://127.0.0.1:11434/v1"
+		}
+		if model == "" {
+			model = "qwen2.5-coder:14b"
+		}
+		return NewOpenAICompatProvider(baseURL, apiKey, model), "ollama/" + model
+	}
+
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+	}
+	if apiKey == "" {
+		return nil, "local-copilot (set Anthropic/Gemini/OpenAI key in Settings or connect OpenCode ACP)"
+	}
 	if baseURL == "" {
 		baseURL = "https://openrouter.ai/api/v1"
 	}
-	model := o.engine.Options.GetString(ctx, "gopress_ai_model", os.Getenv("OPENAI_MODEL"))
 	if model == "" {
 		model = "openai/gpt-4o-mini"
 	}

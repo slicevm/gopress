@@ -93,6 +93,13 @@ func PackCAS(ctx context.Context, inputDir, outputCAS, sliceBin string) (string,
 	return string(out), nil
 }
 
+// RunSliceCLI invokes the resolved SliceVM CLI binary with the provided arguments and returns combined output.
+func RunSliceCLI(ctx context.Context, sliceBin string, args ...string) (string, error) {
+	cmd := buildSliceCmd(ctx, sliceBin, args...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
 // StartSliceBridge launches the loopback Host RPC server, spawns `slice serve <casPath>` with
 // strict OCap security flags, boots the WordPress plugins/theme inside SliceVM, and syncs the hook manifest.
 func StartSliceBridge(ctx context.Context, eng *lifecycle.Engine, casPath string, policy SlicePolicy) (*SliceBridge, error) {

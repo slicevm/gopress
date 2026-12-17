@@ -17,6 +17,44 @@ import (
 	"github.com/gopress/gopress/transpiler/packer"
 )
 
+type agentSessionCtxKey struct{}
+
+func withAgentSessionID(ctx context.Context, sessionID string) context.Context {
+	if sessionID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, agentSessionCtxKey{}, sessionID)
+}
+
+func agentSessionIDFromCtx(ctx context.Context, args map[string]any) string {
+	if sid := strings.TrimSpace(strField(args, "session_id")); sid != "" {
+		return sid
+	}
+	if ctx != nil {
+		if sid, ok := ctx.Value(agentSessionCtxKey{}).(string); ok && sid != "" {
+			return sid
+		}
+	}
+	return ""
+}
+
+func boolField(m map[string]any, key string) bool {
+	if m == nil {
+		return false
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return strings.EqualFold(strings.TrimSpace(x), "true") || strings.TrimSpace(x) == "1"
+	}
+	return false
+}
+
 // resolveSiteWorkspacePath strictly jails all coding-agent filesystem access inside the site's
 // wp-content / themes / plugins workspace (blocking .env, .git, secrets, and directory escapes).
 func (o *Orchestrator) resolveSiteWorkspacePath(rel string) (string, string, error) {
@@ -66,7 +104,7 @@ func (o *Orchestrator) resolveSiteWorkspacePath(rel string) (string, string, err
 		}
 	}
 
-	// For new writes, default plugins/* -> ContentDir/plugins/* and themes/* -> ./themes/*
+	// For new writes, default plugins/* -> ContentDir/plugins/* and themes/* -> ContentDir/themes/* (or ./themes/*)
 	if strings.HasPrefix(clean, "plugins/") {
 		sub := strings.TrimPrefix(clean, "plugins/")
 		base := filepath.Join(o.engine.Cfg.ContentDir, "plugins")
@@ -101,7 +139,30 @@ func (o *Orchestrator) resolveSiteWorkspacePath(rel string) (string, string, err
 	return "", "", fmt.Errorf("path %q must be inside plugins/ or themes/ (example: plugins/my-plugin/my-plugin.php or themes/twentytwentyone-showcase/functions.php)", rel)
 }
 
+func checkSafeCodeContent(body string) string {
+	lowerBody := strings.ToLower(body)
+	for _, banned := range []string{"eval(", "shell_exec(", "passthru(", "proc_open(", "system("} {
+		if strings.Contains(lowerBody, banned) {
+			return banned
+		}
+	}
+	return ""
+}
+
+func (o *Orchestrator) shouldUseStaging(sessionID string, args map[string]any) bool {
+	if boolField(args, "staged") {
+		return true
+	}
+	if v, ok := args["staged"]; ok && v != nil {
+		// Explicit staged=false forces direct HITL
+		return false
+	}
+	return sessionID != "" && o.staging.HasStagedChanges(sessionID)
+}
+
 func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, mode Mode, name string, args map[string]any) (ToolTrace, *PendingApproval, any) {
+	sessionID := agentSessionIDFromCtx(ctx, args)
+
 	switch name {
 	case "site_inspect_architecture":
 		theme, parent := o.engine.ActiveTheme()
@@ -130,6 +191,8 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 			"available_skills":  ListSkills(),
 			"slicevm":           rt,
 			"recent_trace_cnt":  len(o.engine.RecentTraces()),
+			"staging_active":    o.staging.HasStagedChanges(sessionID),
+			"available_engines": o.ListHarnesses(),
 		}
 		o.logAudit(user, mode, name, "ok", "Inspected GoPress site architecture & repo map")
 		return ToolTrace{Tool: name, Status: "ok", Summary: fmt.Sprintf("Theme=%s, %d plugins, %d CPTs, %d shortcodes", theme, len(o.engine.ActivePlugins()), len(cpts), len(o.engine.Shortcodes.Tags())), Data: data}, nil, data
@@ -149,7 +212,12 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 		rel := strField(args, "path")
 		if rel == "" {
 			rm := BuildWorkspaceRepoMap(o.engine.Cfg.ContentDir, 80)
-			return ToolTrace{Tool: name, Status: "ok", Summary: "Listed site workspace repo map"}, nil, map[string]any{"repo_map": rm}
+			stagedAdded, stagedDel := o.staging.ListStagedUnder(sessionID, "")
+			out := map[string]any{"repo_map": rm}
+			if len(stagedAdded) > 0 || len(stagedDel) > 0 {
+				out["staged_files"] = stagedAdded
+			}
+			return ToolTrace{Tool: name, Status: "ok", Summary: "Listed site workspace repo map"}, nil, out
 		}
 		abs, norm, err := o.resolveSiteWorkspacePath(rel)
 		if err != nil {
@@ -159,10 +227,11 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 		if maxDepth <= 0 || maxDepth > 4 {
 			maxDepth = 2
 		}
-		var entries []string
+		stagedAdded, stagedDel := o.staging.ListStagedUnder(sessionID, norm)
+		entrySet := map[string]bool{}
 		baseDepth := strings.Count(filepath.ToSlash(abs), "/")
 		_ = filepath.Walk(abs, func(p string, info os.FileInfo, wErr error) error {
-			if wErr != nil || len(entries) >= 120 {
+			if wErr != nil || len(entrySet) >= 120 {
 				return nil
 			}
 			if info.IsDir() && (info.Name() == ".git" || info.Name() == "node_modules") {
@@ -179,13 +248,28 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 			if rPath == "." {
 				return nil
 			}
+			normChild := filepath.ToSlash(filepath.Join(norm, rPath))
+			if stagedDel[normChild] {
+				return nil
+			}
 			suffix := ""
 			if info.IsDir() {
 				suffix = "/"
 			}
-			entries = append(entries, filepath.ToSlash(rPath)+suffix)
+			entrySet[filepath.ToSlash(rPath)+suffix] = true
 			return nil
 		})
+		pfx := strings.TrimSuffix(norm, "/") + "/"
+		for _, sp := range stagedAdded {
+			if strings.HasPrefix(sp, pfx) {
+				sub := strings.TrimPrefix(sp, pfx)
+				entrySet[sub+" [staged]"] = true
+			}
+		}
+		entries := make([]string, 0, len(entrySet))
+		for e := range entrySet {
+			entries = append(entries, e)
+		}
 		sort.Strings(entries)
 		return ToolTrace{Tool: name, Status: "ok", Summary: fmt.Sprintf("Listed %d entries under %s", len(entries), norm)}, nil, map[string]any{
 			"path":    norm,
@@ -198,7 +282,7 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 		if err != nil {
 			return ToolTrace{Tool: name, Status: "blocked", Summary: err.Error()}, nil, map[string]any{"error": err.Error()}
 		}
-		raw, err := os.ReadFile(abs)
+		raw, fromStaging, err := o.staging.ReadOverlay(sessionID, norm, abs)
 		if err != nil {
 			return ToolTrace{Tool: name, Status: "error", Summary: err.Error()}, nil, map[string]any{
 				"error": fmt.Sprintf("could not read %q: %v. Use fs_list_tree to verify exact path.", norm, err),
@@ -224,11 +308,12 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 			fmt.Fprintf(&b, "%4d | %s\n", i, lines[i-1])
 		}
 		return ToolTrace{Tool: name, Status: "ok", Summary: fmt.Sprintf("Read %s lines %d-%d of %d", norm, start, end, len(lines))}, nil, map[string]any{
-			"path":        norm,
-			"total_lines": len(lines),
-			"start_line":  start,
-			"end_line":    end,
-			"content":     b.String(),
+			"path":         norm,
+			"from_staging": fromStaging,
+			"total_lines":  len(lines),
+			"start_line":   start,
+			"end_line":     end,
+			"content":      b.String(),
 		}
 
 	case "fs_grep":
@@ -254,6 +339,31 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 			Text string `json:"text"`
 		}
 		var matches []matchItem
+		stagedAdded, stagedDel := o.staging.ListStagedUnder(sessionID, norm)
+		stagedSet := map[string]bool{}
+		for _, sp := range stagedAdded {
+			stagedSet[sp] = true
+		}
+
+		// Search staged files first
+		for _, sp := range stagedAdded {
+			if len(matches) >= 40 {
+				break
+			}
+			raw, _, rErr := o.staging.ReadOverlay(sessionID, sp, "")
+			if rErr != nil {
+				continue
+			}
+			for i, txt := range strings.Split(string(raw), "\n") {
+				if re.MatchString(txt) {
+					matches = append(matches, matchItem{File: sp + " [staged]", Line: i + 1, Text: truncateStr(txt, 160)})
+					if len(matches) >= 40 {
+						break
+					}
+				}
+			}
+		}
+
 		_ = filepath.Walk(abs, func(p string, info os.FileInfo, wErr error) error {
 			if wErr != nil || len(matches) >= 40 {
 				return nil
@@ -267,6 +377,11 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 			if info.Size() > 512*1024 {
 				return nil
 			}
+			rFile, _ := filepath.Rel(abs, p)
+			normFile := filepath.ToSlash(filepath.Join(norm, rFile))
+			if stagedDel[normFile] || stagedSet[normFile] {
+				return nil
+			}
 			f, err := os.Open(p)
 			if err != nil {
 				return nil
@@ -278,9 +393,8 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 				lineNo++
 				txt := sc.Text()
 				if re.MatchString(txt) {
-					rFile, _ := filepath.Rel(abs, p)
 					matches = append(matches, matchItem{
-						File: filepath.ToSlash(filepath.Join(norm, rFile)),
+						File: normFile,
 						Line: lineNo,
 						Text: truncateStr(txt, 160),
 					})
@@ -309,7 +423,13 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 		if err != nil {
 			return ToolTrace{Tool: name, Status: "blocked", Summary: err.Error()}, nil, map[string]any{"error": err.Error()}
 		}
-		raw, err := os.ReadFile(abs)
+		if banned := checkSafeCodeContent(replacement); banned != "" {
+			o.logAudit(user, mode, name, "blocked", "Blocked unsafe PHP primitive "+banned+" in "+norm)
+			return ToolTrace{Tool: name, Status: "blocked", Summary: "Blocked unsafe PHP primitive: " + banned}, nil, map[string]any{
+				"error": fmt.Sprintf("security_policy: %s is disallowed in GoPress OCap sandboxes.", banned),
+			}
+		}
+		raw, _, err := o.staging.ReadOverlay(sessionID, norm, abs)
 		if err != nil {
 			return ToolTrace{Tool: name, Status: "error", Summary: err.Error()}, nil, map[string]any{
 				"error": fmt.Sprintf("file %q does not exist (%v). Use fs_write_file to create a new file or fs_list_tree to verify path.", norm, err),
@@ -327,6 +447,25 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 				"error": fmt.Sprintf("target text appeared %d times in %s. Include 2-3 surrounding lines in target to make the replacement unique.", cnt, norm),
 			}
 		}
+
+		if o.shouldUseStaging(sessionID, args) {
+			next := strings.Replace(src, target, replacement, 1)
+			sid := sessionID
+			if sid == "" {
+				sid = "default"
+			}
+			if wErr := o.staging.WriteFile(sid, norm, []byte(next)); wErr != nil {
+				return ToolTrace{Tool: name, Status: "error", Summary: wErr.Error()}, nil, map[string]any{"error": wErr.Error()}
+			}
+			o.logAudit(user, mode, name, "ok", "Staged patch to "+norm)
+			return ToolTrace{Tool: name, Status: "ok", Summary: "Staged patch to " + norm + " (call stage_promote when ready to deploy)"}, nil, map[string]any{
+				"staged":     true,
+				"session_id": sid,
+				"path":       norm,
+				"bytes":      len(next),
+			}
+		}
+
 		ap := o.queueApproval(
 			user, mode, name,
 			fmt.Sprintf("Patch File %s", norm),
@@ -351,16 +490,30 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 		if err != nil {
 			return ToolTrace{Tool: name, Status: "blocked", Summary: err.Error()}, nil, map[string]any{"error": err.Error()}
 		}
-		// Security static check: reject dangerous PHP primitives in agent-authored plugins/themes
-		lowerBody := strings.ToLower(body)
-		for _, banned := range []string{"eval(", "shell_exec(", "passthru(", "proc_open(", "system("} {
-			if strings.Contains(lowerBody, banned) {
-				o.logAudit(user, mode, name, "blocked", "Blocked unsafe PHP primitive "+banned+" in "+norm)
-				return ToolTrace{Tool: name, Status: "blocked", Summary: "Blocked unsafe PHP primitive: " + banned}, nil, map[string]any{
-					"error": fmt.Sprintf("security_policy: %s is disallowed in GoPress OCap sandboxes. Rewrite using safe WordPress/PHP APIs.", banned),
-				}
+		if banned := checkSafeCodeContent(body); banned != "" {
+			o.logAudit(user, mode, name, "blocked", "Blocked unsafe PHP primitive "+banned+" in "+norm)
+			return ToolTrace{Tool: name, Status: "blocked", Summary: "Blocked unsafe PHP primitive: " + banned}, nil, map[string]any{
+				"error": fmt.Sprintf("security_policy: %s is disallowed in GoPress OCap sandboxes. Rewrite using safe WordPress/PHP APIs.", banned),
 			}
 		}
+
+		if o.shouldUseStaging(sessionID, args) {
+			sid := sessionID
+			if sid == "" {
+				sid = "default"
+			}
+			if wErr := o.staging.WriteFile(sid, norm, []byte(body)); wErr != nil {
+				return ToolTrace{Tool: name, Status: "error", Summary: wErr.Error()}, nil, map[string]any{"error": wErr.Error()}
+			}
+			o.logAudit(user, mode, name, "ok", "Staged file write: "+norm)
+			return ToolTrace{Tool: name, Status: "ok", Summary: fmt.Sprintf("Staged %s (%d bytes; run verify/test then stage_promote)", norm, len(body))}, nil, map[string]any{
+				"staged":     true,
+				"session_id": sid,
+				"path":       norm,
+				"bytes":      len(body),
+			}
+		}
+
 		existed := false
 		if _, statErr := os.Stat(abs); statErr == nil {
 			existed = true
@@ -383,6 +536,148 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 			"bytes":               len(body),
 		}
 
+	case "fs_delete_file":
+		rel := strField(args, "path")
+		if rel == "" {
+			return ToolTrace{Tool: name, Status: "error", Summary: "path is required"}, nil, map[string]any{"error": "path is required"}
+		}
+		abs, norm, err := o.resolveSiteWorkspacePath(rel)
+		if err != nil {
+			return ToolTrace{Tool: name, Status: "blocked", Summary: err.Error()}, nil, map[string]any{"error": err.Error()}
+		}
+		if o.shouldUseStaging(sessionID, args) {
+			sid := sessionID
+			if sid == "" {
+				sid = "default"
+			}
+			if dErr := o.staging.DeleteFile(sid, norm); dErr != nil {
+				return ToolTrace{Tool: name, Status: "error", Summary: dErr.Error()}, nil, map[string]any{"error": dErr.Error()}
+			}
+			o.logAudit(user, mode, name, "ok", "Staged delete: "+norm)
+			return ToolTrace{Tool: name, Status: "ok", Summary: "Staged deletion of " + norm}, nil, map[string]any{"staged": true, "deleted": norm}
+		}
+		ap := o.queueApproval(user, mode, name, "Delete File "+norm, "Deletes a file from the jailed site workspace.", map[string]any{"path": norm}, map[string]any{"deleted": true}, map[string]any{"path": norm, "abs_path": abs})
+		return ToolTrace{Tool: name, Status: "pending_approval", Summary: "Delete queued for Accept/Reject: " + norm}, ap, map[string]any{"pending_approval_id": ap.ID, "path": norm}
+
+	case "fs_move_file":
+		srcRel := strField(args, "from")
+		dstRel := strField(args, "to")
+		if srcRel == "" || dstRel == "" {
+			return ToolTrace{Tool: name, Status: "error", Summary: "from and to are required"}, nil, map[string]any{"error": "both from and to paths are required"}
+		}
+		srcAbs, srcNorm, err := o.resolveSiteWorkspacePath(srcRel)
+		if err != nil {
+			return ToolTrace{Tool: name, Status: "blocked", Summary: err.Error()}, nil, map[string]any{"error": err.Error()}
+		}
+		dstAbs, dstNorm, err := o.resolveSiteWorkspacePath(dstRel)
+		if err != nil {
+			return ToolTrace{Tool: name, Status: "blocked", Summary: err.Error()}, nil, map[string]any{"error": err.Error()}
+		}
+		raw, _, rErr := o.staging.ReadOverlay(sessionID, srcNorm, srcAbs)
+		if rErr != nil {
+			return ToolTrace{Tool: name, Status: "error", Summary: rErr.Error()}, nil, map[string]any{"error": rErr.Error()}
+		}
+		if o.shouldUseStaging(sessionID, args) {
+			sid := sessionID
+			if sid == "" {
+				sid = "default"
+			}
+			if err := o.staging.WriteFile(sid, dstNorm, raw); err != nil {
+				return ToolTrace{Tool: name, Status: "error", Summary: err.Error()}, nil, map[string]any{"error": err.Error()}
+			}
+			_ = o.staging.DeleteFile(sid, srcNorm)
+			o.logAudit(user, mode, name, "ok", fmt.Sprintf("Staged move %s -> %s", srcNorm, dstNorm))
+			return ToolTrace{Tool: name, Status: "ok", Summary: fmt.Sprintf("Staged move %s -> %s", srcNorm, dstNorm)}, nil, map[string]any{"staged": true, "from": srcNorm, "to": dstNorm}
+		}
+		ap := o.queueApproval(user, mode, name, fmt.Sprintf("Move %s -> %s", srcNorm, dstNorm), "Renames/moves a file within the jailed site workspace.", map[string]any{"from": srcNorm}, map[string]any{"to": dstNorm}, map[string]any{"from": srcNorm, "from_abs": srcAbs, "to": dstNorm, "to_abs": dstAbs})
+		return ToolTrace{Tool: name, Status: "pending_approval", Summary: fmt.Sprintf("Move queued for Accept/Reject: %s -> %s", srcNorm, dstNorm)}, ap, map[string]any{"pending_approval_id": ap.ID}
+
+	case "workspace_checkpoint":
+		sid := sessionID
+		if sid == "" {
+			sid = "default"
+		}
+		cp, err := o.staging.Checkpoint(sid, strField(args, "name"))
+		if err != nil {
+			return ToolTrace{Tool: name, Status: "error", Summary: err.Error()}, nil, map[string]any{"error": err.Error()}
+		}
+		o.logAudit(user, mode, name, "ok", fmt.Sprintf("Created staging checkpoint %s (%d files)", cp.Name, cp.Files))
+		return ToolTrace{Tool: name, Status: "ok", Summary: fmt.Sprintf("Saved checkpoint %q (%d staged files)", cp.Name, cp.Files), Data: cp}, nil, cp
+
+	case "workspace_diff":
+		sid := sessionID
+		if sid == "" {
+			sid = "default"
+		}
+		diff, err := o.staging.Diff(sid, func(normPath string) (string, error) {
+			abs, _, rErr := o.resolveSiteWorkspacePath(normPath)
+			return abs, rErr
+		})
+		if err != nil {
+			return ToolTrace{Tool: name, Status: "error", Summary: err.Error()}, nil, map[string]any{"error": err.Error()}
+		}
+		return ToolTrace{Tool: name, Status: "ok", Summary: fmt.Sprintf("%d staged file(s): +%d / -%d lines", diff.ChangedFiles, diff.TotalAdded, diff.TotalRemoved), Data: diff}, nil, diff
+
+	case "workspace_rollback":
+		sid := sessionID
+		if sid == "" {
+			sid = "default"
+		}
+		target := strField(args, "checkpoint")
+		res, err := o.staging.Rollback(sid, target)
+		if err != nil {
+			return ToolTrace{Tool: name, Status: "error", Summary: err.Error()}, nil, map[string]any{"error": err.Error()}
+		}
+		o.logAudit(user, mode, name, "ok", fmt.Sprintf("Rolled back staging to %v", res["restored_to"]))
+		return ToolTrace{Tool: name, Status: "ok", Summary: fmt.Sprintf("Rolled back staging workspace to %v", res["restored_to"]), Data: res}, nil, res
+
+	case "stage_promote":
+		sid := sessionID
+		if sid == "" {
+			sid = "default"
+		}
+		diff, err := o.staging.Diff(sid, func(normPath string) (string, error) {
+			abs, _, rErr := o.resolveSiteWorkspacePath(normPath)
+			return abs, rErr
+		})
+		if err != nil {
+			return ToolTrace{Tool: name, Status: "error", Summary: err.Error()}, nil, map[string]any{"error": err.Error()}
+		}
+		if diff.ChangedFiles == 0 {
+			return ToolTrace{Tool: name, Status: "error", Summary: "No staged changes to promote"}, nil, map[string]any{"error": "no staged files to promote"}
+		}
+		var combinedDiff strings.Builder
+		fileSummaries := make([]string, 0, len(diff.Files))
+		for _, f := range diff.Files {
+			fileSummaries = append(fileSummaries, fmt.Sprintf("%s %s (+%d/-%d)", f.Action, f.Path, f.Added, f.Removed))
+			combinedDiff.WriteString(f.Unified)
+		}
+		verifyLine := "Verification: not yet run"
+		if diff.LastVerification != nil {
+			statusWord := "FAILED"
+			if diff.LastVerification.Passed {
+				statusWord = "PASSED"
+			}
+			verifyLine = fmt.Sprintf("Verification [%s]: %s", statusWord, diff.LastVerification.Summary)
+		}
+		diffText := combinedDiff.String()
+		if len(diffText) > 4000 {
+			diffText = diffText[:4000] + "\n... (diff truncated)"
+		}
+		ap := o.queueApproval(
+			user, mode, name,
+			fmt.Sprintf("Promote & Hot-Deploy %d Staged File(s)", diff.ChangedFiles),
+			fmt.Sprintf("Atomically writes staged changes to live workspace, repacks touched SliceVM .cas modules, hot-swaps warm sandboxes, and purges caches. %s", verifyLine),
+			map[string]any{"files": fileSummaries, "verification": diff.LastVerification},
+			map[string]any{"diff": diffText, "touched_modules": diff.TouchedModules, "verification": diff.LastVerification},
+			map[string]any{"session_id": sid},
+		)
+		return ToolTrace{Tool: name, Status: "pending_approval", Summary: fmt.Sprintf("Atomic deploy queued (%d files, +%d/-%d lines)", diff.ChangedFiles, diff.TotalAdded, diff.TotalRemoved), Data: diff}, ap, map[string]any{
+			"pending_approval_id": ap.ID,
+			"changed_files":       diff.ChangedFiles,
+			"verification":        diff.LastVerification,
+		}
+
 	case "verify_transpile_and_pack":
 		kind := strField(args, "kind")
 		slug := strField(args, "slug")
@@ -397,70 +692,97 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 		if bundleDir == "" {
 			bundleDir = filepath.Join(repoRoot, "bundles")
 		}
-		if kind == "plugin" {
-			src := filepath.Join(o.engine.Cfg.ContentDir, "plugins", slug)
-			if _, err := os.Stat(src); err != nil {
-				src = filepath.Join(o.engine.Cfg.ContentDir, "wordpress", "wp-content", "plugins", slug)
+		// If staging has pending changes, merge into a temp dir and pack into a temp bundle dir so live bundles stay untouched!
+		useMerged := o.staging.HasStagedChanges(sessionID)
+		targetBundleDir := bundleDir
+		if useMerged {
+			tmpBundle, err := os.MkdirTemp("", "gopress-verify-bundle-*")
+			if err == nil {
+				defer os.RemoveAll(tmpBundle)
+				targetBundleDir = tmpBundle
 			}
-			entry := slug + ".php"
-			if _, err := os.Stat(filepath.Join(src, entry)); err != nil {
-				// Auto-discover main plugin php file
-				if ents, rErr := os.ReadDir(src); rErr == nil {
-					for _, e := range ents {
-						if !e.IsDir() && strings.HasSuffix(e.Name(), ".php") {
-							entry = e.Name()
-							break
-						}
-					}
+		}
+
+		if kind == "plugin" {
+			src := o.findPluginSourceDir(slug)
+			if useMerged {
+				merged, cleanup, mErr := o.staging.MaterializeMergedModule(sessionID, "plugin", slug, src)
+				if mErr == nil {
+					defer cleanup()
+					src = merged
 				}
 			}
-			man, rep, err := packer.BuildPluginModule(ctx, repoRoot, bundleDir, packer.PluginSpec{
+			entry := discoverPluginEntryPHP(src, slug)
+			if entry == "" {
+				entry = slug + ".php"
+			}
+			man, rep, err := packer.BuildPluginModule(ctx, repoRoot, targetBundleDir, packer.PluginSpec{
 				Slug:     slug,
 				Source:   src,
 				EntryRel: entry,
 			}, "")
 			if err != nil {
+				o.staging.RecordVerification(sessionID, VerificationSummary{Kind: "php_transpile", Target: slug, Passed: false, Summary: truncateStr(err.Error(), 180)})
 				return ToolTrace{Tool: name, Status: "error", Summary: "Transpile failed: " + err.Error()}, nil, map[string]any{
 					"ok":    false,
 					"error": err.Error(),
 				}
 			}
+			ok := rep.FilesWithParseErr == 0
 			out := map[string]any{
-				"ok":          rep.FilesWithParseErr == 0,
+				"ok":          ok,
 				"kind":        "plugin",
 				"slug":        slug,
+				"staged":      useMerged,
 				"clean_files": rep.CleanFiles,
 				"total_files": rep.TotalFiles,
 				"parse_errs":  rep.FilesWithParseErr,
 				"cas_kb":      man.CASBytes / 1024,
 			}
-			o.logAudit(user, mode, name, "ok", fmt.Sprintf("Verified plugin %s (%d/%d clean PHP files)", slug, rep.CleanFiles, rep.TotalFiles))
-			return ToolTrace{Tool: name, Status: "ok", Summary: fmt.Sprintf("Verified %s: %d/%d clean PHP files (%d KB .cas)", slug, rep.CleanFiles, rep.TotalFiles, man.CASBytes/1024), Data: out}, nil, out
+			summary := fmt.Sprintf("Verified %s: %d/%d clean PHP files (%d KB .cas)", slug, rep.CleanFiles, rep.TotalFiles, man.CASBytes/1024)
+			o.staging.RecordVerification(sessionID, VerificationSummary{Kind: "php_transpile", Target: slug, Passed: ok, Summary: summary})
+			o.logAudit(user, mode, name, "ok", summary)
+			return ToolTrace{Tool: name, Status: "ok", Summary: summary, Data: out}, nil, out
 		}
 
 		// Theme verification
-		src := filepath.Join(".", "themes", slug)
-		if _, err := os.Stat(src); err != nil {
-			src = filepath.Join(o.engine.Cfg.ContentDir, "themes", slug)
+		src := o.findThemeSourceDir(slug)
+		if useMerged {
+			merged, cleanup, mErr := o.staging.MaterializeMergedModule(sessionID, "theme", slug, src)
+			if mErr == nil {
+				defer cleanup()
+				src = merged
+			}
 		}
-		man, rep, err := packer.BuildThemeModule(ctx, repoRoot, bundleDir, packer.ThemeSpec{Slug: slug, Source: src}, packer.ThemeSpec{}, "")
+		man, rep, err := packer.BuildThemeModule(ctx, repoRoot, targetBundleDir, packer.ThemeSpec{Slug: slug, Source: src}, packer.ThemeSpec{}, "")
 		if err != nil {
+			o.staging.RecordVerification(sessionID, VerificationSummary{Kind: "php_transpile", Target: slug, Passed: false, Summary: truncateStr(err.Error(), 180)})
 			return ToolTrace{Tool: name, Status: "error", Summary: "Theme transpile failed: " + err.Error()}, nil, map[string]any{
 				"ok":    false,
 				"error": err.Error(),
 			}
 		}
+		ok := rep.FilesWithParseErr == 0
 		out := map[string]any{
-			"ok":          rep.FilesWithParseErr == 0,
+			"ok":          ok,
 			"kind":        "theme",
 			"slug":        slug,
+			"staged":      useMerged,
 			"clean_files": rep.CleanFiles,
 			"total_files": rep.TotalFiles,
 			"parse_errs":  rep.FilesWithParseErr,
 			"cas_kb":      man.CASBytes / 1024,
 		}
-		o.logAudit(user, mode, name, "ok", fmt.Sprintf("Verified theme %s (%d/%d clean PHP files)", slug, rep.CleanFiles, rep.TotalFiles))
-		return ToolTrace{Tool: name, Status: "ok", Summary: fmt.Sprintf("Verified theme %s: %d/%d clean PHP files (%d KB .cas)", slug, rep.CleanFiles, rep.TotalFiles, man.CASBytes/1024), Data: out}, nil, out
+		summary := fmt.Sprintf("Verified theme %s: %d/%d clean PHP files (%d KB .cas)", slug, rep.CleanFiles, rep.TotalFiles, man.CASBytes/1024)
+		o.staging.RecordVerification(sessionID, VerificationSummary{Kind: "php_transpile", Target: slug, Passed: ok, Summary: summary})
+		o.logAudit(user, mode, name, "ok", summary)
+		return ToolTrace{Tool: name, Status: "ok", Summary: summary, Data: out}, nil, out
+
+	case "verify_pack_ts_plugin":
+		return o.executeVerifyPackTSPlugin(ctx, user, mode, sessionID, args)
+
+	case "verify_run_plugin_test":
+		return o.executeVerifyRunPluginTest(ctx, user, mode, sessionID, args)
 
 	case "verify_http_route":
 		routePath := strField(args, "path")
@@ -491,7 +813,7 @@ func (o *Orchestrator) executeCodingTool(ctx context.Context, user *auth.User, m
 	return ToolTrace{Tool: name, Status: "error", Summary: "Unknown coding tool"}, nil, map[string]any{"error": "unknown coding tool"}
 }
 
-func (o *Orchestrator) executeApprovedCodingMutation(ap *PendingApproval) (any, error) {
+func (o *Orchestrator) executeApprovedCodingMutation(ctx context.Context, ap *PendingApproval) (any, error) {
 	switch ap.Tool {
 	case "fs_edit_file":
 		abs := strField(ap.Args, "abs_path")
@@ -525,6 +847,36 @@ func (o *Orchestrator) executeApprovedCodingMutation(ap *PendingApproval) (any, 
 		}
 		o.engine.PurgePageCache()
 		return map[string]any{"written": norm, "bytes": len(body)}, nil
+
+	case "fs_delete_file":
+		abs := strField(ap.Args, "abs_path")
+		norm := strField(ap.Args, "path")
+		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		o.engine.PurgePageCache()
+		return map[string]any{"deleted": norm}, nil
+
+	case "fs_move_file":
+		fromAbs := strField(ap.Args, "from_abs")
+		toAbs := strField(ap.Args, "to_abs")
+		raw, err := os.ReadFile(fromAbs)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(filepath.Dir(toAbs), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(toAbs, raw, 0o644); err != nil {
+			return nil, err
+		}
+		_ = os.Remove(fromAbs)
+		o.engine.PurgePageCache()
+		return map[string]any{"moved_from": strField(ap.Args, "from"), "moved_to": strField(ap.Args, "to")}, nil
+
+	case "stage_promote":
+		sid := strField(ap.Args, "session_id")
+		return o.promoteStagingWorkspace(ctx, sid)
 	}
 	return nil, fmt.Errorf("unsupported coding mutation: %s", ap.Tool)
 }

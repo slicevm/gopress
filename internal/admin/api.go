@@ -176,7 +176,7 @@ func (a *API) handleBootstrap(ctx context.Context, req *rest.Request) (*rest.Res
 			"custom_post_types": customPostTypes,
 			"admin_nav":         adminNav,
 			"counts":            countsMap,
-			"ai_configured":     os.Getenv("OPENAI_API_KEY") != "" || a.engine.Options.GetString(ctx, "gopress_ai_api_key", "") != "",
+			"ai_configured":     os.Getenv("OPENAI_API_KEY") != "" || os.Getenv("ANTHROPIC_API_KEY") != "" || os.Getenv("GEMINI_API_KEY") != "" || os.Getenv("GOOGLE_API_KEY") != "" || a.engine.Options.GetString(ctx, "gopress_ai_api_key", "") != "",
 		},
 	}, nil
 }
@@ -490,7 +490,11 @@ func (a *API) handleListUsers(ctx context.Context, _ *rest.Request) (*rest.Respo
 }
 
 func (a *API) handleGetSettings(ctx context.Context, _ *rest.Request) (*rest.Response, error) {
-	apiKeySet := os.Getenv("OPENAI_API_KEY") != "" || a.engine.Options.GetString(ctx, "gopress_ai_api_key", "") != ""
+	apiKeySet := os.Getenv("OPENAI_API_KEY") != "" || os.Getenv("ANTHROPIC_API_KEY") != "" || os.Getenv("GEMINI_API_KEY") != "" || os.Getenv("GOOGLE_API_KEY") != "" || a.engine.Options.GetString(ctx, "gopress_ai_api_key", "") != ""
+	provider := a.engine.Options.GetString(ctx, "gopress_ai_provider", os.Getenv("GOPRESS_AI_PROVIDER"))
+	if provider == "" {
+		provider = "auto"
+	}
 	baseURL := a.engine.Options.GetString(ctx, "gopress_ai_base_url", os.Getenv("OPENAI_BASE_URL"))
 	if baseURL == "" {
 		baseURL = "https://openrouter.ai/api/v1"
@@ -506,6 +510,7 @@ func (a *API) handleGetSettings(ctx context.Context, _ *rest.Request) (*rest.Res
 			"blogdescription":     a.engine.Options.GetString(ctx, "blogdescription", ""),
 			"permalink_structure": a.engine.Options.GetString(ctx, "permalink_structure", "/%year%/%monthnum%/%postname%/"),
 			"posts_per_page":      a.engine.Options.GetString(ctx, "posts_per_page", "10"),
+			"ai_provider":         provider,
 			"ai_base_url":         baseURL,
 			"ai_model":            model,
 			"ai_api_key_set":      apiKeySet,
@@ -514,8 +519,9 @@ func (a *API) handleGetSettings(ctx context.Context, _ *rest.Request) (*rest.Res
 }
 
 func (a *API) handleSaveSettings(ctx context.Context, req *rest.Request) (*rest.Response, error) {
-	strKeys := []string{"blogname", "blogdescription", "posts_per_page", "gopress_ai_base_url", "gopress_ai_model"}
+	strKeys := []string{"blogname", "blogdescription", "posts_per_page", "gopress_ai_provider", "gopress_ai_base_url", "gopress_ai_model"}
 	mapAliases := map[string]string{
+		"ai_provider": "gopress_ai_provider",
 		"ai_base_url": "gopress_ai_base_url",
 		"ai_model":    "gopress_ai_model",
 	}
