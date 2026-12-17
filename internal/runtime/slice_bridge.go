@@ -460,20 +460,49 @@ func (b *SliceBridge) callSlice(ctx context.Context, payload map[string]any, dst
 	return json.Unmarshal(body, dst)
 }
 
-// resolveSliceBinary finds the native SliceVM executable directly (avoiding concurrent `npx` cache races and
-// eliminating Node.js wrapper overhead on every sandbox spawn).
+// resolveSliceBinary finds the newest native SliceVM executable directly (avoiding concurrent `npx`
+// cache races, stale `_npx` versions, and Node.js wrapper overhead on every sandbox spawn).
 func resolveSliceBinary(explicit string) string {
 	if explicit != "" {
 		return explicit
 	}
-	if p, err := exec.LookPath("slice"); err == nil {
-		return p
+	if envBin := strings.TrimSpace(os.Getenv("GOPRESS_SLICE_BIN")); envBin != "" {
+		if st, err := os.Stat(envBin); err == nil && !st.IsDir() {
+			return envBin
+		}
 	}
-	// Check cached @slicevm/cli native platform binary inside npm's _npx cache
 	binName := "slice"
 	if runtime.GOOS == "windows" {
 		binName = "slice.exe"
 	}
+	// 1. Check workspace-local bin/slice(.exe) walking up from CWD (handles tests in subdirectories)
+	if cwd, err := os.Getwd(); err == nil {
+		dir := cwd
+		for i := 0; i < 6; i++ {
+			cand := filepath.Join(dir, "bin", binName)
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				return cand
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	// 2. Check sibling slice(.exe) next to the running gopress binary
+	if exe, err := os.Executable(); err == nil {
+		cand := filepath.Join(filepath.Dir(exe), binName)
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	// 3. Check PATH
+	if p, err := exec.LookPath("slice"); err == nil {
+		return p
+	}
+	// 4. Check cached @slicevm/cli native platform binaries inside npm's _npx cache,
+	// selecting the HIGHEST semver version (never lexicographically-first stale caches!).
 	var searchRoots []string
 	if la := os.Getenv("LOCALAPPDATA"); la != "" {
 		searchRoots = append(searchRoots, filepath.Join(la, "npm-cache", "_npx"))
@@ -481,22 +510,101 @@ func resolveSliceBinary(explicit string) string {
 	if home, err := os.UserHomeDir(); err == nil {
 		searchRoots = append(searchRoots, filepath.Join(home, ".npm", "_npx"))
 	}
+	bestPath := ""
+	var bestVer [3]int
+	bestHasVer := false
 	for _, root := range searchRoots {
-		matches, _ := filepath.Glob(filepath.Join(root, "*", "node_modules", "@slicevm", "cli-*", "bin", binName))
-		for _, m := range matches {
-			if st, err := os.Stat(m); err == nil && !st.IsDir() {
-				return m
-			}
+		patterns := []string{
+			filepath.Join(root, "*", "node_modules", "@slicevm", "cli-*", "bin", binName),
+			filepath.Join(root, "*", "node_modules", "@slicevm", "cli-*", binName),
 		}
-		// Fallback to bin/slice.exe inside @slicevm/cli-*
-		matches2, _ := filepath.Glob(filepath.Join(root, "*", "node_modules", "@slicevm", "cli-*", binName))
-		for _, m := range matches2 {
-			if st, err := os.Stat(m); err == nil && !st.IsDir() {
-				return m
+		for _, pat := range patterns {
+			matches, _ := filepath.Glob(pat)
+			for _, m := range matches {
+				if st, err := os.Stat(m); err != nil || st.IsDir() {
+					continue
+				}
+				ver, ok := readNpxSliceSemver(m)
+				if bestPath == "" || (ok && (!bestHasVer || compareSemver(ver, bestVer) > 0)) {
+					bestPath = m
+					bestVer = ver
+					bestHasVer = ok
+				}
 			}
 		}
 	}
-	return ""
+	return bestPath
+}
+
+func readNpxSliceSemver(binPath string) ([3]int, bool) {
+	// Walk up to node_modules/@slicevm/cli/package.json
+	dir := filepath.Dir(binPath)
+	for i := 0; i < 4; i++ {
+		if filepath.Base(dir) == "@slicevm" {
+			raw, err := os.ReadFile(filepath.Join(dir, "cli", "package.json"))
+			if err != nil {
+				return [3]int{}, false
+			}
+			var pkg struct {
+				Version string `json:"version"`
+			}
+			if json.Unmarshal(raw, &pkg) != nil {
+				return [3]int{}, false
+			}
+			return parseSemver(pkg.Version)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return [3]int{}, false
+}
+
+func parseSemver(s string) ([3]int, bool) {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "v")
+	if dash := strings.IndexByte(s, '-'); dash >= 0 {
+		s = s[:dash]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 {
+		return [3]int{}, false
+	}
+	var out [3]int
+	for i := 0; i < len(parts) && i < 3; i++ {
+		if _, err := fmt.Sscan(parts[i], &out[i]); err != nil {
+			return [3]int{}, false
+		}
+	}
+	return out, true
+}
+
+func compareSemver(a, b [3]int) int {
+	for i := 0; i < 3; i++ {
+		if a[i] != b[i] {
+			if a[i] > b[i] {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
+}
+
+// SliceVersion returns the resolved SliceVM binary path and its `--version` string.
+func SliceVersion(explicit string) (string, string) {
+	resolved := resolveSliceBinary(explicit)
+	if resolved == "" {
+		return "npx @slicevm/cli", "unknown"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, resolved, "--version").CombinedOutput()
+	if err != nil {
+		return resolved, "unknown"
+	}
+	return resolved, strings.TrimSpace(string(out))
 }
 
 func buildSliceCmd(ctx context.Context, sliceBin string, args ...string) *exec.Cmd {

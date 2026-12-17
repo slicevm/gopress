@@ -40,6 +40,8 @@ func EnsureSharedRuntimeCAS(ctx context.Context, repoRoot, bundleDir, sliceBin s
 	if err != nil {
 		return "", "", 0, fmt.Errorf("shared runtime: hash sources: %w", err)
 	}
+	_, sliceVer := gpruntime.SliceVersion(sliceBin)
+	srcHash = srcHash + "|2blob|" + sliceVer
 	if prevHash, err := os.ReadFile(hashFile); err == nil && strings.TrimSpace(string(prevHash)) == srcHash {
 		if st, statErr := os.Stat(casPath); statErr == nil && st.Size() > 0 {
 			sz, sha := fileStatsSHA(casPath)
@@ -57,7 +59,7 @@ func EnsureSharedRuntimeCAS(ctx context.Context, repoRoot, bundleDir, sliceBin s
 	entryTS := filepath.Join(repoRoot, "runtime", "worker", "shared_host.ts")
 	bundled := false
 	if esb := findEsbuild(repoRoot); esb != "" {
-		outFile := filepath.Join(stageDir, "index.ts")
+		rtFile := filepath.Join(stageDir, "runtime.ts")
 		cmd := exec.CommandContext(ctx, esb,
 			entryTS,
 			"--bundle",
@@ -65,12 +67,15 @@ func EnsureSharedRuntimeCAS(ctx context.Context, repoRoot, bundleDir, sliceBin s
 			"--target=es2022",
 			"--platform=neutral",
 			"--main-fields=module,main",
-			"--outfile="+outFile,
+			"--outfile="+rtFile,
 		)
 		if out, bErr := cmd.CombinedOutput(); bErr == nil {
-			bundled = true
+			shim := "import host from \"./runtime.ts\";\nexport default host;\n"
+			if wErr := os.WriteFile(filepath.Join(stageDir, "index.ts"), []byte(shim), 0o644); wErr == nil {
+				bundled = true
+			}
 		} else {
-			_ = os.Remove(outFile)
+			_ = os.Remove(rtFile)
 			_ = out
 		}
 	}

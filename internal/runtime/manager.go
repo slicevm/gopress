@@ -166,6 +166,9 @@ func StartSandboxManager(ctx context.Context, eng *lifecycle.Engine, bundleDir, 
 		adminFilterSkip: make(map[string]bool),
 	}
 
+	if resolved, ver := SliceVersion(sliceBin); ver != "" {
+		log.Printf("[gopress:sandbox] SliceVM %s (%s)", ver, resolved)
+	}
 	rpcLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("sandbox manager: listen host rpc: %w", err)
