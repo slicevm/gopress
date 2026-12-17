@@ -305,12 +305,26 @@ func requestHasVolatileSessionCookie(r *http.Request) bool {
 	}
 	for _, c := range r.Cookies() {
 		name := strings.ToLower(c.Name)
+		// Never let client-side analytics/attribution cookies (e.g. WooCommerce Sourcebuster
+		// `sbjs_session`, GA `_ga*`, Clarity `_clsk`, Meta `_fbp`) disable MemoCache!
+		if strings.HasPrefix(name, "sbjs_") ||
+			strings.HasPrefix(name, "_ga") ||
+			strings.HasPrefix(name, "_gid") ||
+			strings.HasPrefix(name, "_fb") ||
+			strings.HasPrefix(name, "_cl") ||
+			strings.HasPrefix(name, "__utm") {
+			continue
+		}
 		if name == "woocommerce_items_in_cart" ||
+			name == "phpsessid" ||
+			name == "edd_items_in_cart" ||
 			strings.HasPrefix(name, "wp_woocommerce_session_") ||
 			strings.HasPrefix(name, "woocommerce_cart_hash") ||
+			strings.HasPrefix(name, "wp-postpass_") ||
 			strings.HasPrefix(name, "comment_author_") ||
-			strings.Contains(name, "cart") ||
-			strings.Contains(name, "session") {
+			strings.HasPrefix(name, "yith_wcwl_session_") ||
+			strings.HasPrefix(name, "wp_session") ||
+			strings.HasPrefix(name, "wc_cart_") {
 			return true
 		}
 	}

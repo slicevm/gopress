@@ -15,7 +15,7 @@ var (
 	reColDef      = regexp.MustCompile(`(?is)^` + "`?" + `([a-zA-Z0-9_]+)` + "`?" + `\s+(.+)$`)
 	reTableKey    = regexp.MustCompile(`(?is)^(PRIMARY\s+KEY|UNIQUE\s+(?:KEY|INDEX)|FULLTEXT\s+(?:KEY|INDEX)|SPATIAL\s+(?:KEY|INDEX)|KEY|INDEX|CONSTRAINT|FOREIGN\s+KEY)\b`)
 	reSQLiteOpts  = regexp.MustCompile(`(?is)\b(?:UNSIGNED|AUTO_INCREMENT|ON\s+UPDATE\s+CURRENT_TIMESTAMP(?:\(\d*\))?|CHARACTER\s+SET\s+[a-zA-Z0-9_]+|COLLATE\s+[a-zA-Z0-9_]+|COMMENT\s+'(?:[^'\\]|\\.)*')`)
-	reSQLiteInt   = regexp.MustCompile(`(?is)\b(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT)\s*(?:\(\d+\))?`)
+	reSQLiteInt   = regexp.MustCompile(`(?is)\b(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT)(?:\s*\(\d+\))?`)
 	reSQLiteKey   = regexp.MustCompile(`(?is)^(UNIQUE\s+)?(?:KEY|INDEX)\s+` + "`?" + `([a-zA-Z0-9_]+)` + "`?" + `\s*\(([^)]+)\)`)
 )
 

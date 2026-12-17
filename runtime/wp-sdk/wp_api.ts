@@ -174,7 +174,10 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       if (!/^\s*(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b/i.test(sql)) {
         bridge.reqReadCache.clear();
       }
-      if (res === null || res === undefined) return false;
+      if (res === null || res === undefined) {
+        wpdb.last_error = bridge.lastError || "";
+        return false;
+      }
       if (typeof res === "object") {
         wpdb.rows_affected = Number(res.rows_affected) || 0;
         wpdb.num_rows = Array.isArray(res.rows) ? res.rows.length : 0;
@@ -189,7 +192,10 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       const plain = data instanceof PhpArray ? data.toPlain() : (data || {});
       const id = bridge.callHost("wpdb_insert", { table: phpStr(table), data: plain });
       bridge.reqReadCache.clear();
-      if (id === null || id === undefined) return false;
+      if (id === null || id === undefined) {
+        wpdb.last_error = bridge.lastError || "";
+        return false;
+      }
       wpdb.insert_id = Number(id) || 0;
       wpdb.rows_affected = 1;
       return 1;
@@ -198,7 +204,10 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       const plain = data instanceof PhpArray ? data.toPlain() : (data || {});
       const res = bridge.callHost("wpdb_replace", { table: phpStr(table), data: plain });
       bridge.reqReadCache.clear();
-      if (res === null || res === undefined) return false;
+      if (res === null || res === undefined) {
+        wpdb.last_error = bridge.lastError || "";
+        return false;
+      }
       wpdb.rows_affected = Number(res.rows_affected ?? 1) || 1;
       if (res.insert_id) wpdb.insert_id = Number(res.insert_id) || 0;
       return wpdb.rows_affected;
@@ -208,7 +217,10 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       const plainWhere = where instanceof PhpArray ? where.toPlain() : (where || {});
       const aff = bridge.callHost("wpdb_update", { table: phpStr(table), data: plainData, where: plainWhere });
       bridge.reqReadCache.clear();
-      if (aff === null || aff === undefined) return false;
+      if (aff === null || aff === undefined) {
+        wpdb.last_error = bridge.lastError || "";
+        return false;
+      }
       wpdb.rows_affected = Number(aff) || 0;
       return wpdb.rows_affected;
     },
@@ -216,7 +228,10 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       const plainWhere = where instanceof PhpArray ? where.toPlain() : (where || {});
       const aff = bridge.callHost("wpdb_delete", { table: phpStr(table), where: plainWhere });
       bridge.reqReadCache.clear();
-      if (aff === null || aff === undefined) return false;
+      if (aff === null || aff === undefined) {
+        wpdb.last_error = bridge.lastError || "";
+        return false;
+      }
       wpdb.rows_affected = Number(aff) || 0;
       return wpdb.rows_affected;
     },
@@ -246,10 +261,12 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       const c = phpStr(cap).toLowerCase();
       return ["collation", "group_concat", "subqueries", "set_charset", "utf8mb4", "utf8mb4_520", "identifier_placeholders"].includes(c);
     },
-    tables(scope = "all", prefix = true) {
+    // In WordPress Core, $wpdb->tables is BOTH a property array of table names AND a method $wpdb->tables($scope)
+    tables: PhpArray.from(["posts", "comments", "links", "options", "postmeta", "terms", "term_taxonomy", "term_relationships", "termmeta", "commentmeta"]),
+    __m_tables(scope = "all", prefix = true) {
       const pre = phpBool(prefix) ? wpdb.prefix : "";
       const out = new PhpArray();
-      const base = ["posts", "comments", "links", "options", "postmeta", "terms", "term_taxonomy", "term_relationships", "termmeta", "commentmeta"];
+      const base = wpdb.tables instanceof PhpArray ? wpdb.tables.values().map(phpStr) : ["posts", "comments", "links", "options", "postmeta", "terms", "term_taxonomy", "term_relationships", "termmeta", "commentmeta"];
       const globalT = ["users", "usermeta"];
       const list = scope === "global" ? globalT : scope === "blog" ? base : [...globalT, ...base];
       for (const t of list) out.set(t, pre + t);

@@ -236,8 +236,11 @@ export class HostBridge {
     return this.callHost(op, params);
   }
 
+  lastError = "";
+
   /** Synchronous RPC into GoPress Core via SliceVM's native Slice.fetchSync */
   callHost(op: string, params: Record<string, any> = {}): any {
+    this.lastError = "";
     if (this.purityStack.length > 0 && !this.isPureL0Op(op, params)) {
       for (let i = 0; i < this.purityStack.length; i++) {
         this.purityStack[i] |= 1;
@@ -256,9 +259,13 @@ export class HostBridge {
       });
       if (!res || !res._body) return null;
       const parsed = JSON.parse(res._body);
-      if (!parsed.ok) return null;
+      if (!parsed.ok) {
+        this.lastError = parsed.error ? String(parsed.error) : "host rpc error";
+        return null;
+      }
       return parsed.data;
-    } catch {
+    } catch (err: any) {
+      this.lastError = err?.message ? String(err.message) : String(err ?? "host rpc error");
       return null;
     } finally {
       if (jsProfOn) profAdd("rpc:" + op, profNow() - t0);

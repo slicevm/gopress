@@ -279,7 +279,9 @@ var (
 	reSQLiteOnDupKey       = regexp.MustCompile(`(?is)\s+ON\s+DUPLICATE\s+KEY\s+UPDATE\s+.+$`)
 	reSQLiteInsertIntoHead = regexp.MustCompile(`(?i)^\s*INSERT\s+INTO\b`)
 	reSQLiteForUpdate      = regexp.MustCompile(`(?i)\s+FOR\s+UPDATE(?:\s+SKIP\s+LOCKED|\s+NOWAIT)?|\s+LOCK\s+IN\s+SHARE\s+MODE`)
-	reSQLiteUpdateJoin     = regexp.MustCompile(`(?is)^\s*UPDATE\s+(` + "`?" + `[a-zA-Z0-9_]+` + "`?" + `)\s+([a-zA-Z0-9_]+)\s+(?:INNER\s+)?JOIN\s*\(\s*(SELECT\s+([a-zA-Z0-9_` + "`" + `]+)\s+FROM\s+.+)\s*\)\s+([a-zA-Z0-9_]+)\s+ON\s+([a-zA-Z0-9_.` + "`" + `]+)\s*=\s*([a-zA-Z0-9_.` + "`" + `]+)\s+SET\s+(.+)$`)
+	reSQLiteUpdateJoin       = regexp.MustCompile(`(?is)^\s*UPDATE\s+(` + "`?" + `[a-zA-Z0-9_]+` + "`?" + `)\s+(?:AS\s+)?([a-zA-Z0-9_]+)\s+(?:INNER\s+)?JOIN\s*\(\s*(SELECT\s+([a-zA-Z0-9_` + "`" + `]+)\s+FROM\s+.+)\s*\)\s+(?:AS\s+)?([a-zA-Z0-9_]+)\s+ON\s+([a-zA-Z0-9_.` + "`" + `]+)\s*=\s*([a-zA-Z0-9_.` + "`" + `]+)\s+SET\s+(.+?)\s*;?\s*$`)
+	reSQLiteUpdateOrderLimit = regexp.MustCompile(`(?is)^\s*UPDATE\s+(` + "`?" + `[a-zA-Z0-9_]+` + "`?" + `)\s+SET\s+(.+?)\s+(?:WHERE\s+(.+?)\s+)?((?:ORDER\s+BY\s+.+?\s+)?LIMIT\s+\d+(?:\s*,\s*\d+|\s+OFFSET\s+\d+)?)\s*;?\s*$`)
+	reSQLiteDeleteOrderLimit = regexp.MustCompile(`(?is)^\s*DELETE\s+FROM\s+(` + "`?" + `[a-zA-Z0-9_]+` + "`?" + `)\s+(?:WHERE\s+(.+?)\s+)?((?:ORDER\s+BY\s+.+?\s+)?LIMIT\s+\d+(?:\s*,\s*\d+|\s+OFFSET\s+\d+)?)\s*;?\s*$`)
 	reSQLiteShowTablesLike = regexp.MustCompile(`(?is)^\s*SHOW\s+(?:FULL\s+)?TABLES\s+LIKE\s+(.+?)\s*;?\s*$`)
 	reSQLiteAlterAddIndex  = regexp.MustCompile(`(?is)^\s*ALTER\s+TABLE\s+` + "`?" + `([a-zA-Z0-9_]+)` + "`?" + `\s+ADD\s+(?:(UNIQUE)\s+)?(?:INDEX|KEY)\s+(?:` + "`?" + `([a-zA-Z0-9_]+)` + "`?" + `\s*)?\((.+)\)\s*;?\s*$`)
 	reSQLiteIdxPrefixLen   = regexp.MustCompile(`\(\s*\d+\s*\)`)
@@ -343,10 +345,39 @@ func (w *WPDB) normalizeSQLForDriver(query string) string {
 	if strings.HasPrefix(strings.TrimSpace(up), "UPDATE") && strings.Contains(up, " JOIN ") {
 		if m := reSQLiteUpdateJoin.FindStringSubmatch(q); m != nil {
 			table := m[1]
+			alias1 := m[2]
 			subquery := m[3]
 			selCol := m[4]
 			setClause := m[8]
+			if alias1 != "" {
+				setClause = strings.ReplaceAll(setClause, alias1+".", "")
+				setClause = strings.ReplaceAll(setClause, "`"+alias1+"`.", "")
+			}
 			q = fmt.Sprintf("UPDATE %s SET %s WHERE %s IN (%s)", table, setClause, selCol, subquery)
+			up = strings.ToUpper(q)
+		}
+	}
+	// Translate MySQL `UPDATE tbl SET ... [WHERE ...] [ORDER BY ...] LIMIT N` into SQLite rowid subquery
+	// (modernc/sqlite does not enable SQLITE_ENABLE_UPDATE_DELETE_LIMIT).
+	if strings.HasPrefix(strings.TrimSpace(up), "UPDATE") && strings.Contains(up, " LIMIT ") && !strings.Contains(up, " IN (SELECT ") {
+		if m := reSQLiteUpdateOrderLimit.FindStringSubmatch(q); m != nil {
+			table, setClause, whereClause, tail := m[1], m[2], strings.TrimSpace(m[3]), m[4]
+			if whereClause != "" {
+				q = fmt.Sprintf("UPDATE %s SET %s WHERE rowid IN (SELECT rowid FROM %s WHERE %s %s)", table, setClause, table, whereClause, tail)
+			} else {
+				q = fmt.Sprintf("UPDATE %s SET %s WHERE rowid IN (SELECT rowid FROM %s %s)", table, setClause, table, tail)
+			}
+		}
+	}
+	// Translate MySQL `DELETE FROM tbl [WHERE ...] [ORDER BY ...] LIMIT N` into SQLite rowid subquery
+	if strings.HasPrefix(strings.TrimSpace(up), "DELETE") && strings.Contains(up, " LIMIT ") && !strings.Contains(up, " IN (SELECT ") {
+		if m := reSQLiteDeleteOrderLimit.FindStringSubmatch(q); m != nil {
+			table, whereClause, tail := m[1], strings.TrimSpace(m[2]), m[3]
+			if whereClause != "" {
+				q = fmt.Sprintf("DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s WHERE %s %s)", table, table, whereClause, tail)
+			} else {
+				q = fmt.Sprintf("DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s %s)", table, table, tail)
+			}
 		}
 	}
 	return q

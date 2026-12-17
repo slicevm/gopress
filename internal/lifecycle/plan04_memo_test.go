@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -330,5 +331,25 @@ func TestPlan04_AdminNonceSplitEditLockAndSecurityGuards(t *testing.T) {
 	resCookie.Headers = map[string]string{"Set-Cookie": "foo=bar"}
 	if _, okCookie := eng.StoreCachedAdminPage(keyA+":cookie", &resCookie, ps); okCookie {
 		t.Fatal("expected Set-Cookie admin response NOT to be cached")
+	}
+}
+
+func TestMemoCookieAwarenessIgnoresAnalyticsAndBypassesSessions(t *testing.T) {
+	// Client-side analytics/attribution cookies (e.g. WooCommerce sourcebuster sbjs_session, GA4 _ga_session)
+	// MUST NOT disable MemoCache!
+	for _, name := range []string{"sbjs_session", "sbjs_current", "sbjs_migrations", "_ga", "_ga_session_1234", "_fbp", "_clsk", "__utma"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.AddCookie(&http.Cookie{Name: name, Value: "abc"})
+		if requestHasVolatileSessionCookie(req) {
+			t.Errorf("analytics cookie %q must NOT bypass MemoCache", name)
+		}
+	}
+	// Real stateful cart/session/comment/postpass cookies MUST bypass MemoCache!
+	for _, name := range []string{"wp_woocommerce_session_abc123", "woocommerce_items_in_cart", "woocommerce_cart_hash", "comment_author_xyz", "wp-postpass_abc", "PHPSESSID", "edd_items_in_cart"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.AddCookie(&http.Cookie{Name: name, Value: "1"})
+		if !requestHasVolatileSessionCookie(req) {
+			t.Errorf("stateful session/cart cookie %q MUST bypass MemoCache", name)
+		}
 	}
 }

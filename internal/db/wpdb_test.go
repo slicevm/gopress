@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -131,5 +133,45 @@ func TestWPDBSQLiteMySQLNormalization(t *testing.T) {
 	}
 	if _, err := w.Exec(ctx, "ALTER TABLE wp_e_events\n\tADD INDEX `created_at_index` (`created_at`)"); err != nil {
 		t.Fatalf("ALTER TABLE ADD INDEX failed: %v", err)
+	}
+
+	// 6. Action Scheduler table DDL (tinyint unsigned NOT NULL -> INTEGER NOT NULL) + alias-prefixed UPDATE JOIN
+	asDDL := "CREATE TABLE wp_actionscheduler_actions (\n\taction_id bigint(20) unsigned NOT NULL auto_increment,\n\tpriority tinyint unsigned NOT NULL default '10',\n\tclaim_id bigint(20) unsigned NOT NULL default '0',\n\tPRIMARY KEY (action_id)\n) DEFAULT CHARACTER SET utf8mb4;"
+	if msgs, err := w.DBDelta(ctx, []string{asDDL}, true); err != nil {
+		t.Fatalf("ActionScheduler DBDelta failed: %v (%v)", err, msgs)
+	}
+	ddlSQL, _ := w.GetVar(ctx, "SELECT sql FROM sqlite_master WHERE type='table' AND name='wp_actionscheduler_actions'")
+	if strings.Contains(fmt.Sprint(ddlSQL), "INTEGERNOT") {
+		t.Fatalf("tinyint unsigned NOT NULL glued into INTEGERNOT: %v", ddlSQL)
+	}
+	if _, err := w.Exec(ctx, "INSERT INTO wp_actionscheduler_actions (priority, claim_id) VALUES (10, 0)"); err != nil {
+		t.Fatalf("insert action row: %v", err)
+	}
+	asClaim := "UPDATE wp_actionscheduler_actions AS t1 INNER JOIN ( SELECT action_id FROM wp_actionscheduler_actions WHERE claim_id = 0 ORDER BY priority ASC LIMIT 25 FOR UPDATE SKIP LOCKED ) AS t2 ON t1.action_id = t2.action_id SET t1.claim_id = 7;"
+	if _, err := w.Exec(ctx, asClaim); err != nil {
+		t.Fatalf("ActionScheduler alias UPDATE JOIN failed: %v", err)
+	}
+	gotClaim, err := w.GetVar(ctx, "SELECT claim_id FROM wp_actionscheduler_actions WHERE action_id = 1")
+	if err != nil || gotClaim != int64(7) {
+		t.Fatalf("expected claim_id=7, got %v (err=%v)", gotClaim, err)
+	}
+
+	// 7. MySQL UPDATE ... ORDER BY ... LIMIT and DELETE ... ORDER BY ... LIMIT (ActionScheduler_wpPostStore)
+	if _, err := w.Exec(ctx, "INSERT INTO wp_actionscheduler_actions (priority, claim_id) VALUES (5, 0), (1, 0)"); err != nil {
+		t.Fatalf("insert extra action rows: %v", err)
+	}
+	if _, err := w.Exec(ctx, "UPDATE wp_actionscheduler_actions SET claim_id = 42 WHERE claim_id = 0 ORDER BY priority ASC, action_id ASC LIMIT 1"); err != nil {
+		t.Fatalf("UPDATE ORDER BY LIMIT failed: %v", err)
+	}
+	claimedPrio, err := w.GetVar(ctx, "SELECT priority FROM wp_actionscheduler_actions WHERE claim_id = 42")
+	if err != nil || claimedPrio != int64(1) {
+		t.Fatalf("expected lowest-priority row (1) claimed by UPDATE ORDER BY LIMIT, got %v (err=%v)", claimedPrio, err)
+	}
+	if _, err := w.Exec(ctx, "DELETE FROM wp_actionscheduler_actions WHERE claim_id = 42 ORDER BY action_id ASC LIMIT 1"); err != nil {
+		t.Fatalf("DELETE ORDER BY LIMIT failed: %v", err)
+	}
+	rem42, _ := w.GetVar(ctx, "SELECT COUNT(*) FROM wp_actionscheduler_actions WHERE claim_id = 42")
+	if rem42 != int64(0) {
+		t.Fatalf("expected 0 rows after DELETE ORDER BY LIMIT, got %v", rem42)
 	}
 }
