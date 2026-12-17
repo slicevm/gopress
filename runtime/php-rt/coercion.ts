@@ -5,22 +5,24 @@
 import { PhpArray, dirtyTrackerBox, isRef, deref } from "./array.ts";
 
 export function phpBool(v: any): boolean {
-  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
   if (!v) return false;
-  if (v === "0") return false;
+  const t = typeof v;
+  if (t === "string") return v !== "0";
+  if (t !== "object") return true;
+  if (v.__isPhpRef) return phpBool(v.value);
   if (v instanceof PhpArray) return v.length > 0;
   if (Array.isArray(v)) return v.length > 0;
   return true;
 }
 
 export function phpStr(v: any): string {
-  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
   if (typeof v === "string") return v;
   if (v === null || v === undefined || v === false) return "";
   if (v === true) return "1";
   if (typeof v === "number") return String(v);
-  if (v instanceof PhpArray) return "Array";
   if (typeof v === "object") {
+    if (v.__isPhpRef) return phpStr(v.value);
+    if (v instanceof PhpArray) return "Array";
     if (typeof v.__m___toString === "function") return String(v.__m___toString());
     if (typeof v.__toString === "function") return String(v.__toString());
   }
@@ -76,7 +78,8 @@ export function phpKeyExists(k: any, arr: any): boolean {
 }
 
 export function phpInt(v: any): number {
-  v = deref(v);
+  if (typeof v === "number") return Math.trunc(v);
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
   if (typeof v === "number") return Math.trunc(v);
   if (typeof v === "boolean") return v ? 1 : 0;
   if (typeof v === "string") {
@@ -88,7 +91,8 @@ export function phpInt(v: any): number {
 }
 
 export function phpFloat(v: any): number {
-  v = deref(v);
+  if (typeof v === "number") return v;
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
   if (typeof v === "number") return v;
   if (typeof v === "boolean") return v ? 1 : 0;
   if (typeof v === "string") {
@@ -99,7 +103,8 @@ export function phpFloat(v: any): number {
 }
 
 export function phpNum(v: any): number {
-  v = deref(v);
+  if (typeof v === "number") return v;
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
   if (typeof v === "number") return v;
   if (typeof v === "boolean") return v ? 1 : 0;
   if (typeof v === "string") {
@@ -113,7 +118,8 @@ export function phpEq(a: any, b: any): boolean {
   if (a && typeof a === "object" && a.__isPhpRef) a = a.value;
   if (b && typeof b === "object" && b.__isPhpRef) b = b.value;
   if (a === b) return true;
-  if (a instanceof PhpArray && b instanceof PhpArray) {
+  if (typeof a === "string" && typeof b === "string") return false;
+  if (a && b && typeof a === "object" && typeof b === "object" && a instanceof PhpArray && b instanceof PhpArray) {
     if (a.length !== b.length) return false;
     for (const [k, v] of a.rawEntries()) {
       if (!b.hasRaw(k) || !phpEq(v, b.getRaw(k))) return false;
@@ -133,6 +139,7 @@ export function phpStrictEq(a: any, b: any): boolean {
   if (a && typeof a === "object" && a.__isPhpRef) a = a.value;
   if (b && typeof b === "object" && b.__isPhpRef) b = b.value;
   if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
   if (a instanceof PhpArray && b instanceof PhpArray) {
     if (a.length !== b.length) return false;
     if (a.length === 0) return true;
@@ -209,16 +216,16 @@ export function phpGet(target: any, key: any): any {
 }
 
 export function phpSet(target: any, key: any, value: any): any {
-  if (isRef(target)) {
+  if (target && typeof target === "object" && target.__isPhpRef) {
     if (!(target.value instanceof PhpArray) && (target.value === null || target.value === undefined)) {
       target.value = new PhpArray();
     }
     target = target.value;
   }
-  const val = deref(value);
+  const val = value && typeof value === "object" && value.__isPhpRef ? value.value : value;
   // PHP arrays have value (copy-on-write) semantics when assigned into another array slot,
   // while PHP objects keep handle/reference semantics.
-  const stored = val instanceof PhpArray ? val.clone() : val;
+  const stored = val && typeof val === "object" && val instanceof PhpArray ? val.clone() : val;
   if (target instanceof PhpArray) {
     return target.set(key, stored);
   }
@@ -241,9 +248,13 @@ export function phpSet(target: any, key: any, value: any): any {
 }
 
 export function phpArrayIsset(target: any, key: any): boolean {
-  target = deref(target);
+  if (target && typeof target === "object" && target.__isPhpRef) target = target.value;
   if (target === null || target === undefined) return false;
   if (target instanceof PhpArray) {
+    if (target._obj !== null && typeof key === "string") {
+      const v = target._obj[key];
+      return v !== null && v !== undefined;
+    }
     const v = target.get(key);
     return v !== null && v !== undefined;
   }
@@ -297,24 +308,30 @@ function exitMagicGuard(map: WeakMap<object, Set<string>>, obj: object, name: st
 }
 
 export function phpPropGet(obj: any, name: string): any {
-  obj = deref(obj);
-  if (obj === null || obj === undefined) return null;
-  if (typeof obj === "object" && !(obj instanceof PhpArray)) {
-    if (name in obj) return obj[name];
-    const fn = typeof obj.__m___get === "function" ? obj.__m___get : typeof obj.__get === "function" ? obj.__get : null;
-    if (fn && enterMagicGuard(magicGetGuard, obj, name)) {
-      try {
-        return fn.call(obj, name);
-      } finally {
-        exitMagicGuard(magicGetGuard, obj, name);
+  if (obj && typeof obj === "object") {
+    if (obj.__isPhpRef) {
+      obj = obj.value;
+      if (!obj || typeof obj !== "object") return null;
+    }
+    if (!obj.__isPhpArray) {
+      if (name in obj) return obj[name];
+      const fn = typeof obj.__m___get === "function" ? obj.__m___get : typeof obj.__get === "function" ? obj.__get : null;
+      if (fn && enterMagicGuard(magicGetGuard, obj, name)) {
+        try {
+          return fn.call(obj, name);
+        } finally {
+          exitMagicGuard(magicGetGuard, obj, name);
+        }
       }
     }
+    return obj[name];
   }
-  return obj[name];
+  return null;
 }
 
 export function phpVal(v: any): any {
-  v = deref(v);
+  if (!v || typeof v !== "object") return v;
+  if (v.__isPhpRef) v = v.value;
   return v instanceof PhpArray ? v.clone() : v;
 }
 
@@ -328,39 +345,74 @@ export function phpPropEnsureArr(obj: any, name: string): any {
   return cur;
 }
 
-export function phpSetPath(target: any, dims: any[], val: any): any {
-  let cur = deref(target);
-  if (!cur || typeof cur !== "object") return deref(val);
-  for (let i = 0; i < dims.length - 1; i++) {
-    const k = deref(dims[i]);
-    if (cur instanceof PhpArray) {
-      cur.detach();
-      let next = k === null || k === undefined ? null : cur.get(k);
+function ensureChildArr(cur: any, k: any): any {
+  if (cur instanceof PhpArray) {
+    cur.detach();
+    if (cur._obj !== null && typeof k === "string") {
+      let next = cur._obj[k];
       if (next === null || next === undefined || next === false || next === "") {
         next = new PhpArray();
-        if (k === null || k === undefined) cur.push(next);
-        else cur.set(k, next);
+        cur.set(k, next);
       }
-      cur = next;
-    } else if (typeof cur.__m_offsetGet === "function" && typeof cur.__m_offsetSet === "function") {
-      let next = cur.__m_offsetGet(k);
-      if (next === null || next === undefined || next === false || next === "") {
-        next = new PhpArray();
-        cur.__m_offsetSet(k, next);
-      }
-      cur = next;
-    } else {
-      let next = cur[k];
-      if (next === null || next === undefined || next === false || next === "") {
-        next = new PhpArray();
-        if (cur.__gp_tracked) {
-          if (!Object.prototype.hasOwnProperty.call(cur, k)) dirtyTrackerBox.current.newPropObjs.add(cur);
-          dirtyTrackerBox.current.propObjs.add(cur);
-        }
-        cur[k] = next;
-      }
-      cur = next;
+      return next;
     }
+    let next = k === null || k === undefined ? null : cur.get(k);
+    if (next === null || next === undefined || next === false || next === "") {
+      next = new PhpArray();
+      if (k === null || k === undefined) cur.push(next);
+      else cur.set(k, next);
+    }
+    return next;
+  }
+  if (typeof cur.__m_offsetGet === "function" && typeof cur.__m_offsetSet === "function") {
+    let next = cur.__m_offsetGet(k);
+    if (next === null || next === undefined || next === false || next === "") {
+      next = new PhpArray();
+      cur.__m_offsetSet(k, next);
+    }
+    return next;
+  }
+  let next = cur[k];
+  if (next === null || next === undefined || next === false || next === "") {
+    next = new PhpArray();
+    if (cur.__gp_tracked) {
+      if (!Object.prototype.hasOwnProperty.call(cur, k)) dirtyTrackerBox.current.newPropObjs.add(cur);
+      dirtyTrackerBox.current.propObjs.add(cur);
+    }
+    cur[k] = next;
+  }
+  return next;
+}
+
+export function phpSet2(target: any, k1: any, k2: any, val: any): any {
+  let cur = target && typeof target === "object" && target.__isPhpRef ? target.value : target;
+  if (!cur || typeof cur !== "object") return val && typeof val === "object" && val.__isPhpRef ? val.value : val;
+  if (k1 && typeof k1 === "object" && k1.__isPhpRef) k1 = k1.value;
+  cur = ensureChildArr(cur, k1);
+  if (!cur || typeof cur !== "object") return val && typeof val === "object" && val.__isPhpRef ? val.value : val;
+  return phpSet(cur, k2, val);
+}
+
+export function phpSet3(target: any, k1: any, k2: any, k3: any, val: any): any {
+  let cur = target && typeof target === "object" && target.__isPhpRef ? target.value : target;
+  if (!cur || typeof cur !== "object") return val && typeof val === "object" && val.__isPhpRef ? val.value : val;
+  if (k1 && typeof k1 === "object" && k1.__isPhpRef) k1 = k1.value;
+  cur = ensureChildArr(cur, k1);
+  if (!cur || typeof cur !== "object") return val && typeof val === "object" && val.__isPhpRef ? val.value : val;
+  if (k2 && typeof k2 === "object" && k2.__isPhpRef) k2 = k2.value;
+  cur = ensureChildArr(cur, k2);
+  if (!cur || typeof cur !== "object") return val && typeof val === "object" && val.__isPhpRef ? val.value : val;
+  return phpSet(cur, k3, val);
+}
+
+export function phpSetPath(target: any, dims: any[], val: any): any {
+  let cur = target && typeof target === "object" && target.__isPhpRef ? target.value : target;
+  if (!cur || typeof cur !== "object") return val && typeof val === "object" && val.__isPhpRef ? val.value : val;
+  for (let i = 0; i < dims.length - 1; i++) {
+    const rawK = dims[i];
+    const k = rawK && typeof rawK === "object" && rawK.__isPhpRef ? rawK.value : rawK;
+    cur = ensureChildArr(cur, k);
+    if (!cur || typeof cur !== "object") return val && typeof val === "object" && val.__isPhpRef ? val.value : val;
   }
   return phpSet(cur, dims[dims.length - 1], val);
 }

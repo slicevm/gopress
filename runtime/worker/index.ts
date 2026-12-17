@@ -129,6 +129,10 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     didActionCounts: Map<string, number>;
   }
   let bootHeap: HeapSnapshot | null = null;
+  let frontPostInitHeap: HeapSnapshot | null = null;
+  let frontPostInitUserId = -1;
+  let frontPostInitRoutingVer = -1;
+  let frontActiveSnap: "boot" | "post_init" = "boot";
   let bootRestHooks: Array<{ tag: string; rec: any }> = [];
   let cachedBootHooks: Array<{ id: string; tag: string; priority: number; accepted_args: number; source: string }> | null = null;
   let heapDirty = false;
@@ -164,25 +168,28 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     for (const r of roots) enqueue(r);
 
     const skipFuncProps = new Set(["length", "name", "prototype", "arguments", "caller", "__php_props", "__php_meta", "__php_byref", "__gp_tracked", "__gp_io_cache"]);
-    while (queue.length > 0) {
-      const obj = queue.shift();
+    for (let qi = 0; qi < queue.length; qi++) {
+      const obj = queue[qi];
       const isFn = typeof obj === "function";
       const keySet = new Set<string>();
       const propsList: Array<[string, any]> = [];
-      for (const k of Object.getOwnPropertyNames(obj)) {
+      const ownNames = Object.getOwnPropertyNames(obj);
+      for (let ki = 0; ki < ownNames.length; ki++) {
+        const k = ownNames[ki];
         if (k === "__gp_tracked") continue;
         keySet.add(k);
-        if (isFn && skipFuncProps.has(k)) continue;
-        const desc = Object.getOwnPropertyDescriptor(obj, k);
-        if (!desc || !desc.writable || desc.get || desc.set) continue;
-        // Skip static/prototype method functions on classes (immutable at runtime!)
-        if (isFn && typeof desc.value === "function") continue;
         if (isFn) {
+          if (skipFuncProps.has(k)) continue;
+          const desc = Object.getOwnPropertyDescriptor(obj, k);
+          if (!desc || !desc.writable || desc.get || desc.set) continue;
+          if (typeof desc.value === "function") continue;
           snap.staticProps.push([obj, k, desc.value]);
+          enqueue(desc.value);
         } else {
-          propsList.push([k, desc.value]);
+          const v = obj[k];
+          propsList.push([k, v]);
+          enqueue(v);
         }
-        enqueue(desc.value);
       }
       if (!isFn) {
         try {
@@ -723,23 +730,104 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     }
   }
 
+  function canUseFrontPostInit(payload: any): boolean {
+    if (!bootHeap) return false;
+    if (payload.is_admin || payload.is_cron || payload.is_ajax) return false;
+    const method = typeof payload.method === "string" ? payload.method.toUpperCase() : "GET";
+    if (method !== "GET" && method !== "HEAD" && method !== "") return false;
+    const g = payload.get;
+    if (g && typeof g === "object") {
+      if (g["elementor-preview"] || g.preview || g["add-to-cart"] || g["wc-ajax"] || g.remove_item) return false;
+    }
+    const c = payload.cookies;
+    if (c && typeof c === "object") {
+      const cKeys = Object.keys(c);
+      for (let i = 0; i < cKeys.length; i++) {
+        const k = cKeys[i];
+        if (k.includes("session") || k.includes("cart")) return false;
+      }
+    }
+    return true;
+  }
+
   function resetPerRequest(payload: any) {
     setActiveDirtyTracker(frontDirtyTracker);
     ensureBooted(payload);
     const incomingReqId = typeof payload.req_id === "string" ? payload.req_id : "";
     const isSameRequest = incomingReqId !== "" && incomingReqId === lastReqId;
     if (!isSameRequest) {
-      if (heapDirty) {
-        if (bootCheckpoint !== null && typeof Slice !== "undefined" && typeof Slice.restore === "function") {
-          Slice.restore(bootCheckpoint);
+      const reqUserId = Number(payload.user?.id ?? payload.user?.ID ?? 0) || 0;
+      const incomingRoutingVer = typeof payload.routing_ver === "number" ? payload.routing_ver : 0;
+      const eligible = canUseFrontPostInit(payload);
+      const routingChanged = incomingRoutingVer > 0 && incomingRoutingVer !== frontPostInitRoutingVer;
+
+      if (eligible && frontPostInitHeap && !routingChanged && frontPostInitUserId === reqUserId) {
+        if (heapDirty || frontActiveSnap !== "post_init") {
+          restoreBootHeap(frontPostInitHeap, ctx, bridge, frontDirtyTracker, frontActiveSnap !== "post_init");
+          frontActiveSnap = "post_init";
         }
-        if (bootHeap !== null) {
-          restoreBootHeap(bootHeap, ctx, bridge, frontDirtyTracker);
+        lastReqId = incomingReqId;
+        reqFiredActions.clear();
+        localDidActions.clear();
+        reqFiredActions.add("init");
+        reqFiredActions.add("wp_loaded");
+        localDidActions.add("init");
+        localDidActions.add("wp_loaded");
+      } else if (eligible) {
+        if (heapDirty || frontActiveSnap !== "boot") {
+          if (bootCheckpoint !== null && typeof Slice !== "undefined" && typeof Slice.restore === "function") {
+            Slice.restore(bootCheckpoint);
+          }
+          if (bootHeap !== null) {
+            restoreBootHeap(bootHeap, ctx, bridge, frontDirtyTracker, frontActiveSnap !== "boot");
+          }
+          frontActiveSnap = "boot";
         }
+        syncRemoteBridges(payload);
+        bridge.reqId = incomingReqId;
+        state.isAdmin = false;
+        state.user = payload.user ?? null;
+        ctx.setGlobal("_GET", new PhpArray());
+        ctx.setGlobal("_POST", new PhpArray());
+        ctx.setGlobal("_COOKIE", new PhpArray());
+        ctx.setGlobal("_REQUEST", new PhpArray());
+        try { ctx.callFn("do_action", ["init"]); } catch {}
+        try { ctx.callFn("do_action", ["wp_loaded"]); } catch {}
+        ctx.resetOutput();
+        bridge.pendingRedirect = null;
+        bridge.pendingHeaders = {};
+        ctx.responseHeaders.length = 0;
+        ctx.responseStatusCode = 200;
+        const postSnap = snapshotBootHeap(ctx, bridge, frontDirtyTracker);
+        if (bootHeap) {
+          for (const id of bootHeap.callbackIds) postSnap.callbackIds.add(id);
+          for (const id of bootHeap.restRouteIds) postSnap.restRouteIds.add(id);
+        }
+        frontPostInitHeap = postSnap;
+        frontPostInitUserId = reqUserId;
+        frontPostInitRoutingVer = incomingRoutingVer;
+        frontActiveSnap = "post_init";
+        lastReqId = incomingReqId;
+        reqFiredActions.clear();
+        localDidActions.clear();
+        reqFiredActions.add("init");
+        reqFiredActions.add("wp_loaded");
+        localDidActions.add("init");
+        localDidActions.add("wp_loaded");
+      } else {
+        if (heapDirty || frontActiveSnap !== "boot") {
+          if (bootCheckpoint !== null && typeof Slice !== "undefined" && typeof Slice.restore === "function") {
+            Slice.restore(bootCheckpoint);
+          }
+          if (bootHeap !== null) {
+            restoreBootHeap(bootHeap, ctx, bridge, frontDirtyTracker, frontActiveSnap !== "boot");
+          }
+          frontActiveSnap = "boot";
+        }
+        lastReqId = incomingReqId;
+        reqFiredActions.clear();
+        localDidActions.clear();
       }
-      lastReqId = incomingReqId;
-      reqFiredActions.clear();
-      localDidActions.clear();
     }
     heapDirty = true;
     syncRemoteBridges(payload);
@@ -1531,6 +1619,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           case "invoke_hook_batch": {
             resetPerRequest(payload);
             const hookTag = typeof payload.hook === "string" ? payload.hook : "";
+            if (frontActiveSnap === "post_init" && (hookTag === "init" || hookTag === "wp_loaded")) {
+              return jsonResponse({ ok: true, value: payload.value, output: "", ...drainResponseMeta() });
+            }
             ensureFrontHooksReplayed(hookTag, payload);
             if (hookTag) localDidActions.add(hookTag);
             if (hookTag === "shutdown" && reqFiredActions.has("__rest_shutdown_done")) {
@@ -1700,6 +1791,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             const rec = bridge.callbacksById.get(payload.callback_id);
             if (!rec) return jsonResponse({ ok: true, value: payload.value, output: "", ...drainResponseMeta() });
             const hookTag = incomingHook || rec.tag;
+            if (frontActiveSnap === "post_init" && (hookTag === "init" || hookTag === "wp_loaded")) {
+              return jsonResponse({ ok: true, value: payload.value, output: "", ...drainResponseMeta() });
+            }
             ensureFrontHooksReplayed(hookTag, payload);
             if (hookTag) localDidActions.add(hookTag);
             if (hookTag === "shutdown" && reqFiredActions.has("__rest_shutdown_done")) {

@@ -1759,11 +1759,24 @@ class Box {
     public function add($n) {
         $this->val += $n;
         $this->items['k'] = $this->val;
+        $this->items['nested']['a'] = 7;
+        $this->items['deep']['x']['y'] = 9;
         return $this->val;
+    }
+    public static function make($v) {
+        $x = new self();
+        $x->val = $v;
+        return $x;
     }
 }
 $b = new Box();
 $sum = $b->add(5);
+$chained = Box::make(3)->add(4);
+$nestedCall = Box::make(1)->add(Box::make(2)->add(3));
+$loopSum = 0;
+for ($i = 0; $i < 4; $i++) {
+    $loopSum += $i;
+}
 $list = [1, 2, 3];
 $assoc = ['0' => 'zero', '-5' => 'neg', '01' => 'leadzero', 'name' => 'ok'];
 $objA = ['type' => 'text', 'tab' => 'content', 'toString' => 'safe-key'];
@@ -1796,6 +1809,10 @@ echo json_encode([
     'promoted_0' => $promoted[0],
     'promoted_cnt' => count($promoted),
     'inst_box' => ($b instanceof Box),
+    'chained' => $chained,
+    'nested_call' => $nestedCall,
+    'loop_sum' => $loopSum,
+    'deep_val' => $b->items['deep']['x']['y'],
 ]);
 `
 	astFile, err := parser.ParseSource(ctx, "fast.php", phpCode)
@@ -1817,7 +1834,7 @@ echo json_encode([
 	tsCode, _ := EmitFile(*astFile, "fast.php", "./php-rt/context.ts")
 	_ = os.WriteFile(filepath.Join(tmpDir, "fast.ts"), []byte(tsCode), 0o644)
 
-	for _, tok := range []string{"phpList(", "phpObj({ __proto__: null,", "$ctx._f.array_merge(", "phpIsArray(", "phpCount(", "phpKeyExists(", ".rawValues()"} {
+	for _, tok := range []string{"phpList(", "phpObj({ __proto__: null,", "$ctx._f.array_merge(", "phpIsArray(", "phpCount(", "phpKeyExists(", "phpIterVals(", "__cc_0", "phpSet2(", "phpSet3(", "phpMethodFn("} {
 		if !strings.Contains(tsCode, tok) {
 			t.Errorf("expected emitted TS to contain %q", tok)
 		}
@@ -1879,6 +1896,10 @@ console.log(JSON.stringify({
 		`"promoted_0":"promoted-int"`,
 		`"promoted_cnt":4`,
 		`"inst_box":true`,
+		`"chained":7`,
+		`"nested_call":6`,
+		`"loop_sum":6`,
+		`"deep_val":9`,
 		`"tracked_props":true`,
 		`"tracked_new":true`,
 		`"tracked_arrs":true`,

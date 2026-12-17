@@ -122,6 +122,9 @@ func (e *Emitter) emitClass(n astbridge.Node) {
 		methodMetaParts = append(methodMetaParts, fmt.Sprintf("%s:[%d,[%s]]", jsStr(mName), mFlags, strings.Join(pTuples, ",")))
 	}
 
+	if len(clsScope.temps) > 0 {
+		e.line("let %s;", strings.Join(clsScope.temps, ", "))
+	}
 	e.line("class %s%s {", jsCls, extendsClause)
 	e.indent++
 	if len(propNames) > 0 {
@@ -244,8 +247,8 @@ func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName string
 	if isCtor {
 		e.line("\"__m___construct\"(%s) {", paramsSig)
 		e.line("  const __this = this;")
-		e.buf.WriteString(paramSetup)
 		e.buf.WriteString(hoisted.String())
+		e.buf.WriteString(paramSetup)
 		e.buf.WriteString(body)
 		e.line("}")
 		return byRefIdxs
@@ -260,8 +263,8 @@ func (e *Emitter) emitClassMethod(m astbridge.Node, className, parentName string
 	if mScope.isGenerator {
 		e.line("  return new PhpGenerator((function*() {")
 	}
-	e.buf.WriteString(paramSetup)
 	e.buf.WriteString(hoisted.String())
+	e.buf.WriteString(paramSetup)
 	e.buf.WriteString(body)
 	if mScope.isGenerator {
 		e.line("  }).bind(__this));")
@@ -289,17 +292,17 @@ func (e *Emitter) emitTrait(n astbridge.Node) {
 		stmts := asNodeSlice(st["stmts"])
 		mScope.usesFuncArgs = detectUsesFuncArgs(stmts)
 		collectMutatedArrayVars(stmts, mScope)
+		e.pushScope(mScope)
 		paramsSig, paramSetup, _ := e.buildParams(asNodeSlice(st["params"]), mScope, mScope.usesFuncArgs)
 		collectRefVars(stmts, mScope)
-		e.pushScope(mScope)
 		body := e.captureStmts(stmts)
 		e.popScope()
 		var hoisted strings.Builder
 		e.writeHoistedVars(&hoisted, mScope, e.indent+1)
 		e.line("%s(%s) {", safeMethodIdent(mName), paramsSig)
 		e.line("  const __this = this;")
-		e.buf.WriteString(paramSetup)
 		e.buf.WriteString(hoisted.String())
+		e.buf.WriteString(paramSetup)
 		e.buf.WriteString(body)
 		e.line("},")
 	}

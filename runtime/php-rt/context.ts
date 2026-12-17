@@ -4,8 +4,8 @@
  * and virtual-filesystem require_once/include_once over packed .cas modules.
  */
 
-import { PhpArray, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpArrKV, phpClone, phpList, phpMarkByRef, phpObj } from "./array.ts";
-import { phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpKeyExists, phpNum, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSetPath, phpStr, phpStrictEq, phpVal } from "./coercion.ts";
+import { PhpArray, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpArrKV, phpClone, phpIterKV, phpIterVals, phpList, phpMarkByRef, phpObj } from "./array.ts";
+import { phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpKeyExists, phpNum, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSet2, phpSet3, phpSetPath, phpStr, phpStrictEq, phpVal } from "./coercion.ts";
 import { buildPhpStdlib, formatPhpDate, phpUnserialize } from "./stdlib.ts";
 import { installReflectionClasses } from "./reflection.ts";
 
@@ -78,6 +78,12 @@ export function phpMethod(obj: any, name: string, args: any[]): any {
     if (typeof obj.__call === "function") return obj.__call(name, PhpArray.from(args));
   }
   return null;
+}
+
+// Closure-free fallback helper for direct method dispatch:
+// `(obj.__m_foo ?? phpMethodFn(obj, "foo")).call(obj, ...args)` — only invoked on the ~0.1% slow path!
+export function phpMethodFn(obj: any, name: string): (...args: any[]) => any {
+  return (...args: any[]) => phpMethod(obj, name, args);
 }
 
 /**
@@ -1235,6 +1241,10 @@ export class PhpContext {
     return false;
   }
 
+  _fb(name: string): (...args: any[]) => any {
+    return (...args: any[]) => this.callFn(name, args);
+  }
+
   callCallable(cb: any, args: any[] = []): any {
     cb = deref(cb);
     if (typeof cb === "function") return cb(...args);
@@ -1389,20 +1399,20 @@ const LAZY_RT_NAMES = [
   "PhpArray", "PhpContext", "PhpExitSignal", "PhpGenerator", "Ref", "SlotRef", "VarRef",
   "deref", "isRef", "phpAdd", "phpArrKV", "phpArrayIsset", "phpArrayUnset", "phpBool", "phpClassOf",
   "phpClone", "phpConcat", "phpCount", "phpEmpty", "phpEq", "phpFloat", "phpGet", "phpInt",
-  "phpIsArray", "phpIsBool", "phpIsInt", "phpIsNull", "phpIsObject", "phpIsString", "phpIsset", "phpKeyExists",
-  "phpList", "phpMarkByRef", "phpMethod", "phpMethodHasByRef", "phpNum", "phpObj", "phpParentCall",
+  "phpIsArray", "phpIsBool", "phpIsInt", "phpIsNull", "phpIsObject", "phpIsString", "phpIsset", "phpIterKV", "phpIterVals", "phpKeyExists",
+  "phpList", "phpMarkByRef", "phpMethod", "phpMethodFn", "phpMethodHasByRef", "phpNum", "phpObj", "phpParentCall",
   "phpPropEnsureArr", "phpPropGet", "phpPropIsset", "phpPropSet", "phpPropUnset",
-  "phpSet", "phpSetPath", "phpStr", "phpStrictEq", "phpVal",
+  "phpSet", "phpSet2", "phpSet3", "phpSetPath", "phpStr", "phpStrictEq", "phpVal",
 ];
 
 const LAZY_RT_VALS = [
   PhpArray, PhpContext, PhpExitSignal, PhpGenerator, Ref, SlotRef, VarRef,
   deref, isRef, phpAdd, phpArrKV, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf,
   phpClone, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt,
-  phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpKeyExists,
-  phpList, phpMarkByRef, phpMethod, phpMethodHasByRef, phpNum, phpObj, phpParentCall,
+  phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpIterKV, phpIterVals, phpKeyExists,
+  phpList, phpMarkByRef, phpMethod, phpMethodFn, phpMethodHasByRef, phpNum, phpObj, phpParentCall,
   phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset,
-  phpSet, phpSetPath, phpStr, phpStrictEq, phpVal,
+  phpSet, phpSet2, phpSet3, phpSetPath, phpStr, phpStrictEq, phpVal,
 ];
 
 /** Compiles a pre-transpiled pure-JS PHP module body into a cached PhpModuleFn once on demand. */
@@ -1412,5 +1422,5 @@ export function compileLazyModule(jsBody: string): PhpModuleFn {
 }
 
 export * from "./array.ts";
-export { dirtyPropObjs, newPropObjs, phpCount, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpKeyExists, phpStrictEq } from "./coercion.ts";
+export { dirtyPropObjs, newPropObjs, phpCount, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpKeyExists, phpSet2, phpSet3, phpStrictEq } from "./coercion.ts";
 export * from "./stdlib.ts";

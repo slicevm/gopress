@@ -31,7 +31,7 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 	case "Stmt_Expression":
 		expr := asNode(n["expr"])
 		if expr != nil {
-			e.line("%s;", e.emitExpr(expr))
+			e.line("%s;", e.emitVoidExpr(expr))
 		}
 
 	case "Stmt_Return":
@@ -249,9 +249,9 @@ func (e *Emitter) emitJump(kw string, numNode astbridge.Node) {
 }
 
 func (e *Emitter) emitFor(n astbridge.Node) {
-	initParts := e.emitExprList(asNodeSlice(n["init"]))
+	initParts := e.emitVoidExprList(asNodeSlice(n["init"]))
 	condNodes := asNodeSlice(n["cond"])
-	loopParts := e.emitExprList(asNodeSlice(n["loop"]))
+	loopParts := e.emitVoidExprList(asNodeSlice(n["loop"]))
 	bodyStmts := asNodeSlice(n["stmts"])
 	lbl := e.pushLoopLabel(bodyStmts)
 
@@ -272,35 +272,48 @@ func (e *Emitter) emitFor(n astbridge.Node) {
 
 func (e *Emitter) emitForeach(n astbridge.Node) {
 	iterNode := asNode(n["expr"])
-	iterExpr := e.emitExpr(iterNode)
 	keyVar := asNode(n["keyVar"])
 	valVar := asNode(n["valueVar"])
 	byRef := asBool(n["byRef"])
 	bodyStmts := asNodeSlice(n["stmts"])
 
-	tmpRaw := e.nextTmp("raw")
-	tmpIter := e.nextTmp("iter")
-	tmpK := e.nextTmp("k")
-	tmpV := e.nextTmp("v")
+	tmpIter := e.nextTmp("it")
+	tmpIdx := e.nextTmp("i")
 	lbl := e.pushLoopLabel(bodyStmts)
 
-	e.line("const %s = deref(%s);", tmpRaw, iterExpr)
-	e.line("const %s = %s instanceof PhpArray ? %s.clone() : PhpArray.from(%s);", tmpIter, tmpRaw, tmpRaw, tmpRaw)
 	if keyVar == nil && !byRef {
-		e.line("%sfor (const %s of %s.rawValues()) {", lblPrefix(lbl), tmpV, tmpIter)
-	} else {
-		e.line("%sfor (const [%s, %s] of %s.rawEntries()) {", lblPrefix(lbl), tmpK, tmpV, tmpIter)
+		e.line("const %s = phpIterVals(%s);", tmpIter, e.emitDeref(iterNode))
+		e.line("%sfor (let %s = 0; %s < %s.length; %s++) {", lblPrefix(lbl), tmpIdx, tmpIdx, tmpIter, tmpIdx)
+		e.indent++
+		if valVar != nil {
+			e.emitAssignStmtMode(valVar, fmt.Sprintf("%s[%s]", tmpIter, tmpIdx), false, true)
+		}
+		e.emitStmtList(bodyStmts)
+		e.indent--
+		e.line("}")
+		e.popLoopLabel()
+		return
 	}
+
+	var tmpRaw string
+	if byRef {
+		tmpRaw = e.nextTmp("raw")
+		e.line("const %s = %s;", tmpRaw, e.emitDeref(iterNode))
+		e.line("const %s = phpIterKV(%s);", tmpIter, tmpRaw)
+	} else {
+		e.line("const %s = phpIterKV(%s);", tmpIter, e.emitDeref(iterNode))
+	}
+	e.line("%sfor (let %s = 0; %s < %s.length; %s += 2) {", lblPrefix(lbl), tmpIdx, tmpIdx, tmpIter, tmpIdx)
 	e.indent++
 	if keyVar != nil {
-		e.emitAssignStmt(keyVar, tmpK)
+		e.emitAssignStmtMode(keyVar, fmt.Sprintf("%s[%s]", tmpIter, tmpIdx), true, true)
 	}
 	if valVar != nil {
-		e.emitAssignStmt(valVar, tmpV)
+		e.emitAssignStmtMode(valVar, fmt.Sprintf("%s[%s + 1]", tmpIter, tmpIdx), false, true)
 	}
 	e.emitStmtList(bodyStmts)
 	if byRef && valVar != nil {
-		e.line("if (%s instanceof PhpArray) { %s.set(%s, %s); }", tmpRaw, tmpRaw, tmpK, e.emitExpr(valVar))
+		e.line("if (%s instanceof PhpArray) { %s.set(%s[%s], %s); }", tmpRaw, tmpRaw, tmpIter, tmpIdx, e.emitExpr(valVar))
 	}
 	e.indent--
 	e.line("}")
@@ -414,10 +427,9 @@ func (e *Emitter) emitFunction(n astbridge.Node) {
 	stmts := asNodeSlice(n["stmts"])
 	fnScope.usesFuncArgs = detectUsesFuncArgs(stmts)
 	collectMutatedArrayVars(stmts, fnScope)
+	e.pushScope(fnScope)
 	paramsSig, paramSetup, byRefIdxs := e.buildParams(asNodeSlice(n["params"]), fnScope, fnScope.usesFuncArgs)
 	collectRefVars(stmts, fnScope)
-
-	e.pushScope(fnScope)
 	body := e.captureStmts(stmts)
 	e.popScope()
 
@@ -432,8 +444,8 @@ func (e *Emitter) emitFunction(n astbridge.Node) {
 	if fnScope.isGenerator {
 		e.line("  return new PhpGenerator(function*() {")
 	}
-	e.buf.WriteString(paramSetup)
 	e.buf.WriteString(hoisted.String())
+	e.buf.WriteString(paramSetup)
 	e.buf.WriteString(body)
 	if fnScope.isGenerator {
 		e.line("  });")
@@ -535,6 +547,10 @@ func (e *Emitter) emitUnsetVar(v astbridge.Node) {
 }
 
 func (e *Emitter) emitAssignStmt(lhs astbridge.Node, rhsCode string) {
+	e.emitAssignStmtMode(lhs, rhsCode, false, false)
+}
+
+func (e *Emitter) emitAssignStmtMode(lhs astbridge.Node, rhsCode string, fresh, nonRef bool) {
 	if lhs == nil {
 		return
 	}
@@ -547,16 +563,20 @@ func (e *Emitter) emitAssignStmt(lhs astbridge.Node, rhsCode string) {
 				return
 			}
 			if sc.globals[name] || sc.statics[name] || sc.refs[name] {
-				if sc.mutatedArr[name] {
+				if sc.mutatedArr[name] && !fresh {
 					e.line("%s.value = phpVal(%s);", phpVarIdent(name), rhsCode)
+				} else if fresh || nonRef {
+					e.line("%s.value = %s;", phpVarIdent(name), rhsCode)
 				} else {
 					e.line("%s.value = deref(%s);", phpVarIdent(name), rhsCode)
 				}
 				return
 			}
 			sc.locals[name] = true
-			if sc.mutatedArr[name] {
+			if sc.mutatedArr[name] && !fresh {
 				e.line("%s = phpVal(%s);", phpVarIdent(name), rhsCode)
+			} else if fresh || nonRef {
+				e.line("%s = %s;", phpVarIdent(name), rhsCode)
 			} else {
 				e.line("%s = deref(%s);", phpVarIdent(name), rhsCode)
 			}

@@ -18,6 +18,7 @@ type scope struct {
 	statics      map[string]bool
 	refs         map[string]bool
 	mutatedArr   map[string]bool
+	temps        []string
 	loopLabels   []string
 	inClass      string
 	parentCls    string
@@ -260,10 +261,12 @@ type Emitter struct {
 	fileRep       report.FileReport
 	seenCalls     map[string]bool
 	seenUnsup     map[string]bool
-	tmpCounter    int
-	byRefKnown    bool
-	byRefFns      map[string]bool
-	byRefMethods  map[string]bool
+	tmpCounter      int
+	byRefKnown      bool
+	byRefFns        map[string]bool
+	byRefMethods    map[string]bool
+	classCache      map[string]string
+	classCacheOrder []string
 }
 
 // phpBuiltinByRefFns lists every PHP & WordPress core function that accepts any pass-by-reference argument.
@@ -374,7 +377,7 @@ func (e *Emitter) methodMayBeByRef(nameNode any) bool {
 
 // RuntimeImportLine returns the canonical @gopress/php-rt import header used by emitted TS modules and chunks.
 func RuntimeImportLine(rtImport string) string {
-	return fmt.Sprintf("import { PhpArray, PhpContext, PhpExitSignal, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpAdd, phpArrKV, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf, phpClone, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpKeyExists, phpList, phpMarkByRef, phpMethod, phpMethodHasByRef, phpNum, phpObj, phpParentCall, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSetPath, phpStr, phpStrictEq, phpVal } from %s;\n", jsStr(rtImport))
+	return fmt.Sprintf("import { PhpArray, PhpContext, PhpExitSignal, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpAdd, phpArrKV, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf, phpClone, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpIterKV, phpIterVals, phpKeyExists, phpList, phpMarkByRef, phpMethod, phpMethodFn, phpMethodHasByRef, phpNum, phpObj, phpParentCall, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSet2, phpSet3, phpSetPath, phpStr, phpStrictEq, phpVal } from %s;\n", jsStr(rtImport))
 }
 
 // EmitModuleStmt transpiles a single FileAST into a standalone `$ctx.registerModule(...)` statement
@@ -394,6 +397,7 @@ func EmitModuleBodyJS(file astbridge.FileAST, vfsPath string, byRefFns, byRefMet
 		byRefKnown:   byRefFns != nil && byRefMethods != nil,
 		byRefFns:     byRefFns,
 		byRefMethods: byRefMethods,
+		classCache:   make(map[string]string),
 		fileRep: report.FileReport{
 			Path:        vfsPath,
 			ParseErrors: file.Errors,
@@ -415,6 +419,17 @@ func EmitModuleBodyJS(file astbridge.FileAST, vfsPath string, byRefFns, byRefMet
 	topScope := e.popScope()
 
 	var out strings.Builder
+	if len(e.classCacheOrder) > 0 {
+		out.WriteString("    let ")
+		for i, v := range e.classCacheOrder {
+			if i > 0 {
+				out.WriteString(", ")
+			}
+			out.WriteString(v)
+			out.WriteString(" = null")
+		}
+		out.WriteString(";\n")
+	}
 	e.writeHoistedVars(&out, topScope, 2)
 	out.WriteString(bodyBuf)
 
@@ -487,6 +502,27 @@ func (e *Emitter) nextTmp(prefix string) string {
 	return fmt.Sprintf("__%s_%d", prefix, e.tmpCounter)
 }
 
+func (e *Emitter) allocScopeTemp(prefix string) string {
+	name := e.nextTmp(prefix)
+	sc := e.curScope()
+	sc.temps = append(sc.temps, name)
+	return name
+}
+
+func (e *Emitter) cachedClassRef(raw string) (string, string) {
+	if e.classCache == nil {
+		e.classCache = make(map[string]string)
+	}
+	low := strings.ToLower(raw)
+	v, ok := e.classCache[low]
+	if !ok {
+		v = fmt.Sprintf("__cc_%d", len(e.classCacheOrder))
+		e.classCache[low] = v
+		e.classCacheOrder = append(e.classCacheOrder, v)
+	}
+	return v, fmt.Sprintf("(%s || (%s = $ctx.getClass(%s)))", v, v, jsStr(raw))
+}
+
 func (e *Emitter) captureStmts(stmts []astbridge.Node) string {
 	savedBuf := e.buf
 	savedIndent := e.indent
@@ -503,6 +539,9 @@ func (e *Emitter) captureStmts(stmts []astbridge.Node) string {
 
 func (e *Emitter) writeHoistedVars(dst *strings.Builder, s *scope, indentLevel int) {
 	pad := strings.Repeat("  ", indentLevel)
+	if len(s.temps) > 0 {
+		fmt.Fprintf(dst, "%slet %s;\n", pad, strings.Join(s.temps, ", "))
+	}
 	if len(s.globals) > 0 {
 		gNames := make([]string, 0, len(s.globals))
 		for k := range s.globals {
