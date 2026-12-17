@@ -3,14 +3,23 @@ package codegen
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
+	"github.com/gopress/gopress/transpiler/analyze"
 	"github.com/gopress/gopress/transpiler/astbridge"
 	"github.com/gopress/gopress/transpiler/report"
 )
 
-// scope tracks PHP function-level variable declarations, global refs, and current class context.
+// TranspileOptEnabled reports whether Plan 02 static type/escape/devirtualization optimizations are enabled.
+// Controlled by `GOPRESS_TRANSPILE_OPT` (default enabled; set `GOPRESS_TRANSPILE_OPT=0` for A/B diff & benchmarking).
+func TranspileOptEnabled() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("GOPRESS_TRANSPILE_OPT")))
+	return v != "0" && v != "false" && v != "off"
+}
+
+// scope tracks PHP function-level variable declarations, global refs, static types, and current class context.
 type scope struct {
 	locals       map[string]bool
 	params       map[string]bool
@@ -18,6 +27,10 @@ type scope struct {
 	statics      map[string]bool
 	refs         map[string]bool
 	mutatedArr   map[string]bool
+	unsafeVars   map[string]bool
+	nonEscMaps   map[string]bool
+	typeEnv      *analyze.TypeEnv
+	unsafeScope  bool
 	temps        []string
 	loopLabels   []string
 	inClass      string
@@ -26,6 +39,7 @@ type scope struct {
 	inMethod     string
 	isStatic     bool
 	inTrait      bool
+	inClosure    bool
 	isGenerator  bool
 	byRef        bool
 	usesFuncArgs bool
@@ -252,19 +266,21 @@ func hasMultiLevelJump(stmts []astbridge.Node) bool {
 
 // Emitter translates a parsed nikic/PHP-Parser v5 FileAST into clean, SliceVM-compatible TypeScript.
 type Emitter struct {
-	vfsPath       string
-	rtImport      string
-	buf           strings.Builder
-	indent        int
-	scopes        []*scope
-	curNamespace  string
-	fileRep       report.FileReport
-	seenCalls     map[string]bool
-	seenUnsup     map[string]bool
+	vfsPath         string
+	rtImport        string
+	buf             strings.Builder
+	indent          int
+	scopes          []*scope
+	curNamespace    string
+	fileRep         report.FileReport
+	seenCalls       map[string]bool
+	seenUnsup       map[string]bool
 	tmpCounter      int
 	byRefKnown      bool
 	byRefFns        map[string]bool
 	byRefMethods    map[string]bool
+	modIdx          *analyze.ModuleIndex
+	optEnabled      bool
 	classCache      map[string]string
 	classCacheOrder []string
 }
@@ -377,7 +393,7 @@ func (e *Emitter) methodMayBeByRef(nameNode any) bool {
 
 // RuntimeImportLine returns the canonical @gopress/php-rt import header used by emitted TS modules and chunks.
 func RuntimeImportLine(rtImport string) string {
-	return fmt.Sprintf("import { PhpArray, PhpContext, PhpExitSignal, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpAdd, phpArrKV, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf, phpClone, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpIterKV, phpIterVals, phpKeyExists, phpList, phpMarkByRef, phpMethod, phpMethodFn, phpMethodHasByRef, phpNum, phpObj, phpParentCall, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSet2, phpSet3, phpSetPath, phpStr, phpStrictEq, phpVal } from %s;\n", jsStr(rtImport))
+	return fmt.Sprintf("import { PhpArray, PhpContext, PhpExitSignal, PhpGenerator, Ref, SlotRef, VarRef, arrGetStr, arrIssetStr, arrSetStr, arrSetStrFresh, deref, isRef, phpAdd, phpArrKV, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf, phpClone, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpIterKV, phpIterVals, phpKeyExists, phpList, phpMarkByRef, phpMethod, phpMethodFn, phpMethodHasByRef, phpNum, phpObj, phpParentCall, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSet2, phpSet3, phpSetPath, phpSetPropOwn, phpSetPropScalar, phpStr, phpStrictEq, phpVal } from %s;\n", jsStr(rtImport))
 }
 
 // EmitModuleStmt transpiles a single FileAST into a standalone `$ctx.registerModule(...)` statement
@@ -390,6 +406,20 @@ func EmitModuleStmt(file astbridge.FileAST, vfsPath string) (string, report.File
 // EmitModuleBodyJS transpiles a single FileAST into a pure ES2022 JS function body
 // (compatible with both static TS chunks AND on-demand lazy compilation via `new Function`).
 func EmitModuleBodyJS(file astbridge.FileAST, vfsPath string, byRefFns, byRefMethods map[string]bool) (string, report.FileReport) {
+	var modIdx *analyze.ModuleIndex
+	if TranspileOptEnabled() {
+		modIdx = analyze.BuildModuleIndex([]astbridge.FileAST{file})
+	}
+	return EmitModuleBodyJSWithIndex(file, vfsPath, byRefFns, byRefMethods, modIdx)
+}
+
+// EmitModuleBodyJSWithIndex behaves like EmitModuleBodyJS using a prebuilt whole-module ClassInfo
+// graph for cross-file method/property devirtualization and static type/escape inference.
+func EmitModuleBodyJSWithIndex(file astbridge.FileAST, vfsPath string, byRefFns, byRefMethods map[string]bool, modIdx *analyze.ModuleIndex) (string, report.FileReport) {
+	opt := TranspileOptEnabled()
+	if !opt {
+		modIdx = nil
+	}
 	e := &Emitter{
 		vfsPath:      vfsPath,
 		seenCalls:    make(map[string]bool),
@@ -397,6 +427,8 @@ func EmitModuleBodyJS(file astbridge.FileAST, vfsPath string, byRefFns, byRefMet
 		byRefKnown:   byRefFns != nil && byRefMethods != nil,
 		byRefFns:     byRefFns,
 		byRefMethods: byRefMethods,
+		modIdx:       modIdx,
+		optEnabled:   opt,
 		classCache:   make(map[string]string),
 		fileRep: report.FileReport{
 			Path:        vfsPath,

@@ -1170,6 +1170,7 @@ func (m *SandboxManager) RenderAdminPage(ctx context.Context, req lifecycle.Admi
 	for _, inst := range plugins {
 		res, err := callOne(inst)
 		if err != nil {
+			log.Printf("[gopress] RenderAdminPage(%s -> %s) err: %v", req.PageSlug, inst.Manifest.Slug, err)
 			continue
 		}
 		if res.Found || res.Redirect != nil || strings.TrimSpace(res.HTML) != "" {

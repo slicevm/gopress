@@ -5,7 +5,7 @@
  */
 
 import { PhpArray, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpArrKV, phpClone, phpIterKV, phpIterVals, phpList, phpMarkByRef, phpObj } from "./array.ts";
-import { phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpKeyExists, phpNum, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSet2, phpSet3, phpSetPath, phpStr, phpStrictEq, phpVal } from "./coercion.ts";
+import { arrGetStr, arrIssetStr, arrSetStr, arrSetStrFresh, phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpKeyExists, phpNum, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSet2, phpSet3, phpSetPath, phpSetPropOwn, phpSetPropScalar, phpStr, phpStrictEq, phpVal } from "./coercion.ts";
 import { buildPhpStdlib, formatPhpDate, phpUnserialize } from "./stdlib.ts";
 import { installReflectionClasses } from "./reflection.ts";
 
@@ -1429,22 +1429,24 @@ export class PhpContext {
 
 const LAZY_RT_NAMES = [
   "PhpArray", "PhpContext", "PhpExitSignal", "PhpGenerator", "Ref", "SlotRef", "VarRef",
+  "arrGetStr", "arrIssetStr", "arrSetStr", "arrSetStrFresh",
   "deref", "isRef", "phpAdd", "phpArrKV", "phpArrayIsset", "phpArrayUnset", "phpBool", "phpClassOf",
   "phpClone", "phpConcat", "phpCount", "phpEmpty", "phpEq", "phpFloat", "phpGet", "phpInt",
   "phpIsArray", "phpIsBool", "phpIsInt", "phpIsNull", "phpIsObject", "phpIsString", "phpIsset", "phpIterKV", "phpIterVals", "phpKeyExists",
   "phpList", "phpMarkByRef", "phpMethod", "phpMethodFn", "phpMethodHasByRef", "phpNum", "phpObj", "phpParentCall",
   "phpPropEnsureArr", "phpPropGet", "phpPropIsset", "phpPropSet", "phpPropUnset",
-  "phpSet", "phpSet2", "phpSet3", "phpSetPath", "phpStr", "phpStrictEq", "phpVal",
+  "phpSet", "phpSet2", "phpSet3", "phpSetPath", "phpSetPropOwn", "phpSetPropScalar", "phpStr", "phpStrictEq", "phpVal",
 ];
 
 const LAZY_RT_VALS = [
   PhpArray, PhpContext, PhpExitSignal, PhpGenerator, Ref, SlotRef, VarRef,
+  arrGetStr, arrIssetStr, arrSetStr, arrSetStrFresh,
   deref, isRef, phpAdd, phpArrKV, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf,
   phpClone, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt,
   phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpIterKV, phpIterVals, phpKeyExists,
   phpList, phpMarkByRef, phpMethod, phpMethodFn, phpMethodHasByRef, phpNum, phpObj, phpParentCall,
   phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset,
-  phpSet, phpSet2, phpSet3, phpSetPath, phpStr, phpStrictEq, phpVal,
+  phpSet, phpSet2, phpSet3, phpSetPath, phpSetPropOwn, phpSetPropScalar, phpStr, phpStrictEq, phpVal,
 ];
 
 /** Compiles a pre-transpiled pure-JS PHP module body into a cached PhpModuleFn once on demand. */
@@ -1454,5 +1456,5 @@ export function compileLazyModule(jsBody: string): PhpModuleFn {
 }
 
 export * from "./array.ts";
-export { dirtyPropObjs, newPropObjs, phpCount, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpKeyExists, phpSet2, phpSet3, phpStrictEq } from "./coercion.ts";
+export { arrGetStr, arrIssetStr, arrSetStr, arrSetStrFresh, dirtyPropObjs, newPropObjs, phpCount, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpKeyExists, phpSet2, phpSet3, phpSetPropOwn, phpSetPropScalar, phpStrictEq } from "./coercion.ts";
 export * from "./stdlib.ts";

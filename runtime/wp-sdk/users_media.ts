@@ -391,6 +391,64 @@ export function installUsersAndMediaAPI(ctx: PhpContext, bridge: HostBridge, sta
     }
     return origUnlink ? origUnlink(p) : true;
   });
+  const origRename = ctx.functions.get("rename");
+  ctx.defineFn("rename", (oldPath: string, newPath: string) => {
+    const oldRel = uploadRelOf(oldPath);
+    const newRel = uploadRelOf(newPath);
+    if (oldRel && newRel) {
+      const content = ctx.callFn("file_get_contents", [oldPath]);
+      if (content === false) return false;
+      const ok = ctx.callFn("file_put_contents", [newPath, content]);
+      if (ok === false) return false;
+      ctx.callFn("unlink", [oldPath]);
+      return true;
+    }
+    return origRename ? origRename(oldPath, newPath) : false;
+  });
+
+  // WordPress Core WP_Filesystem API (OCap-sandboxed to GoPress's VFS + uploads RPC)
+  class WP_Filesystem_Base {
+    method = "direct";
+    errors: any = null;
+    __m_abspath() { return phpStr(ctx.constants.get("ABSPATH") ?? "/"); }
+    __m_wp_content_dir() { return phpStr(ctx.constants.get("WP_CONTENT_DIR") ?? "/wp-content"); }
+    __m_find_folder(folder: any) { return phpStr(folder); }
+    __m_exists(file: any) { return !!ctx.callFn("file_exists", [phpStr(file)]); }
+    __m_is_file(file: any) { return !!ctx.callFn("is_file", [phpStr(file)]); }
+    __m_is_dir(path: any) {
+      const p = phpStr(path);
+      const norm = ctx.normalizeVfsPath(p).replace(/\/+$/, "");
+      if (norm === "uploads" || norm.startsWith("uploads/")) return true;
+      return !!ctx.callFn("is_dir", [p]);
+    }
+    __m_is_readable(file: any) { return !!ctx.callFn("is_readable", [phpStr(file)]); }
+    __m_is_writable(file: any) { return !!ctx.callFn("is_writable", [phpStr(file)]); }
+    __m_size(file: any) { return ctx.callFn("filesize", [phpStr(file)]); }
+    __m_get_contents(file: any) { return ctx.callFn("file_get_contents", [phpStr(file)]); }
+    __m_put_contents(file: any, contents: any, _mode?: any) {
+      return ctx.callFn("file_put_contents", [phpStr(file), phpStr(contents)]) !== false;
+    }
+    __m_delete(file: any, _recursive?: any, _type?: any) {
+      return !!ctx.callFn("unlink", [phpStr(file)]);
+    }
+    __m_move(source: any, destination: any, _overwrite?: any) {
+      return !!ctx.callFn("rename", [phpStr(source), phpStr(destination)]);
+    }
+    __m_mkdir(path: any) { return !!ctx.callFn("wp_mkdir_p", [phpStr(path)]); }
+    __m_rmdir(_path: any) { return true; }
+    __m_chmod(_file: any) { return true; }
+  }
+  class WP_Filesystem_Direct extends WP_Filesystem_Base {
+    constructor(_arg?: any) { super(); }
+  }
+  ctx.defineClass("WP_Filesystem_Base", WP_Filesystem_Base);
+  ctx.defineClass("WP_Filesystem_Direct", WP_Filesystem_Direct);
+  ctx.defineFn("WP_Filesystem", (_args?: any, _context?: any, _relaxed?: any) => {
+    if (!ctx.globals.get("wp_filesystem")) {
+      ctx.globals.set("wp_filesystem", new WP_Filesystem_Direct());
+    }
+    return true;
+  });
   ctx.defineFn("get_site_icon_url", () => {
     const iconId = phpInt(ctx.callFn("get_option", ["site_icon", 0]));
     if (iconId > 0) {

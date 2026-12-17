@@ -485,3 +485,59 @@ export function phpPropUnset(obj: any, name: string): void {
   }
   delete obj[name];
 }
+
+// --- Plan 02: Specialized Type-Aware Fast Helpers (zero closures, zero magic/type overhead) ---
+
+/** Direct write to a statically declared, non-magic own property (preserves CoW clone & __gp_tracked). */
+export function phpSetPropOwn(obj: any, name: string, val: any): any {
+  if (val && typeof val === "object") {
+    if (val.__isPhpRef) val = val.value;
+    if (val instanceof PhpArray) val = val.clone();
+  }
+  if (obj.__gp_tracked) {
+    dirtyTrackerBox.current.propObjs.add(obj);
+  }
+  obj[name] = val;
+  return val;
+}
+
+/** Direct write to a statically declared, non-magic own property when RHS is provably non-PhpArray & non-Ref. */
+export function phpSetPropScalar(obj: any, name: string, val: any): any {
+  if (obj.__gp_tracked) {
+    dirtyTrackerBox.current.propObjs.add(obj);
+  }
+  obj[name] = val;
+  return val;
+}
+
+/** Direct string-key lookup on a statically guaranteed PhpArray instance. */
+export function arrGetStr(arr: PhpArray, key: string): any {
+  if (arr._obj !== null) {
+    const v = arr._obj[key];
+    return v === undefined ? null : v;
+  }
+  const v = arr.get(key);
+  return v === undefined ? null : v;
+}
+
+/** Direct string-key isset() check on a statically guaranteed PhpArray instance. */
+export function arrIssetStr(arr: PhpArray, key: string): boolean {
+  const v = arr._obj !== null ? arr._obj[key] : arr.get(key);
+  return v !== null && v !== undefined;
+}
+
+/** Direct string-key write on a statically guaranteed PhpArray instance (with CoW clone for PhpArray RHS). */
+export function arrSetStr(arr: PhpArray, key: string, val: any): any {
+  if (val && typeof val === "object") {
+    if (val.__isPhpRef) val = val.value;
+    if (val instanceof PhpArray) val = val.clone();
+  }
+  arr.set(key, val);
+  return val;
+}
+
+/** Direct string-key write on a statically guaranteed PhpArray instance when RHS is provably fresh/scalar. */
+export function arrSetStrFresh(arr: PhpArray, key: string, val: any): any {
+  arr.set(key, val);
+  return val;
+}

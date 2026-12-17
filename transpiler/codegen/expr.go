@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/gopress/gopress/transpiler/analyze"
 	"github.com/gopress/gopress/transpiler/astbridge"
 )
 
@@ -23,11 +24,17 @@ func (e *Emitter) emitExprList(nodes []astbridge.Node) []string {
 func (e *Emitter) emitVoidExpr(n astbridge.Node) string {
 	if n != nil {
 		switch n.Type() {
-		case "Expr_PostInc":
+		case "Expr_PostInc", "Expr_PreInc":
 			v := asNode(n["var"])
+			if e.isTypedNumericLocalVar(v) {
+				return "++" + phpVarIdent(asString(v["name"]))
+			}
 			return e.emitAssignExprNode(v, syntheticNumNode, fmt.Sprintf("(phpNum(%s) + 1)", e.emitExpr(v)))
-		case "Expr_PostDec":
+		case "Expr_PostDec", "Expr_PreDec":
 			v := asNode(n["var"])
+			if e.isTypedNumericLocalVar(v) {
+				return "--" + phpVarIdent(asString(v["name"]))
+			}
 			return e.emitAssignExprNode(v, syntheticNumNode, fmt.Sprintf("(phpNum(%s) - 1)", e.emitExpr(v)))
 		}
 	}
@@ -247,16 +254,30 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		return fmt.Sprintf("new PhpArray([%s])", strings.Join(pairs, ", "))
 
 	case "Expr_ArrayDimFetch":
-		target := e.emitExpr(asNode(n["var"]))
-		if d := asNode(n["dim"]); d != nil {
-			return fmt.Sprintf("phpGet(%s, %s)", target, e.emitExpr(d))
+		varNode := asNode(n["var"])
+		d := asNode(n["dim"])
+		if d != nil {
+			if nm := e.nonEscMapVarName(varNode); nm != "" {
+				return fmt.Sprintf("(%s[%s] ?? null)", phpVarIdent(nm), e.emitExpr(d))
+			}
+			if e.optEnabled && e.isSimpleReceiver(varNode) && e.inferType(varNode).Kind == analyze.TyPhpArray && e.isStaticOrTypedString(d) {
+				return fmt.Sprintf("arrGetStr(%s, %s)", e.emitExpr(varNode), e.emitExpr(d))
+			}
+			return fmt.Sprintf("phpGet(%s, %s)", e.emitExpr(varNode), e.emitExpr(d))
 		}
-		return target
+		return e.emitExpr(varNode)
 
 	// --- Assignments ---
 	case "Expr_Assign":
+		lhsNode := asNode(n["var"])
 		rhsNode := asNode(n["expr"])
-		return e.emitAssignExprNode(asNode(n["var"]), rhsNode, e.emitExpr(rhsNode))
+		if nm := e.nonEscMapVarName(lhsNode); nm != "" && rhsNode != nil && rhsNode.Type() == "Expr_Array" {
+			if lit, ok := e.emitPlainObjLiteral(rhsNode, true); ok {
+				e.curScope().locals[nm] = true
+				return fmt.Sprintf("(%s = %s)", phpVarIdent(nm), lit)
+			}
+		}
+		return e.emitAssignExprNode(lhsNode, rhsNode, e.emitExpr(rhsNode))
 	case "Expr_AssignRef":
 		lhs := asNode(n["var"])
 		refRHS := e.emitRefExpr(asNode(n["expr"]))
@@ -300,7 +321,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		return fmt.Sprintf("(%s + %s)", e.emitStr(ln), e.emitStr(rn))
 	case "Expr_BinaryOp_Plus":
 		ln, rn := asNode(n["left"]), asNode(n["right"])
-		if isDefinitelyNumeric(ln) || isDefinitelyNumeric(rn) {
+		if isDefinitelyNumeric(ln) || isDefinitelyNumeric(rn) || e.inferType(ln).Kind.IsNumeric() || e.inferType(rn).Kind.IsNumeric() {
 			return fmt.Sprintf("(%s + %s)", e.emitNum(ln), e.emitNum(rn))
 		}
 		return fmt.Sprintf("phpAdd(%s, %s)", e.emitExpr(ln), e.emitExpr(rn))
@@ -320,13 +341,13 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		return fmt.Sprintf("!phpEq(%s, %s)", e.emitExpr(asNode(n["left"])), e.emitExpr(asNode(n["right"])))
 	case "Expr_BinaryOp_Identical":
 		ln, rn := asNode(n["left"]), asNode(n["right"])
-		if isDefinitelyNonArray(ln) || isDefinitelyNonArray(rn) {
+		if isDefinitelyNonArray(ln) || isDefinitelyNonArray(rn) || e.isTypedNonArray(ln) || e.isTypedNonArray(rn) {
 			return fmt.Sprintf("(%s === %s)", e.emitDeref(ln), e.emitDeref(rn))
 		}
 		return fmt.Sprintf("phpStrictEq(%s, %s)", e.emitExpr(ln), e.emitExpr(rn))
 	case "Expr_BinaryOp_NotIdentical":
 		ln, rn := asNode(n["left"]), asNode(n["right"])
-		if isDefinitelyNonArray(ln) || isDefinitelyNonArray(rn) {
+		if isDefinitelyNonArray(ln) || isDefinitelyNonArray(rn) || e.isTypedNonArray(ln) || e.isTypedNonArray(rn) {
 			return fmt.Sprintf("(%s !== %s)", e.emitDeref(ln), e.emitDeref(rn))
 		}
 		return fmt.Sprintf("!phpStrictEq(%s, %s)", e.emitExpr(ln), e.emitExpr(rn))
@@ -364,7 +385,11 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 	case "Expr_BooleanNot":
 		inner := asNode(n["expr"])
 		if inner != nil && inner.Type() == "Expr_Empty" {
-			return e.emitBoolCond(asNode(inner["expr"]))
+			target := asNode(inner["expr"])
+			if nm := e.nonEscMapVarName(target); nm != "" {
+				return fmt.Sprintf("(Object.keys(%s).length > 0)", phpVarIdent(nm))
+			}
+			return e.emitBoolCond(target)
 		}
 		return fmt.Sprintf("!(%s)", e.emitBoolCond(inner))
 	case "Expr_UnaryMinus":
@@ -377,16 +402,28 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		return fmt.Sprintf("(() => { try { return %s; } catch { return null; } })()", e.emitExpr(asNode(n["expr"])))
 	case "Expr_PreInc":
 		v := asNode(n["var"])
+		if e.isTypedNumericLocalVar(v) {
+			return fmt.Sprintf("(++%s)", phpVarIdent(asString(v["name"])))
+		}
 		return e.emitAssignExprNode(v, syntheticNumNode, fmt.Sprintf("(phpNum(%s) + 1)", e.emitExpr(v)))
 	case "Expr_PostInc":
 		v := asNode(n["var"])
+		if e.isTypedNumericLocalVar(v) {
+			return fmt.Sprintf("(%s++)", phpVarIdent(asString(v["name"])))
+		}
 		cur := e.emitExpr(v)
 		return fmt.Sprintf("((__o) => { %s; return __o; })(%s)", e.emitAssignExprNode(v, syntheticNumNode, "phpNum(__o) + 1"), cur)
 	case "Expr_PreDec":
 		v := asNode(n["var"])
+		if e.isTypedNumericLocalVar(v) {
+			return fmt.Sprintf("(--%s)", phpVarIdent(asString(v["name"])))
+		}
 		return e.emitAssignExprNode(v, syntheticNumNode, fmt.Sprintf("(phpNum(%s) - 1)", e.emitExpr(v)))
 	case "Expr_PostDec":
 		v := asNode(n["var"])
+		if e.isTypedNumericLocalVar(v) {
+			return fmt.Sprintf("(%s--)", phpVarIdent(asString(v["name"])))
+		}
 		cur := e.emitExpr(v)
 		return fmt.Sprintf("((__o) => { %s; return __o; })(%s)", e.emitAssignExprNode(v, syntheticNumNode, "phpNum(__o) - 1"), cur)
 	case "Expr_Cast_Int":
@@ -576,15 +613,30 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 					}
 				case "count", "sizeof":
 					if len(argNodes) == 1 {
-						return fmt.Sprintf("phpCount(%s)", e.emitExpr(asNode(argNodes[0]["value"])))
+						a0 := asNode(argNodes[0]["value"])
+						if nm := e.nonEscMapVarName(a0); nm != "" {
+							return fmt.Sprintf("Object.keys(%s).length", phpVarIdent(nm))
+						}
+						return fmt.Sprintf("phpCount(%s)", e.emitExpr(a0))
 					}
 				case "strlen":
 					if len(argNodes) == 1 {
-						return fmt.Sprintf("phpStr(%s).length", e.emitExpr(asNode(argNodes[0]["value"])))
+						return fmt.Sprintf("%s.length", e.emitStr(asNode(argNodes[0]["value"])))
 					}
 				case "array_key_exists", "key_exists":
 					if len(argNodes) == 2 {
-						return fmt.Sprintf("phpKeyExists(%s, %s)", e.emitExpr(asNode(argNodes[0]["value"])), e.emitExpr(asNode(argNodes[1]["value"])))
+						kNode := asNode(argNodes[0]["value"])
+						arrNode := asNode(argNodes[1]["value"])
+						if nm := e.nonEscMapVarName(arrNode); nm != "" {
+							return fmt.Sprintf("(%s in %s)", e.emitExpr(kNode), phpVarIdent(nm))
+						}
+						return fmt.Sprintf("phpKeyExists(%s, %s)", e.emitExpr(kNode), e.emitExpr(arrNode))
+					}
+				case "array_merge":
+					if e.optEnabled && len(argNodes) == 2 {
+						if plainLit, ok := e.emitPlainObjLiteral(asNode(argNodes[1]["value"]), false); ok {
+							return fmt.Sprintf("$ctx._f.array_merge_obj(%s, %s)", e.emitExpr(asNode(argNodes[0]["value"])), plainLit)
+						}
 					}
 				case "intval":
 					if len(argNodes) == 1 {
@@ -677,6 +729,16 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		// Direct native JS dispatch fast-path for ALL static identifier method calls (both simple and chained receivers):
 		// avoids [args] array alloc, `"__m_"+name` concat, and phpMethod() dispatch overhead.
 		if rawIdent := staticIdentifierName(n["name"]); rawIdent != "" {
+			// Plan 02 Pass 1: Whole-module devirtualization for statically verified `$this->method()` calls
+			// inside concrete non-static, non-closure, non-trait class methods.
+			if e.optEnabled && e.modIdx != nil && !e.methodMayBeByRef(n["name"]) && n.Type() == "Expr_MethodCall" {
+				sc := e.curScope()
+				if obj == "__this" && !sc.inTrait && !sc.inClosure && !sc.isStatic && sc.inClass != "" {
+					if mi, ok := e.modIdx.ResolveInstanceMethod(sc.inClass, rawIdent); ok {
+						return fmt.Sprintf("__this.__m_%s(%s)", mi.ExactName, argList)
+					}
+				}
+			}
 			if e.isSimpleReceiver(varNode) {
 				return e.emitDirectMethodDispatch("", obj, rawIdent, mName, argList, obj != "__this" && obj != "this")
 			}
@@ -708,6 +770,16 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		args := e.emitArgs(argNodes)
 		argList := strings.Join(args, ", ")
 		if rawIdent := staticIdentifierName(n["name"]); rawIdent != "" {
+			// Plan 02 Pass 1: Devirtualize statically verified local `self::method()` static calls
+			if e.optEnabled && e.modIdx != nil && !e.methodMayBeByRef(n["name"]) && isLocal && clsNode != nil && strings.HasPrefix(clsNode.Type(), "Name") {
+				rawCls := strings.TrimLeft(extractName(clsNode), `\`)
+				sc := e.curScope()
+				if strings.EqualFold(rawCls, "self") && !sc.inTrait && sc.inClass != "" {
+					if mi, ok := e.modIdx.ResolveStaticMethod(sc.inClass, rawIdent); ok {
+						return fmt.Sprintf("%s.__m_%s(%s)", clsExpr, mi.ExactName, argList)
+					}
+				}
+			}
 			if isLocal {
 				return e.emitDirectMethodDispatch("", clsExpr, rawIdent, mName, argList, false)
 			}
@@ -728,6 +800,12 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 		obj := e.emitExpr(varNode)
 		prop := e.emitPropName(n["name"])
 		if rawIdent := staticIdentifierName(n["name"]); rawIdent != "" && (obj == "__this" || obj == "this") {
+			sc := e.curScope()
+			if e.optEnabled && e.modIdx != nil && !sc.inTrait && !sc.inClosure && !sc.isStatic && sc.inClass != "" && obj == "__this" {
+				if _, ok := e.modIdx.CanDirectReadProp(sc.inClass, rawIdent); ok {
+					return "__this." + rawIdent
+				}
+			}
 			return fmt.Sprintf("(%s in %s ? %s.%s : phpPropGet(%s, %s))", prop, obj, obj, rawIdent, obj, prop)
 		}
 		return fmt.Sprintf("phpPropGet(%s, %s)", obj, prop)
@@ -807,11 +885,28 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 	case "Expr_Isset":
 		vars := asNodeSlice(n["vars"])
 		parts := make([]string, 0, len(vars))
+		sc := e.curScope()
 		for _, v := range vars {
 			if v != nil && v.Type() == "Expr_PropertyFetch" {
-				parts = append(parts, fmt.Sprintf("phpPropIsset(%s, %s)", e.emitExpr(asNode(v["var"])), e.emitPropName(v["name"])))
+				objExpr := e.emitExpr(asNode(v["var"]))
+				if rawIdent := staticIdentifierName(v["name"]); rawIdent != "" && objExpr == "__this" &&
+					e.optEnabled && e.modIdx != nil && !sc.inTrait && !sc.inClosure && !sc.isStatic && sc.inClass != "" {
+					if _, ok := e.modIdx.CanDirectReadProp(sc.inClass, rawIdent); ok {
+						parts = append(parts, fmt.Sprintf("(__this.%s != null)", rawIdent))
+						continue
+					}
+				}
+				parts = append(parts, fmt.Sprintf("phpPropIsset(%s, %s)", objExpr, e.emitPropName(v["name"])))
 			} else if v != nil && v.Type() == "Expr_ArrayDimFetch" && asNode(v["dim"]) != nil {
-				parts = append(parts, fmt.Sprintf("phpArrayIsset(%s, %s)", e.emitExpr(asNode(v["var"])), e.emitExpr(asNode(v["dim"]))))
+				arrNode := asNode(v["var"])
+				dimNode := asNode(v["dim"])
+				if nm := e.nonEscMapVarName(arrNode); nm != "" {
+					parts = append(parts, fmt.Sprintf("(%s[%s] != null)", phpVarIdent(nm), e.emitExpr(dimNode)))
+				} else if e.optEnabled && e.isSimpleReceiver(arrNode) && e.inferType(arrNode).Kind == analyze.TyPhpArray && e.isStaticOrTypedString(dimNode) {
+					parts = append(parts, fmt.Sprintf("arrIssetStr(%s, %s)", e.emitExpr(arrNode), e.emitExpr(dimNode)))
+				} else {
+					parts = append(parts, fmt.Sprintf("phpArrayIsset(%s, %s)", e.emitExpr(arrNode), e.emitExpr(dimNode)))
+				}
 			} else {
 				parts = append(parts, fmt.Sprintf("phpIsset(%s)", e.emitExpr(v)))
 			}
@@ -823,8 +918,18 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 
 	case "Expr_Empty":
 		target := asNode(n["expr"])
+		if nm := e.nonEscMapVarName(target); nm != "" {
+			return fmt.Sprintf("(Object.keys(%s).length === 0)", phpVarIdent(nm))
+		}
 		if target != nil && target.Type() == "Expr_PropertyFetch" {
 			obj := e.emitExpr(asNode(target["var"]))
+			sc := e.curScope()
+			if rawIdent := staticIdentifierName(target["name"]); rawIdent != "" && obj == "__this" &&
+				e.optEnabled && e.modIdx != nil && !sc.inTrait && !sc.inClosure && !sc.isStatic && sc.inClass != "" {
+				if _, ok := e.modIdx.CanDirectReadProp(sc.inClass, rawIdent); ok {
+					return fmt.Sprintf("phpEmpty(__this.%s)", rawIdent)
+				}
+			}
 			prop := e.emitPropName(target["name"])
 			return fmt.Sprintf("((__eo) => !phpPropIsset(__eo, %s) || phpEmpty(phpPropGet(__eo, %s)))(%s)", prop, prop, obj)
 		}
@@ -896,7 +1001,8 @@ func (e *Emitter) emitAssignExprNode(lhs, rhsNode astbridge.Node, rhsCode string
 				return fmt.Sprintf("($ctx.setGlobal(%s, %s), $ctx.getGlobal(%s))", jsStr(name), rhsCode, jsStr(name))
 			}
 			sc := e.curScope()
-			fresh := e.isFreshOwnedValue(rhsNode)
+			rhsType := e.inferType(rhsNode)
+			fresh := e.isFreshOwnedValue(rhsNode) || rhsType.Kind.IsNumeric() || rhsType.Kind == analyze.TyString || rhsType.Kind == analyze.TyBool
 			nonRef := fresh || e.isDefinitelyNonRef(rhsNode)
 			if sc.globals[name] || sc.statics[name] || sc.refs[name] {
 				if sc.mutatedArr[name] && !fresh {
@@ -908,6 +1014,9 @@ func (e *Emitter) emitAssignExprNode(lhs, rhsNode astbridge.Node, rhsCode string
 				return fmt.Sprintf("(%s.value = deref(%s))", phpVarIdent(name), rhsCode)
 			}
 			sc.locals[name] = true
+			if e.optEnabled && sc.typeEnv != nil && !sc.unsafeScope && !sc.unsafeVars[name] {
+				sc.typeEnv.Set(name, rhsType)
+			}
 			if sc.mutatedArr[name] && !fresh {
 				return fmt.Sprintf("(%s = phpVal(%s))", phpVarIdent(name), rhsCode)
 			}
@@ -924,10 +1033,22 @@ func (e *Emitter) emitAssignExprNode(lhs, rhsNode astbridge.Node, rhsCode string
 		}
 		return fmt.Sprintf("($ctx.setGlobal(phpStr(%s), %s), $ctx.getGlobal(phpStr(%s)))", nameExpr, rhsCode, nameExpr)
 	case "Expr_ArrayDimFetch":
-		return e.emitArrayDimAssign(lhs, rhsCode)
+		return e.emitArrayDimAssignNode(lhs, rhsNode, rhsCode)
 	case "Expr_PropertyFetch":
 		obj := e.emitExpr(asNode(lhs["var"]))
 		prop := e.emitPropName(lhs["name"])
+		sc := e.curScope()
+		if rawIdent := staticIdentifierName(lhs["name"]); rawIdent != "" && obj == "__this" &&
+			e.optEnabled && e.modIdx != nil && !sc.inTrait && !sc.inClosure && !sc.isStatic && sc.inClass != "" {
+			if _, ok := e.modIdx.CanDirectWriteProp(sc.inClass, rawIdent); ok {
+				rhsT := e.inferType(rhsNode)
+				if rhsT.Kind.IsNumeric() || rhsT.Kind == analyze.TyString || rhsT.Kind == analyze.TyBool ||
+					(isDefinitelyNonArray(rhsNode) && e.isDefinitelyNonRef(rhsNode)) {
+					return fmt.Sprintf("phpSetPropScalar(__this, %s, %s)", prop, rhsCode)
+				}
+				return fmt.Sprintf("phpSetPropOwn(__this, %s, %s)", prop, rhsCode)
+			}
+		}
 		return fmt.Sprintf("phpPropSet(%s, %s, %s)", obj, prop, rhsCode)
 	case "Expr_StaticPropertyFetch":
 		cls := e.emitClassRef(asNode(lhs["class"]))
@@ -957,22 +1078,43 @@ func (e *Emitter) emitAssignExprNode(lhs, rhsNode astbridge.Node, rhsCode string
 // emitArrayDimAssign handles PHP array indexing assignments with full nested autovivification:
 // e.g. $this->changes['billing']['email'] = 'a@b.c', $a['x']['y'][] = 1, $nullVar['k'] = 'v'.
 func (e *Emitter) emitArrayDimAssign(lhs astbridge.Node, rhsCode string) string {
+	return e.emitArrayDimAssignNode(lhs, nil, rhsCode)
+}
+
+func (e *Emitter) emitArrayDimAssignNode(lhs, rhsNode astbridge.Node, rhsCode string) string {
 	var revDims []string
+	var revDimNodes []astbridge.Node
 	cur := lhs
 	for cur != nil && cur.Type() == "Expr_ArrayDimFetch" {
 		dim := "null"
-		if d := asNode(cur["dim"]); d != nil {
+		d := asNode(cur["dim"])
+		if d != nil {
 			dim = e.emitExpr(d)
 		}
 		revDims = append(revDims, dim)
+		revDimNodes = append(revDimNodes, d)
 		cur = asNode(cur["var"])
 	}
 	dims := make([]string, len(revDims))
+	dimNodes := make([]astbridge.Node, len(revDimNodes))
 	for i := range revDims {
 		dims[i] = revDims[len(revDims)-1-i]
+		dimNodes[i] = revDimNodes[len(revDimNodes)-1-i]
+	}
+
+	// Plan 02 Pass 3: Non-escaping local lookup map 1-D write
+	if len(dims) == 1 && dimNodes[0] != nil {
+		if nm := e.nonEscMapVarName(cur); nm != "" {
+			valCode := rhsCode
+			if rhsNode != nil && !e.isDefinitelyNonRef(rhsNode) {
+				valCode = fmt.Sprintf("deref(%s)", rhsCode)
+			}
+			return fmt.Sprintf("(%s[%s] = %s)", phpVarIdent(nm), dims[0], valCode)
+		}
 	}
 
 	var baseExpr string
+	isGuaranteedArr := false
 	if cur != nil && cur.Type() == "Expr_Variable" {
 		if name, ok := cur["name"].(string); ok && name != "" && name != "this" && !isSuperglobal(name) {
 			sc := e.curScope()
@@ -983,7 +1125,18 @@ func (e *Emitter) emitArrayDimAssign(lhs astbridge.Node, rhsCode string) string 
 				if !sc.params[name] {
 					sc.locals[name] = true
 				}
-				baseExpr = fmt.Sprintf("((%s === null || %s === undefined || %s === false || %s === \"\") ? (%s = new PhpArray()) : %s)", ident, ident, ident, ident, ident, ident)
+				if e.optEnabled && e.inferType(cur).Kind == analyze.TyPhpArray {
+					baseExpr = ident
+					isGuaranteedArr = true
+				} else {
+					baseExpr = fmt.Sprintf("((%s === null || %s === undefined || %s === false || %s === \"\") ? (%s = new PhpArray()) : %s)", ident, ident, ident, ident, ident, ident)
+				}
+				if e.optEnabled && sc.typeEnv != nil && !sc.unsafeScope && !sc.unsafeVars[name] {
+					// After autovivification, variable is guaranteed PhpArray
+					if sc.typeEnv.Get(name).Kind != analyze.TyPhpArray {
+						sc.typeEnv.Set(name, analyze.TypeInfo{Kind: analyze.TyPhpArray})
+					}
+				}
 			}
 		}
 	} else if cur != nil && cur.Type() == "Expr_PropertyFetch" {
@@ -1001,6 +1154,13 @@ func (e *Emitter) emitArrayDimAssign(lhs astbridge.Node, rhsCode string) string 
 
 	switch len(dims) {
 	case 1:
+		if isGuaranteedArr && dimNodes[0] != nil && e.isStaticOrTypedString(dimNodes[0]) {
+			rhsT := e.inferType(rhsNode)
+			if e.isFreshOwnedValue(rhsNode) || rhsT.Kind.IsNumeric() || rhsT.Kind == analyze.TyString || rhsT.Kind == analyze.TyBool {
+				return fmt.Sprintf("arrSetStrFresh(%s, %s, %s)", baseExpr, dims[0], rhsCode)
+			}
+			return fmt.Sprintf("arrSetStr(%s, %s, %s)", baseExpr, dims[0], rhsCode)
+		}
 		return fmt.Sprintf("phpSet(%s, %s, %s)", baseExpr, dims[0], rhsCode)
 	case 2:
 		return fmt.Sprintf("phpSet2(%s, %s, %s, %s)", baseExpr, dims[0], dims[1], rhsCode)
@@ -1041,12 +1201,19 @@ func (e *Emitter) emitCompoundAssign(lhs, rhs astbridge.Node, fn string) string 
 	var synth astbridge.Node
 	if fn == "phpConcat" {
 		synth = syntheticStrNode
+		if e.optEnabled && e.isSimpleReceiver(lhs) && e.inferType(lhs).Kind == analyze.TyString {
+			return e.emitAssignExprNode(lhs, synth, fmt.Sprintf("(%s + %s)", e.emitExpr(lhs), e.emitStr(rhs)))
+		}
+	} else if fn == "phpAdd" {
+		if e.optEnabled && (e.inferType(lhs).Kind.IsNumeric() || e.inferType(rhs).Kind.IsNumeric()) {
+			return e.emitAssignExprNode(lhs, syntheticNumNode, fmt.Sprintf("(%s + %s)", e.emitNum(lhs), e.emitNum(rhs)))
+		}
 	}
 	return e.emitAssignExprNode(lhs, synth, fmt.Sprintf("%s(%s, %s)", fn, e.emitExpr(lhs), e.emitExpr(rhs)))
 }
 
 func (e *Emitter) emitCompoundOp(lhs, rhs astbridge.Node, op string) string {
-	return e.emitAssignExprNode(lhs, syntheticNumNode, fmt.Sprintf("(phpNum(%s) %s phpNum(%s))", e.emitExpr(lhs), op, e.emitExpr(rhs)))
+	return e.emitAssignExprNode(lhs, syntheticNumNode, fmt.Sprintf("(%s %s %s)", e.emitNum(lhs), op, e.emitNum(rhs)))
 }
 
 func (e *Emitter) emitDirectMethodDispatch(recvExpr, recvVar, rawIdent, mName, argList string, nullable bool) string {
@@ -1129,6 +1296,7 @@ func (e *Emitter) emitClosure(n astbridge.Node) string {
 	parent := e.curScope()
 	cScope.inClass = parent.inClass
 	cScope.parentCls = parent.parentCls
+	cScope.inClosure = true
 	// Captured `use ($x)` vars are already visible in outer JS lexical scope; register them as params so we don't shadow them!
 	// If the outer variable is a Ref (global/static/byRef param), propagate into cScope.refs so reads/writes use `.value`.
 	for _, u := range asNodeSlice(n["uses"]) {
@@ -1172,6 +1340,7 @@ func (e *Emitter) emitArrowFunction(n astbridge.Node) string {
 	aScope := newScope()
 	parent := e.curScope()
 	aScope.inClass = parent.inClass
+	aScope.inClosure = true
 	// Inherit outer locals so arrow function captures by value cleanly
 	for k := range parent.locals {
 		aScope.params[k] = true
@@ -1472,13 +1641,21 @@ func (e *Emitter) emitBoolCond(n astbridge.Node) string {
 	}
 	if n.Type() == "Expr_BooleanNot" {
 		if inner := asNode(n["expr"]); inner != nil && inner.Type() == "Expr_Empty" {
-			return e.emitBoolCond(asNode(inner["expr"]))
+			target := asNode(inner["expr"])
+			if nm := e.nonEscMapVarName(target); nm != "" {
+				return fmt.Sprintf("(Object.keys(%s).length > 0)", phpVarIdent(nm))
+			}
+			return e.emitBoolCond(target)
 		}
 	}
 	if n.Type() == "Expr_Empty" {
-		return fmt.Sprintf("!(%s)", e.emitBoolCond(asNode(n["expr"])))
+		target := asNode(n["expr"])
+		if e.nonEscMapVarName(target) != "" {
+			return e.emitExpr(n)
+		}
+		return fmt.Sprintf("!(%s)", e.emitBoolCond(target))
 	}
-	if isAlwaysBoolExpr(n) {
+	if isAlwaysBoolExpr(n) || e.inferType(n).Kind == analyze.TyBool {
 		return e.emitExpr(n)
 	}
 	return fmt.Sprintf("phpBool(%s)", e.emitExpr(n))
@@ -1581,7 +1758,7 @@ func isDefinitelyNumeric(n astbridge.Node) bool {
 }
 
 func (e *Emitter) emitNum(n astbridge.Node) string {
-	if isDefinitelyNumeric(n) {
+	if isDefinitelyNumeric(n) || e.inferType(n).Kind.IsNumeric() {
 		return e.emitExpr(n)
 	}
 	return fmt.Sprintf("phpNum(%s)", e.emitExpr(n))
@@ -1601,10 +1778,102 @@ func isDefinitelyString(n astbridge.Node) bool {
 }
 
 func (e *Emitter) emitStr(n astbridge.Node) string {
-	if isDefinitelyString(n) {
+	if isDefinitelyString(n) || e.inferType(n).Kind == analyze.TyString {
 		return e.emitExpr(n)
 	}
 	return fmt.Sprintf("phpStr(%s)", e.emitExpr(n))
+}
+
+// --- Plan 02 Static Analysis Helpers ---
+
+func (e *Emitter) inferType(n astbridge.Node) analyze.TypeInfo {
+	if !e.optEnabled || n == nil {
+		return analyze.TypeInfo{Kind: analyze.TyUnknown}
+	}
+	sc := e.curScope()
+	return analyze.InferExprType(n, sc.typeEnv, e.modIdx, sc.inClass, sc.unsafeVars)
+}
+
+func (e *Emitter) isTypedNumericLocalVar(n astbridge.Node) bool {
+	if !e.optEnabled || n == nil || n.Type() != "Expr_Variable" {
+		return false
+	}
+	name, ok := n["name"].(string)
+	if !ok || name == "" || name == "this" || isSuperglobal(name) {
+		return false
+	}
+	sc := e.curScope()
+	if sc.globals[name] || sc.statics[name] || sc.refs[name] || sc.unsafeScope || sc.unsafeVars[name] {
+		return false
+	}
+	return e.inferType(n).Kind.IsNumeric()
+}
+
+func (e *Emitter) isTypedNonArray(n astbridge.Node) bool {
+	k := e.inferType(n).Kind
+	return k.IsNumeric() || k == analyze.TyString || k == analyze.TyBool || k == analyze.TyObject
+}
+
+func (e *Emitter) isStaticOrTypedString(n astbridge.Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.Type() == "Scalar_String" {
+		return true
+	}
+	return e.inferType(n).Kind == analyze.TyString
+}
+
+func (e *Emitter) nonEscMapVarName(n astbridge.Node) string {
+	if !e.optEnabled || n == nil || n.Type() != "Expr_Variable" {
+		return ""
+	}
+	name, ok := n["name"].(string)
+	if !ok || name == "" {
+		return ""
+	}
+	sc := e.curScope()
+	if sc.nonEscMaps != nil && sc.nonEscMaps[name] {
+		return name
+	}
+	return ""
+}
+
+// emitPlainObjLiteral emits a raw `{ __proto__: null, ... }` (or `Object.create(null)` when allowEmpty)
+// for a pure static non-integer string-keyed PHP array literal with no unpack/by-ref items.
+func (e *Emitter) emitPlainObjLiteral(arr astbridge.Node, allowEmpty bool) (string, bool) {
+	if arr == nil || arr.Type() != "Expr_Array" {
+		return "", false
+	}
+	items := asNodeSlice(arr["items"])
+	if len(items) == 0 {
+		if allowEmpty {
+			return "Object.create(null)", true
+		}
+		return "", false
+	}
+	for _, item := range items {
+		if item == nil || asBool(item["unpack"]) || asBool(item["byRef"]) {
+			return "", false
+		}
+		k := asNode(item["key"])
+		if k == nil || k.Type() != "Scalar_String" {
+			return "", false
+		}
+		if !isStaticPlainObjKey(asString(k["value"])) {
+			return "", false
+		}
+	}
+	fields := make([]string, 0, len(items)+1)
+	fields = append(fields, "__proto__: null")
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		k := asNode(item["key"])
+		fields = append(fields, fmt.Sprintf("%s: %s", jsStr(asString(k["value"])), e.emitExpr(asNode(item["value"]))))
+	}
+	return fmt.Sprintf("{ %s }", strings.Join(fields, ", ")), true
 }
 
 // isStaticPlainObjKey reports whether a PHP string literal key can safely live in a null-prototype

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/gopress/gopress/transpiler/analyze"
 	"github.com/gopress/gopress/transpiler/astbridge"
 )
 
@@ -56,17 +57,29 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 	case "Stmt_While":
 		bodyStmts := asNodeSlice(n["stmts"])
 		lbl := e.pushLoopLabel(bodyStmts)
+		sc := e.curScope()
+		if e.optEnabled && sc.typeEnv != nil && !sc.unsafeScope {
+			analyze.WidenForLoop(n, sc.typeEnv, e.modIdx, sc.inClass, sc.unsafeVars)
+		}
+		preEnv := sc.typeEnv.Clone()
 		cond := e.emitBoolCond(asNode(n["cond"]))
 		e.line("%swhile (%s) {", lblPrefix(lbl), cond)
 		e.indent++
 		e.emitStmtList(bodyStmts)
 		e.indent--
 		e.line("}")
+		if sc.typeEnv != nil && preEnv != nil {
+			sc.typeEnv.JoinWith(preEnv)
+		}
 		e.popLoopLabel()
 
 	case "Stmt_Do":
 		bodyStmts := asNodeSlice(n["stmts"])
 		lbl := e.pushLoopLabel(bodyStmts)
+		sc := e.curScope()
+		if e.optEnabled && sc.typeEnv != nil && !sc.unsafeScope {
+			analyze.WidenForLoop(n, sc.typeEnv, e.modIdx, sc.inClass, sc.unsafeVars)
+		}
 		e.line("%sdo {", lblPrefix(lbl))
 		e.indent++
 		e.emitStmtList(bodyStmts)
@@ -183,25 +196,59 @@ func (e *Emitter) emitStmtList(stmts []astbridge.Node) {
 }
 
 func (e *Emitter) emitIf(n astbridge.Node) {
+	sc := e.curScope()
+	var baseEnv *analyze.TypeEnv
+	if e.optEnabled && sc.typeEnv != nil && !sc.unsafeScope {
+		baseEnv = sc.typeEnv.Clone()
+	}
+
 	cond := e.emitBoolCond(asNode(n["cond"]))
+	if baseEnv != nil {
+		// Condition itself may contain assignments; capture post-cond env as branch baseline
+		baseEnv = sc.typeEnv.Clone()
+	}
+
 	e.line("if (%s) {", cond)
 	e.indent++
 	e.emitStmtList(asNodeSlice(n["stmts"]))
 	e.indent--
 
+	var joinedEnv *analyze.TypeEnv
+	if baseEnv != nil {
+		joinedEnv = sc.typeEnv.Clone()
+	}
+
 	for _, ei := range asNodeSlice(n["elseifs"]) {
+		if baseEnv != nil {
+			sc.typeEnv = baseEnv.Clone()
+		}
 		ec := e.emitBoolCond(asNode(ei["cond"]))
 		e.line("} else if (%s) {", ec)
 		e.indent++
 		e.emitStmtList(asNodeSlice(ei["stmts"]))
 		e.indent--
+		if joinedEnv != nil {
+			joinedEnv.JoinWith(sc.typeEnv)
+		}
 	}
 
 	if el := asNode(n["else"]); el != nil {
+		if baseEnv != nil {
+			sc.typeEnv = baseEnv.Clone()
+		}
 		e.line("} else {")
 		e.indent++
 		e.emitStmtList(asNodeSlice(el["stmts"]))
 		e.indent--
+		if joinedEnv != nil {
+			joinedEnv.JoinWith(sc.typeEnv)
+		}
+	} else if joinedEnv != nil {
+		// No else branch -> fallthrough with baseEnv
+		joinedEnv.JoinWith(baseEnv)
+	}
+	if joinedEnv != nil {
+		sc.typeEnv = joinedEnv
 	}
 	e.line("}")
 }
@@ -250,6 +297,14 @@ func (e *Emitter) emitJump(kw string, numNode astbridge.Node) {
 
 func (e *Emitter) emitFor(n astbridge.Node) {
 	initParts := e.emitVoidExprList(asNodeSlice(n["init"]))
+	sc := e.curScope()
+	if e.optEnabled && sc.typeEnv != nil && !sc.unsafeScope {
+		analyze.WidenForLoop(n, sc.typeEnv, e.modIdx, sc.inClass, sc.unsafeVars)
+	}
+	var preEnv *analyze.TypeEnv
+	if sc.typeEnv != nil {
+		preEnv = sc.typeEnv.Clone()
+	}
 	condNodes := asNodeSlice(n["cond"])
 	loopParts := e.emitVoidExprList(asNodeSlice(n["loop"]))
 	bodyStmts := asNodeSlice(n["stmts"])
@@ -267,6 +322,9 @@ func (e *Emitter) emitFor(n astbridge.Node) {
 	e.emitStmtList(bodyStmts)
 	e.indent--
 	e.line("}")
+	if sc.typeEnv != nil && preEnv != nil {
+		sc.typeEnv.JoinWith(preEnv)
+	}
 	e.popLoopLabel()
 }
 
@@ -276,6 +334,15 @@ func (e *Emitter) emitForeach(n astbridge.Node) {
 	valVar := asNode(n["valueVar"])
 	byRef := asBool(n["byRef"])
 	bodyStmts := asNodeSlice(n["stmts"])
+
+	sc := e.curScope()
+	if e.optEnabled && sc.typeEnv != nil && !sc.unsafeScope {
+		analyze.WidenForLoop(n, sc.typeEnv, e.modIdx, sc.inClass, sc.unsafeVars)
+	}
+	var preEnv *analyze.TypeEnv
+	if sc.typeEnv != nil {
+		preEnv = sc.typeEnv.Clone()
+	}
 
 	tmpIter := e.nextTmp("it")
 	tmpIdx := e.nextTmp("i")
@@ -291,6 +358,9 @@ func (e *Emitter) emitForeach(n astbridge.Node) {
 		e.emitStmtList(bodyStmts)
 		e.indent--
 		e.line("}")
+		if sc.typeEnv != nil && preEnv != nil {
+			sc.typeEnv.JoinWith(preEnv)
+		}
 		e.popLoopLabel()
 		return
 	}
@@ -317,6 +387,9 @@ func (e *Emitter) emitForeach(n astbridge.Node) {
 	}
 	e.indent--
 	e.line("}")
+	if sc.typeEnv != nil && preEnv != nil {
+		sc.typeEnv.JoinWith(preEnv)
+	}
 	e.popLoopLabel()
 }
 
@@ -326,20 +399,43 @@ func (e *Emitter) emitSwitch(n astbridge.Node) {
 	for _, c := range cases {
 		allCaseStmts = append(allCaseStmts, asNodeSlice(c["stmts"])...)
 	}
+	sc := e.curScope()
+	var baseEnv, joinedEnv *analyze.TypeEnv
+	if e.optEnabled && sc.typeEnv != nil && !sc.unsafeScope {
+		baseEnv = sc.typeEnv.Clone()
+	}
 	lbl := e.pushLoopLabel(allCaseStmts)
 	tmp := e.nextTmp("sw")
 	e.line("const %s = %s;", tmp, e.emitExpr(asNode(n["cond"])))
+	if baseEnv != nil {
+		baseEnv = sc.typeEnv.Clone()
+		joinedEnv = baseEnv.Clone()
+	}
 	e.line("%sswitch (true) {", lblPrefix(lbl))
 	e.indent++
+	hasDefault := false
 	for _, c := range cases {
+		if baseEnv != nil {
+			sc.typeEnv = baseEnv.Clone()
+		}
 		if cond := asNode(c["cond"]); cond != nil {
 			e.line("case phpEq(%s, %s):", tmp, e.emitExpr(cond))
 		} else {
+			hasDefault = true
 			e.line("default:")
 		}
 		e.indent++
 		e.emitStmtList(asNodeSlice(c["stmts"]))
 		e.indent--
+		if joinedEnv != nil {
+			joinedEnv.JoinWith(sc.typeEnv)
+		}
+	}
+	if joinedEnv != nil {
+		if !hasDefault {
+			joinedEnv.JoinWith(baseEnv)
+		}
+		sc.typeEnv = joinedEnv
 	}
 	e.indent--
 	e.line("}")
@@ -347,10 +443,18 @@ func (e *Emitter) emitSwitch(n astbridge.Node) {
 }
 
 func (e *Emitter) emitTryCatch(n astbridge.Node) {
+	sc := e.curScope()
+	var preEnv, tryEnv *analyze.TypeEnv
+	if e.optEnabled && sc.typeEnv != nil && !sc.unsafeScope {
+		preEnv = sc.typeEnv.Clone()
+	}
 	e.line("try {")
 	e.indent++
 	e.emitStmtList(asNodeSlice(n["stmts"]))
 	e.indent--
+	if preEnv != nil {
+		tryEnv = sc.typeEnv.Clone()
+	}
 	catches := asNodeSlice(n["catches"])
 	if len(catches) > 0 {
 		errTmp := e.nextTmp("err")
@@ -359,6 +463,11 @@ func (e *Emitter) emitTryCatch(n astbridge.Node) {
 		e.line("if (%s instanceof PhpExitSignal) { throw %s; }", errTmp, errTmp)
 		hasCatchAll := false
 		for i, c := range catches {
+			if preEnv != nil {
+				// Exception could occur at any point in try -> conservatively widen to preEnv joined with tryEnv
+				sc.typeEnv = preEnv.Clone()
+				sc.typeEnv.JoinWith(tryEnv)
+			}
 			types := asNodeSlice(c["types"])
 			var condParts []string
 			for _, tn := range types {
@@ -387,6 +496,9 @@ func (e *Emitter) emitTryCatch(n astbridge.Node) {
 			}
 			e.emitStmtList(asNodeSlice(c["stmts"]))
 			e.indent--
+			if tryEnv != nil {
+				tryEnv.JoinWith(sc.typeEnv)
+			}
 		}
 		if !hasCatchAll {
 			e.line("} else {")
@@ -396,6 +508,9 @@ func (e *Emitter) emitTryCatch(n astbridge.Node) {
 		}
 		e.line("}")
 		e.indent--
+	}
+	if tryEnv != nil {
+		sc.typeEnv = tryEnv
 	}
 	if fin := asNode(n["finally"]); fin != nil {
 		e.line("} finally {")
@@ -425,10 +540,20 @@ func (e *Emitter) emitFunction(n astbridge.Node) {
 	fnScope.inFunction = fnName
 	fnScope.byRef = asBool(n["byRef"])
 	stmts := asNodeSlice(n["stmts"])
+	params := asNodeSlice(n["params"])
 	fnScope.usesFuncArgs = detectUsesFuncArgs(stmts)
 	collectMutatedArrayVars(stmts, fnScope)
+	var coercions []analyze.ParamCoercion
+	if e.optEnabled {
+		meta := analyze.PreScanFunc(params, stmts, e.modIdx, "", e.byRefFns, e.byRefMethods, e.byRefKnown)
+		fnScope.unsafeScope = meta.UnsafeScope
+		fnScope.unsafeVars = meta.UnsafeVars
+		fnScope.nonEscMaps = meta.NonEscapingMaps
+		fnScope.typeEnv = meta.InitialEnv.Clone()
+		coercions = meta.ParamCoercions
+	}
 	e.pushScope(fnScope)
-	paramsSig, paramSetup, byRefIdxs := e.buildParams(asNodeSlice(n["params"]), fnScope, fnScope.usesFuncArgs)
+	paramsSig, paramSetup, byRefIdxs := e.buildParamsWithCoercions(params, fnScope, fnScope.usesFuncArgs, coercions)
 	collectRefVars(stmts, fnScope)
 	body := e.captureStmts(stmts)
 	e.popScope()
@@ -458,10 +583,18 @@ func (e *Emitter) emitFunction(n astbridge.Node) {
 }
 
 func (e *Emitter) buildParams(params []astbridge.Node, sc *scope, captureAll bool) (string, string, []int) {
+	return e.buildParamsWithCoercions(params, sc, captureAll, nil)
+}
+
+func (e *Emitter) buildParamsWithCoercions(params []astbridge.Node, sc *scope, captureAll bool, coercions []analyze.ParamCoercion) (string, string, []int) {
 	var sigParts []string
 	var setup strings.Builder
 	var byRefIdxs []int
 	pad := strings.Repeat("  ", e.indent+1)
+	coerceMap := make(map[string]analyze.StaticType, len(coercions))
+	for _, c := range coercions {
+		coerceMap[c.Name] = c.Kind
+	}
 
 	if captureAll {
 		sigParts = append(sigParts, "...__php_args")
@@ -482,6 +615,31 @@ func (e *Emitter) buildParams(params []astbridge.Node, sc *scope, captureAll boo
 			byRefIdxs = append(byRefIdxs, idx)
 		}
 
+		emitPostDefaultCoerce := func() {
+			ck := coerceMap[name]
+			if ck == analyze.TyPhpArray {
+				if sc.mutatedArr[name] {
+					fmt.Fprintf(&setup, "%sif (%s instanceof PhpArray) { %s = %s.clone(); } else { %s = PhpArray.from(%s); }\n", pad, ident, ident, ident, ident, ident)
+				} else {
+					fmt.Fprintf(&setup, "%sif (!(%s instanceof PhpArray)) { %s = PhpArray.from(%s); }\n", pad, ident, ident, ident)
+				}
+				return
+			}
+			if sc.mutatedArr[name] {
+				fmt.Fprintf(&setup, "%sif (%s instanceof PhpArray) { %s = %s.clone(); }\n", pad, ident, ident, ident)
+			}
+			switch ck {
+			case analyze.TyInt:
+				fmt.Fprintf(&setup, "%s%s = phpInt(%s);\n", pad, ident, ident)
+			case analyze.TyFloat:
+				fmt.Fprintf(&setup, "%s%s = phpFloat(%s);\n", pad, ident, ident)
+			case analyze.TyString:
+				fmt.Fprintf(&setup, "%s%s = phpStr(%s);\n", pad, ident, ident)
+			case analyze.TyBool:
+				fmt.Fprintf(&setup, "%s%s = phpBool(%s);\n", pad, ident, ident)
+			}
+		}
+
 		if captureAll {
 			if variadic {
 				fmt.Fprintf(&setup, "%slet %s = PhpArray.from(__php_args.slice(%d));\n", pad, ident, idx)
@@ -495,9 +653,7 @@ func (e *Emitter) buildParams(params []astbridge.Node, sc *scope, captureAll boo
 					fmt.Fprintf(&setup, "%sif (!isRef(%s)) { %s = new Ref(%s === undefined ? %s : %s); }\n", pad, ident, ident, ident, defExpr, ident)
 				} else {
 					fmt.Fprintf(&setup, "%slet %s = __php_args[%d] !== undefined ? __php_args[%d] : %s;\n", pad, ident, idx, idx, defExpr)
-					if sc.mutatedArr[name] {
-						fmt.Fprintf(&setup, "%sif (%s instanceof PhpArray) { %s = %s.clone(); }\n", pad, ident, ident, ident)
-					}
+					emitPostDefaultCoerce()
 				}
 			}
 			continue
@@ -518,9 +674,7 @@ func (e *Emitter) buildParams(params []astbridge.Node, sc *scope, captureAll boo
 				fmt.Fprintf(&setup, "%sif (!isRef(%s)) { %s = new Ref(%s === undefined ? %s : %s); }\n", pad, ident, ident, ident, defExpr, ident)
 			} else {
 				fmt.Fprintf(&setup, "%sif (%s === undefined) { %s = %s; }\n", pad, ident, ident, defExpr)
-				if sc.mutatedArr[name] {
-					fmt.Fprintf(&setup, "%sif (%s instanceof PhpArray) { %s = %s.clone(); }\n", pad, ident, ident, ident)
-				}
+				emitPostDefaultCoerce()
 			}
 		}
 	}
@@ -533,8 +687,13 @@ func (e *Emitter) emitUnsetVar(v astbridge.Node) {
 	}
 	switch v.Type() {
 	case "Expr_ArrayDimFetch":
-		target := e.emitExpr(asNode(v["var"]))
+		varNode := asNode(v["var"])
 		if dim := asNode(v["dim"]); dim != nil {
+			if nm := e.nonEscMapVarName(varNode); nm != "" {
+				e.line("delete %s[%s];", phpVarIdent(nm), e.emitExpr(dim))
+				return
+			}
+			target := e.emitExpr(varNode)
 			e.line("phpArrayUnset(%s, %s);", target, e.emitExpr(dim))
 		}
 	case "Expr_PropertyFetch":
@@ -542,6 +701,9 @@ func (e *Emitter) emitUnsetVar(v astbridge.Node) {
 		prop := e.emitPropName(v["name"])
 		e.line("phpPropUnset(%s, %s);", obj, prop)
 	case "Expr_Variable":
+		if nm, ok := v["name"].(string); ok && e.curScope().typeEnv != nil {
+			e.curScope().typeEnv.Kill(nm)
+		}
 		e.emitAssignStmt(v, "null")
 	}
 }

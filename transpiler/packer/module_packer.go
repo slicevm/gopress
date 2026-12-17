@@ -13,6 +13,7 @@ import (
 	"time"
 
 	gpruntime "github.com/gopress/gopress/internal/runtime"
+	"github.com/gopress/gopress/transpiler/analyze"
 	"github.com/gopress/gopress/transpiler/astbridge"
 	"github.com/gopress/gopress/transpiler/codegen"
 	"github.com/gopress/gopress/transpiler/report"
@@ -213,6 +214,10 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 	}
 
 	byRefFns, byRefMethods := codegen.CollectByRefTargets(allDumpFiles)
+	var modIdx *analyze.ModuleIndex
+	if codegen.TranspileOptEnabled() {
+		modIdx = analyze.BuildModuleIndex(allDumpFiles)
+	}
 	var allReports []report.FileReport
 	lazyMods := make(map[string]string, len(allDumpFiles))
 	vfsPaths := make([]string, 0, len(allDumpFiles))
@@ -221,7 +226,7 @@ func BuildPluginModule(ctx context.Context, repoRoot, bundleDir string, pl Plugi
 		pluginEntries = append(pluginEntries, gpruntime.BundlePluginEntry{Slug: u.slug, Entry: u.entryVFS})
 		for _, f := range u.files {
 			vfsPath := filepath.ToSlash(filepath.Join(u.vfsPrefix, f.Path))
-			body, frep := codegen.EmitModuleBodyJS(f, vfsPath, byRefFns, byRefMethods)
+			body, frep := codegen.EmitModuleBodyJSWithIndex(f, vfsPath, byRefFns, byRefMethods, modIdx)
 			lazyMods[vfsPath] = body
 			vfsPaths = append(vfsPaths, vfsPath)
 			allReports = append(allReports, frep)
@@ -331,10 +336,14 @@ func BuildThemeModule(ctx context.Context, repoRoot, bundleDir string, theme The
 			return "", err
 		}
 		byRefFns, byRefMethods := codegen.CollectByRefTargets(dump.Files)
+		var themeModIdx *analyze.ModuleIndex
+		if codegen.TranspileOptEnabled() {
+			themeModIdx = analyze.BuildModuleIndex(dump.Files)
+		}
 		for _, f := range dump.Files {
 			modIdx++
 			vfsPath := filepath.ToSlash(filepath.Join("themes", th.Slug, f.Path))
-			body, frep := codegen.EmitModuleBodyJS(f, vfsPath, byRefFns, byRefMethods)
+			body, frep := codegen.EmitModuleBodyJSWithIndex(f, vfsPath, byRefFns, byRefMethods, themeModIdx)
 			lazyMods[vfsPath] = body
 			vfsPaths = append(vfsPaths, vfsPath)
 			allReports = append(allReports, frep)

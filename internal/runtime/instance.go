@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os/exec"
 	"runtime"
@@ -212,10 +213,15 @@ func (inst *SliceInstance) callDirect(ctx context.Context, payload map[string]an
 		inst.mu.Lock()
 		inst.lastIsolateUs = isoUs
 		inst.totalIsolateUs += isoUs
-		if fuel, err := strconv.ParseInt(resp.Header.Get("X-Slice-Fuel-Used"), 10, 64); err == nil {
-			inst.lastFuelUsed = fuel
+		var fuel int64
+		if f, err := strconv.ParseInt(resp.Header.Get("X-Slice-Fuel-Used"), 10, 64); err == nil {
+			inst.lastFuelUsed = f
+			fuel = f
 		}
 		inst.mu.Unlock()
+		if profileRPC && (isoUs >= 500_000 || resp.StatusCode >= 400) {
+			log.Printf("[slice-perf] mod=%s status=%d iso=%.1fms fuel=%d", inst.Manifest.Slug, resp.StatusCode, float64(isoUs)/1000.0, fuel)
+		}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))

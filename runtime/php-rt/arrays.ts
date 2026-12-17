@@ -131,6 +131,32 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
       }
       return out;
     },
+    array_merge_obj: (first, plainObj) => {
+      const a = deref(first);
+      if (a instanceof PhpArray) {
+        if (a.length === 0) return phpObj(plainObj);
+        if (a._obj !== null) {
+          return phpObj({ __proto__: null, ...a._obj, ...plainObj });
+        }
+        const out = a.clone();
+        const ks = Object.keys(plainObj);
+        for (let i = 0; i < ks.length; i++) {
+          const k = ks[i];
+          out.setFresh(k, plainObj[k]);
+        }
+        return out;
+      }
+      const arrA = PhpArray.from(a);
+      if (arrA._obj !== null) {
+        return phpObj({ __proto__: null, ...arrA._obj, ...plainObj });
+      }
+      const ks = Object.keys(plainObj);
+      for (let i = 0; i < ks.length; i++) {
+        const k = ks[i];
+        arrA.setFresh(k, plainObj[k]);
+      }
+      return arrA;
+    },
     array_push: (arrRef, ...vals) => {
       const arr = deref(arrRef);
       if (arr instanceof PhpArray) return arr.push(...vals);
