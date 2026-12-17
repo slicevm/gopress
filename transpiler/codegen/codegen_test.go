@@ -1909,3 +1909,103 @@ console.log(JSON.stringify({
 		}
 	}
 }
+
+func TestSelfAndStaticNonStaticCallInsideInstanceMethod(t *testing.T) {
+	phpSrc := `<?php
+class BaseLoader {
+    public $log = array();
+    public function record( $tag ) {
+        $this->log[] = $tag;
+    }
+    public function boot() {
+        self::on_loaded();
+        static::after_boot();
+        BaseLoader::explicit_step( 'base' );
+        $fn = function() {
+            self::explicit_step( 'closure' );
+        };
+        $fn();
+    }
+    public function on_loaded() {
+        $this->record( 'self_ok' );
+    }
+    public function after_boot() {
+        $this->record( 'base_after' );
+    }
+    public function explicit_step( $src ) {
+        $this->record( 'explicit_' . $src );
+    }
+}
+class ChildLoader extends BaseLoader {
+    public function after_boot() {
+        $this->record( 'child_after' );
+    }
+}
+$c = new ChildLoader();
+$c->boot();
+$o1 = (object) array();
+$o2 = (object) array( 'x', 'y' );
+$o3 = (object) 42;
+if ( ! ( $o1 instanceof \stdClass ) || ! ( $o2 instanceof \stdClass ) || $o3->scalar !== 42 ) {
+    $c->record( 'cast_fail' );
+}
+echo json_encode( $c->log );
+`
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatalf("abs: %v", err)
+	}
+	ctx := context.Background()
+	parser := astbridge.NewNikicParser(repoRoot)
+	astFile, err := parser.ParseSource(ctx, "self_nonstatic.php", phpSrc)
+	if err != nil {
+		t.Fatalf("parse php: %v", err)
+	}
+	tmpDir := t.TempDir()
+	srcDir := filepath.Join(repoRoot, "runtime", "php-rt")
+	entries, _ := os.ReadDir(srcDir)
+	_ = os.MkdirAll(filepath.Join(tmpDir, "php-rt"), 0o755)
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+			data, _ := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+			_ = os.WriteFile(filepath.Join(tmpDir, "php-rt", ent.Name()), data, 0o644)
+		}
+	}
+	tsCode, _ := EmitFile(*astFile, "self_nonstatic.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "self_nonstatic.ts"), []byte(tsCode), 0o644)
+	runner := `import { PhpContext } from "./php-rt/context.ts";
+import { register } from "./self_nonstatic.ts";
+const ctx = new PhpContext();
+// Guard against SliceVM SES Lockdown violations: isInstanceOf/method_exists on JS intrinsics must not mutate Array/Date/Error.
+const jsArr: any = [1, 2, 3];
+if (ctx.isInstanceOf(jsArr, "stdClass")) throw new Error("unexpected instanceof");
+if (ctx.callFn("method_exists", [jsArr, "nonexistent"])) throw new Error("unexpected method_exists");
+if (ctx.isInstanceOf(new Date(), "DateTime")) throw new Error("unexpected Date instanceof");
+if (!ctx.isInstanceOf({ a: 1 }, "stdClass")) throw new Error("plain object must be instanceof stdClass");
+if (ctx.callFn("get_class", [{ a: 1 }]) !== "stdClass") throw new Error("get_class(plainObj) must be stdClass");
+const decArr = ctx.callFn("json_decode", ["[]"]);
+if (!ctx.callFn("is_array", [decArr])) throw new Error("json_decode('[]', false) must return PhpArray");
+const decObj = ctx.callFn("json_decode", ['{"items":[1,2]}']);
+if (!ctx.isInstanceOf(decObj, "stdClass") || !ctx.callFn("is_array", [decObj.items])) throw new Error("json_decode object must be stdClass with PhpArray children");
+register(ctx);
+ctx.requireFile("self_nonstatic.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "run.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, filepath.Join(repoRoot, "bin", "slice.exe"), "run", runnerPath)
+	} else {
+		cmd = exec.CommandContext(ctx, filepath.Join(repoRoot, "bin", "slice"), "run", runnerPath)
+	}
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s", err, string(outBytes))
+	}
+	got := strings.TrimSpace(string(outBytes))
+	want := `["self_ok","child_after","explicit_base","explicit_closure"]`
+	if got != want {
+		t.Fatalf("got %s, want %s\nGenerated TS:\n%s", got, want, tsCode)
+	}
+}

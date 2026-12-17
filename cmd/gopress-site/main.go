@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/gopress/gopress/internal/sitetemplates"
+	"github.com/gopress/gopress/transpiler/packer"
 )
 
 func main() {
@@ -87,6 +88,10 @@ func main() {
 			}
 		} else {
 			fmt.Printf("=== [3/4] Reusing existing .cas bundles in %s (pass --retranspile to rebuild) ===\n", paths.BundlesDir)
+			// Always keep the shared gopress-runtime.cas synchronized with runtime/**/*.ts (fast SHA-256 no-op when fresh)
+			if _, _, _, rtErr := packer.EnsureSharedRuntimeCAS(ctx, repoRoot, paths.BundlesDir, ""); rtErr != nil {
+				log.Printf("[gopress-site] warning: refresh shared runtime CAS: %v", rtErr)
+			}
 		}
 
 		if *withOracle {

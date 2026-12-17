@@ -284,9 +284,13 @@ export function installUsersAndMediaAPI(ctx: PhpContext, bridge: HostBridge, sta
     const s = phpStr(data);
     const rel = uploadRelOf(p);
     if (rel) {
-      ctx.vfsFiles.set("uploads/" + rel, s);
       const written = bridge.callHost("write_upload_file", { rel, content: s });
-      return typeof written === "number" ? written : s.length;
+      if (typeof written === "number") {
+        ctx.vfsFiles.set("uploads/" + rel, s);
+        return written;
+      }
+      ctx.vfsFiles.delete("uploads/" + rel);
+      return false;
     }
     return origPut ? origPut(p, data) : s.length;
   });
@@ -444,8 +448,9 @@ export function installUsersAndMediaAPI(ctx: PhpContext, bridge: HostBridge, sta
   ctx.defineClass("WP_Filesystem_Base", WP_Filesystem_Base);
   ctx.defineClass("WP_Filesystem_Direct", WP_Filesystem_Direct);
   ctx.defineFn("WP_Filesystem", (_args?: any, _context?: any, _relaxed?: any) => {
-    if (!ctx.globals.get("wp_filesystem")) {
-      ctx.globals.set("wp_filesystem", new WP_Filesystem_Direct());
+    const cur = ctx.getGlobal("wp_filesystem");
+    if (!cur || typeof cur !== "object") {
+      ctx.setGlobal("wp_filesystem", new WP_Filesystem_Direct());
     }
     return true;
   });

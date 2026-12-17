@@ -737,6 +737,27 @@ export class PhpArray {
     return true;
   }
 
+  /** Converts this PhpArray into a plain stdClass-compatible JS object (PHP `(object) $arr`). */
+  toObject(): Record<string, any> {
+    const obj: Record<string, any> = {};
+    if (this._list !== null) {
+      const l = this._list;
+      for (let i = 0; i < l.length; i++) obj[String(i)] = l[i];
+      return obj;
+    }
+    if (this._obj !== null) {
+      const src = this._obj;
+      for (const k in src) obj[k] = src[k];
+      return obj;
+    }
+    if (this.map !== null) {
+      this.map.forEach((v, k) => {
+        obj[String(k)] = v;
+      });
+    }
+    return obj;
+  }
+
   toPlain(): any {
     const t0 = jsProfOn ? profNow() : 0;
     let outRes: any;

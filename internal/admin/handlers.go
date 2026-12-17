@@ -796,7 +796,8 @@ func (h *Handler) handlePluginPage(ctx context.Context, w http.ResponseWriter, r
 		writeAdminHTML(w, outHTML)
 		return
 	}
-	fullBody := renderPluginAssetsHead(res, restNonce) + body + renderPluginAssetsFooter(res)
+	headAssets, emittedScripts := renderPluginAssetsHeadTracked(res, restNonce)
+	fullBody := headAssets + body + renderPluginAssetsFooter(res, emittedScripts)
 	outHTML := security.RedactSecrets(renderAdminShell(siteName, title, "plugins", user, notices, fullBody), h.engine.Cfg.SecretList())
 	writeAdminHTML(w, outHTML)
 }

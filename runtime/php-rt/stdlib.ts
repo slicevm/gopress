@@ -161,7 +161,7 @@ export function buildPhpStdlib(
     json_decode: (s, assoc = false) => {
       try {
         const parsed = JSON.parse(phpStr(s));
-        if (!assoc) return parsed;
+        const asAssoc = phpBool(assoc);
         const deepWrap = (val: any): any => {
           if (val === null || val === undefined || typeof val !== "object") return val;
           if (Array.isArray(val)) {
@@ -169,13 +169,22 @@ export function buildPhpStdlib(
             for (let i = 0; i < val.length; i++) out.pushFresh(deepWrap(val[i]));
             return out;
           }
-          const out = new PhpArray();
+          if (asAssoc) {
+            const out = new PhpArray();
+            const keys = Object.keys(val);
+            for (let i = 0; i < keys.length; i++) {
+              const k = keys[i];
+              out.setFresh(normalizePhpKey(k), deepWrap(val[k]));
+            }
+            return out;
+          }
+          const obj: Record<string, any> = {};
           const keys = Object.keys(val);
           for (let i = 0; i < keys.length; i++) {
             const k = keys[i];
-            out.setFresh(normalizePhpKey(k), deepWrap(val[k]));
+            obj[k] = deepWrap(val[k]);
           }
-          return out;
+          return obj;
         };
         return deepWrap(parsed);
       } catch {

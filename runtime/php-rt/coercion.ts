@@ -335,6 +335,20 @@ export function phpVal(v: any): any {
   return v instanceof PhpArray ? v.clone() : v;
 }
 
+/** Canonical PHP `(object)` cast: arrays become stdClass `{...}`, null becomes `{}`, scalars become `{ scalar: v }`. */
+export function phpCastObject(v: any): Record<string, any> {
+  if (v && typeof v === "object" && v.__isPhpRef) v = v.value;
+  if (v === null || v === undefined) return {};
+  if (v instanceof PhpArray) return v.toObject();
+  if (Array.isArray(v)) {
+    const obj: Record<string, any> = {};
+    for (let i = 0; i < v.length; i++) obj[String(i)] = v[i];
+    return obj;
+  }
+  if (typeof v === "object") return v;
+  return { scalar: v };
+}
+
 export function phpPropEnsureArr(obj: any, name: string): any {
   const cur = phpPropGet(obj, name);
   if (cur === null || cur === undefined || cur === false || cur === "") {

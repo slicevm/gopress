@@ -79,6 +79,64 @@ func TestCoreAssetDependencyGraphResolution(t *testing.T) {
 	}
 }
 
+func TestAdminScriptDeduplicationAndStandaloneCSSPrimitives(t *testing.T) {
+	res := &lifecycle.AdminPageResult{
+		Found: true,
+		Scripts: []lifecycle.EnqueuedAsset{
+			{Handle: "wp-private-apis", Src: "/wp-includes/js/dist/private-apis.min.js", InFooter: false},
+			{Handle: "wp-data", Src: "/wp-includes/js/dist/data.min.js", Deps: []string{"wp-private-apis"}, InFooter: true},
+			{Handle: "wp-core-data", Src: "/wp-includes/js/dist/core-data.min.js", Deps: []string{"wp-data"}, InFooter: true},
+			{Handle: "plugin-app", Src: "/wp-content/plugins/sample/app.js", Deps: []string{"plugin-lib", "wp-commands", "wp-core-data"}, InFooter: false},
+			{Handle: "plugin-lib", Src: "/wp-content/plugins/sample/lib.js", InFooter: true},
+		},
+	}
+	head, emitted := renderPluginAssetsHeadTracked(res, "nonce-456")
+	footer := renderPluginAssetsFooter(res, emitted)
+	combined := head + "\n" + footer
+
+	// Core scripts MUST be emitted ONCE (never duplicated between head and footer -> prevents Yjs / private-apis crashes)
+	for _, src := range []string{"/private-apis.min.js", "/data.min.js", "/rich-text.min.js", "/components.min.js", "/preferences.min.js", "/commands.min.js", "/block-editor.min.js", "/core-data.min.js"} {
+		if cnt := strings.Count(combined, src); cnt != 1 {
+			t.Errorf("expected %q emitted exactly once across head+footer, got %d", src, cnt)
+		}
+	}
+	// Canonical WordPress dependency ordering:
+	// data -> rich-text -> components -> preferences -> commands -> block-editor -> core-data
+	order := []string{
+		"/private-apis.min.js",
+		"/data.min.js",
+		"/rich-text.min.js",
+		"/components.min.js",
+		"/preferences.min.js",
+		"/commands.min.js",
+		"/block-editor.min.js",
+		"/core-data.min.js",
+	}
+	for i := 0; i < len(order)-1; i++ {
+		a, b := strings.Index(combined, order[i]), strings.Index(combined, order[i+1])
+		if a < 0 || b < 0 || a >= b {
+			t.Fatalf("core script order violation: %s (%d) must precede %s (%d)", order[i], a, order[i+1], b)
+		}
+	}
+	// Plugin dependency promoted to head and emitted BEFORE dependent plugin script
+	libIdx := strings.Index(head, "/sample/lib.js")
+	appIdx := strings.Index(head, "/sample/app.js")
+	if libIdx < 0 || appIdx < 0 || libIdx >= appIdx {
+		t.Fatalf("expected plugin-lib promoted to head before plugin-app: lib=%d app=%d", libIdx, appIdx)
+	}
+	if strings.Contains(footer, "/sample/lib.js") {
+		t.Fatalf("promoted plugin-lib must not be re-emitted in footer")
+	}
+
+	// Standalone renderAdminShell must include .nav-tab and .hidden primitives
+	shell := renderAdminShell("Site", "Settings", "plugins", nil, "", "<div class=\"wrap\"></div>")
+	for _, css := range []string{".nav-tab-wrapper", ".nav-tab-active", ".hidden, .hide-if-js"} {
+		if !strings.Contains(shell, css) {
+			t.Errorf("standalone renderAdminShell missing WP core CSS rule %q", css)
+		}
+	}
+}
+
 func TestFormatEmbeddedNoticesCollapsesMultiErrorStacks(t *testing.T) {
 	single := `<div class="notice notice-success"><p>Settings saved.</p></div>`
 	if got := formatEmbeddedNotices(single); strings.Contains(got, "<details") {

@@ -4,7 +4,7 @@
  * themes & plugins into a single Zero-Stat BLAKE3 .cas archive via `slice pack`.
  */
 
-import { DirtyTracker, PhpArray, PhpContext, PhpExitSignal, compileLazyModule, createDirtyTracker, phpStr, setActiveDirtyTracker } from "../php-rt/context.ts";
+import { DirtyTracker, PhpArray, PhpContext, PhpExitSignal, compileLazyModule, createDirtyTracker, isJsIntrinsic, phpStr, setActiveDirtyTracker } from "../php-rt/context.ts";
 import { jsProfOn, profFormat, profNow, profReset } from "../php-rt/prof.ts";
 import { HostBridge } from "../wp-sdk/bridge.ts";
 import { RequestState, WP_Post, installWordPressAPI } from "../wp-sdk/wp_api.ts";
@@ -118,6 +118,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     globalValues: Array<[string, any]>;
     globalKeys: Set<string>;
     constants: Map<string, any>;
+    included: Set<string>;
     bootClassNames: Set<string>;
     staticProps: Array<[any, string, any]>;
     objPropMap: Map<any, Array<[string, any]>>;
@@ -142,6 +143,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     const queue: any[] = [];
     const enqueue = (v: any) => {
       if (v === null || v === undefined || (typeof v !== "object" && typeof v !== "function")) return;
+      if (isJsIntrinsic(v)) return;
       if (v === targetCtx.globals.get("GLOBALS")?.value) return;
       if (v instanceof PhpArray) {
         if (seenArr.has(v)) return;
@@ -193,19 +195,19 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         }
       }
       if (!isFn) {
-        try {
-          if (!obj.__gp_tracked) {
+        if (!isJsIntrinsic(obj) && !obj.__gp_tracked) {
+          try {
             Object.defineProperty(obj, "__gp_tracked", { value: true, enumerable: false, configurable: true });
-          }
-        } catch {}
+          } catch {}
+        }
         snap.objPropMap.set(obj, propsList);
         snap.objKeyMap.set(obj, keySet);
       } else {
-        try {
-          if (!obj.__gp_tracked) {
+        if (!isJsIntrinsic(obj) && !obj.__gp_tracked) {
+          try {
             Object.defineProperty(obj, "__gp_tracked", { value: true, enumerable: false, configurable: true });
-          }
-        } catch {}
+          } catch {}
+        }
       }
     }
   }
@@ -215,6 +217,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       globalValues: [],
       globalKeys: new Set(targetCtx.globals.keys()),
       constants: new Map(targetCtx.constants),
+      included: new Set(targetCtx.included),
       bootClassNames: new Set(targetCtx.classes.keys()),
       staticProps: [],
       objPropMap: new Map(),
@@ -272,6 +275,11 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     }
     for (const [ck, cv] of snap.constants.entries()) {
       if (targetCtx.constants.get(ck) !== cv) targetCtx.constants.set(ck, cv);
+    }
+    if (targetCtx.included.size !== snap.included.size) {
+      for (const inc of Array.from(targetCtx.included)) {
+        if (!snap.included.has(inc)) targetCtx.included.delete(inc);
+      }
     }
     if (targetCtx.globals.size !== snap.globalKeys.size) {
       for (const k of Array.from(targetCtx.globals.keys())) {

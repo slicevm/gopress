@@ -126,6 +126,22 @@ func TestPlan04_NoopWriteCoalescingAndStrictTypes(t *testing.T) {
 	}
 	rc.PopPurityScope()
 
+	// 3b. Atomic temp upload file (e.g. base-desktop.css.tmp-Ab12Cd34) MUST be allowed, while .php.tmp-Ab12Cd34 MUST be denied!
+	respTmpOK := eng.HandleHostCall(rctx, HostCallRequest{
+		Op:     "write_upload_file",
+		Params: map[string]any{"rel": "elementor/css/base-desktop.css.tmp-Ab12Cd34", "content": ".base{display:flex}"},
+	})
+	if !respTmpOK.OK {
+		t.Fatalf("expected atomic .css.tmp-* upload write to succeed, got: %s", respTmpOK.Error)
+	}
+	respTmpDeny := eng.HandleHostCall(rctx, HostCallRequest{
+		Op:     "write_upload_file",
+		Params: map[string]any{"rel": "evil/shell.php.tmp-Ab12Cd34", "content": "<?php echo 1;"},
+	})
+	if respTmpDeny.OK {
+		t.Fatal("SECURITY FAILURE: .php.tmp-* upload write MUST be rejected by OCap extension allowlist")
+	}
+
 	// 4. Real value change on update_option -> MUST bump version and mark impure!
 	psReal := rc.PushPurityScope()
 	resp = eng.HandleHostCall(rctx, HostCallRequest{

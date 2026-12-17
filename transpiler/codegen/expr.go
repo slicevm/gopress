@@ -445,8 +445,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 	case "Expr_Cast_Array":
 		return fmt.Sprintf("PhpArray.from(%s)", e.emitDeref(asNode(n["expr"])))
 	case "Expr_Cast_Object":
-		return fmt.Sprintf("(deref(%s) instanceof PhpArray ? deref(%s).toPlain() : (deref(%s) ?? {}))",
-			e.emitExpr(asNode(n["expr"])), e.emitExpr(asNode(n["expr"])), e.emitExpr(asNode(n["expr"])))
+		return fmt.Sprintf("phpCastObject(%s)", e.emitExpr(asNode(n["expr"])))
 	case "Expr_Cast_Unset":
 		return "null"
 
@@ -768,17 +767,24 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 			return fmt.Sprintf("super[%s]?.(%s)", jsStr("__m_"+rawName), strings.Join(args, ", "))
 		}
 		clsVar, clsExpr, isLocal := e.emitClassRefInfo(clsNode)
+		boundThis := ""
+		if e.hasBoundInstanceThis() {
+			boundThis = "__this"
+		}
 		if e.methodMayBeByRef(n["name"]) && hasLvalueArg(argNodes) {
 			clsTmp := e.nextTmp("cls")
 			args := e.emitArgsMaybeRef(argNodes, func(i int) string {
 				return fmt.Sprintf("phpMethodHasByRef(%s, %s, %d)", clsTmp, mName, i)
 			})
+			if boundThis != "" {
+				return fmt.Sprintf("((%s) => phpMethod(%s, %s, [%s], %s))(%s)", clsTmp, clsTmp, mName, strings.Join(args, ", "), boundThis, clsExpr)
+			}
 			return fmt.Sprintf("((%s) => phpMethod(%s, %s, [%s]))(%s)", clsTmp, clsTmp, mName, strings.Join(args, ", "), clsExpr)
 		}
 		args := e.emitArgs(argNodes)
 		argList := strings.Join(args, ", ")
 		if rawIdent := staticIdentifierName(n["name"]); rawIdent != "" {
-			// Plan 02 Pass 1: Devirtualize statically verified local `self::method()` static calls
+			// Plan 02 Pass 1: Devirtualize statically verified local `self::method()` static or instance calls
 			if e.optEnabled && e.modIdx != nil && !e.methodMayBeByRef(n["name"]) && isLocal && clsNode != nil && strings.HasPrefix(clsNode.Type(), "Name") {
 				rawCls := strings.TrimLeft(extractName(clsNode), `\`)
 				sc := e.curScope()
@@ -786,20 +792,37 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 					if mi, ok := e.modIdx.ResolveStaticMethod(sc.inClass, rawIdent); ok {
 						return fmt.Sprintf("%s.__m_%s(%s)", clsExpr, mi.ExactName, argList)
 					}
+					if boundThis != "" {
+						if mi, ok := e.modIdx.ResolveInstanceMethod(sc.inClass, rawIdent); ok {
+							if argList == "" {
+								return fmt.Sprintf("%s.prototype.__m_%s.call(%s)", clsExpr, mi.ExactName, boundThis)
+							}
+							return fmt.Sprintf("%s.prototype.__m_%s.call(%s, %s)", clsExpr, mi.ExactName, boundThis, argList)
+						}
+					}
 				}
 			}
 			if isLocal {
-				return e.emitDirectMethodDispatch("", clsExpr, rawIdent, mName, argList, false)
+				return e.emitDirectMethodDispatchWithThis("", clsExpr, rawIdent, mName, argList, false, boundThis)
 			}
 			if clsVar != "" {
 				// Cached module-level class var (__cc_N): clsExpr already assigns __cc_N on left of `?` / `??`!
 				if len(argList) <= 60 && !strings.Contains(argList, "?") {
+					if boundThis != "" {
+						return fmt.Sprintf("(%s?.__m_%s ? %s.__m_%s(%s) : phpMethod(%s, %s, [%s], %s))", clsExpr, rawIdent, clsVar, rawIdent, argList, clsVar, mName, argList, boundThis)
+					}
 					return fmt.Sprintf("(%s?.__m_%s ? %s.__m_%s(%s) : phpMethod(%s, %s, [%s]))", clsExpr, rawIdent, clsVar, rawIdent, argList, clsVar, mName, argList)
+				}
+				if boundThis != "" {
+					return fmt.Sprintf("((%s?.__m_%s ?? phpMethodFn(%s, %s, %s)).call(%s, %s))", clsExpr, rawIdent, clsVar, mName, boundThis, clsVar, argList)
 				}
 				return fmt.Sprintf("((%s?.__m_%s ?? phpMethodFn(%s, %s)).call(%s, %s))", clsExpr, rawIdent, clsVar, mName, clsVar, argList)
 			}
 			tmp := e.allocScopeTemp("sc")
-			return e.emitDirectMethodDispatch(clsExpr, tmp, rawIdent, mName, argList, true)
+			return e.emitDirectMethodDispatchWithThis(clsExpr, tmp, rawIdent, mName, argList, true, boundThis)
+		}
+		if boundThis != "" {
+			return fmt.Sprintf("phpMethod(%s, %s, [%s], %s)", clsExpr, mName, argList, boundThis)
 		}
 		return fmt.Sprintf("phpMethod(%s, %s, [%s])", clsExpr, mName, argList)
 
@@ -1224,22 +1247,49 @@ func (e *Emitter) emitCompoundOp(lhs, rhs astbridge.Node, op string) string {
 	return e.emitAssignExprNode(lhs, syntheticNumNode, fmt.Sprintf("(%s %s %s)", e.emitNum(lhs), op, e.emitNum(rhs)))
 }
 
+// hasBoundInstanceThis reports whether an instance `__this` is lexically in scope
+// (inside a non-static class/trait method, or a non-static closure nested within one).
+func (e *Emitter) hasBoundInstanceThis() bool {
+	for i := len(e.scopes) - 1; i >= 0; i-- {
+		sc := e.scopes[i]
+		if sc.inClosure {
+			if sc.isStatic {
+				return false
+			}
+			continue
+		}
+		if sc.inClass != "" || sc.inTrait {
+			return !sc.isStatic
+		}
+		return false
+	}
+	return false
+}
+
 func (e *Emitter) emitDirectMethodDispatch(recvExpr, recvVar, rawIdent, mName, argList string, nullable bool) string {
+	return e.emitDirectMethodDispatchWithThis(recvExpr, recvVar, rawIdent, mName, argList, nullable, "")
+}
+
+func (e *Emitter) emitDirectMethodDispatchWithThis(recvExpr, recvVar, rawIdent, mName, argList string, nullable bool, boundThis string) string {
 	opt := "."
 	if nullable {
 		opt = "?."
 	}
+	thisSuffix := ""
+	if boundThis != "" {
+		thisSuffix = ", " + boundThis
+	}
 	simpleArgs := len(argList) <= 60 && !strings.Contains(argList, "?")
 	if recvExpr == "" {
 		if simpleArgs {
-			return fmt.Sprintf("(%s%s__m_%s ? %s.__m_%s(%s) : phpMethod(%s, %s, [%s]))", recvVar, opt, rawIdent, recvVar, rawIdent, argList, recvVar, mName, argList)
+			return fmt.Sprintf("(%s%s__m_%s ? %s.__m_%s(%s) : phpMethod(%s, %s, [%s]%s))", recvVar, opt, rawIdent, recvVar, rawIdent, argList, recvVar, mName, argList, thisSuffix)
 		}
-		return fmt.Sprintf("((%s%s__m_%s ?? phpMethodFn(%s, %s)).call(%s, %s))", recvVar, opt, rawIdent, recvVar, mName, recvVar, argList)
+		return fmt.Sprintf("((%s%s__m_%s ?? phpMethodFn(%s, %s%s)).call(%s, %s))", recvVar, opt, rawIdent, recvVar, mName, thisSuffix, recvVar, argList)
 	}
 	if simpleArgs {
-		return fmt.Sprintf("((%s = %s), %s?.__m_%s ? %s.__m_%s(%s) : phpMethod(%s, %s, [%s]))", recvVar, recvExpr, recvVar, rawIdent, recvVar, rawIdent, argList, recvVar, mName, argList)
+		return fmt.Sprintf("((%s = %s), %s?.__m_%s ? %s.__m_%s(%s) : phpMethod(%s, %s, [%s]%s))", recvVar, recvExpr, recvVar, rawIdent, recvVar, rawIdent, argList, recvVar, mName, argList, thisSuffix)
 	}
-	return fmt.Sprintf("((%s = %s), (%s?.__m_%s ?? phpMethodFn(%s, %s)).call(%s, %s))", recvVar, recvExpr, recvVar, rawIdent, recvVar, mName, recvVar, argList)
+	return fmt.Sprintf("((%s = %s), (%s?.__m_%s ?? phpMethodFn(%s, %s%s)).call(%s, %s))", recvVar, recvExpr, recvVar, rawIdent, recvVar, mName, thisSuffix, recvVar, argList)
 }
 
 func (e *Emitter) emitPropName(v any) string {

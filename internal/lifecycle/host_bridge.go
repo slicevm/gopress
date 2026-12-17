@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,8 @@ import (
 )
 
 // HostCallRequest represents a generic WordPress Core RPC invoked by a SliceVM plugin/theme isolate.
+var reAtomicTmpSuffix = regexp.MustCompile(`(?i)\.tmp(?:-[a-z0-9_]+)?$`)
+
 type HostCallRequest struct {
 	Op     string         `json:"op"`
 	ReqID  string         `json:"req_id,omitempty"`
@@ -1169,7 +1172,10 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 	case "write_upload_file":
 		// Zero-trust OCap static asset persistence inside wp-content/uploads/ (e.g. Elementor post-N.css)
 		rel := strings.TrimPrefix(strings.ReplaceAll(strArg(p, "rel"), `\`, "/"), "/")
-		ext := strings.ToLower(filepath.Ext(rel))
+		// Allow atomic temp-file writes (e.g. `base-desktop.css.tmp-Ab12Cd34`) ONLY when the
+		// underlying target extension before `.tmp` is in the strict static asset allowlist.
+		checkRel := reAtomicTmpSuffix.ReplaceAllString(rel, "")
+		ext := strings.ToLower(filepath.Ext(checkRel))
 		switch ext {
 		case ".css", ".js", ".json", ".svg", ".txt", ".xml", ".map", ".webp", ".png", ".jpg", ".jpeg", ".gif", ".woff", ".woff2":
 		default:

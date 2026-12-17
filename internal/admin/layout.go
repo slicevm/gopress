@@ -104,6 +104,21 @@ func renderAdminShell(siteName, pageTitle, activeNav string, user *auth.User, no
   .theme-preview { height: 130px; background: linear-gradient(135deg, #d1e4dd, #28303d); display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 600; font-size: 16px; }
   .theme-footer { padding: 10px 12px; display: flex; justify-content: space-between; align-items: center; }
   .row-actions { font-size: 12px; color: #646970; margin-top: 4px; }
+  /* WordPress core admin navigation tabs, visibility & classic layout primitives */
+  .nav-tab-wrapper, h2.nav-tab-wrapper { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid #c3c4c7; margin: 14px 0 18px; padding: 0; }
+  .nav-tab { display: inline-block; padding: 8px 14px; border: 1px solid #c3c4c7; border-bottom: none; border-radius: 4px 4px 0 0; background: #e5e7eb; color: #50575e; font-size: 13px; font-weight: 600; text-decoration: none; margin-bottom: -1px; }
+  .nav-tab:hover { color: #1d2327; background: #fff; text-decoration: none; }
+  .nav-tab-active, .nav-tab-active:hover { background: #f0f0f1; color: #1d2327; border-bottom: 1px solid #f0f0f1; }
+  .subsubsub { list-style: none; margin: 8px 0 12px; padding: 0; font-size: 13px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .subsubsub li { display: inline-block; }
+  .subsubsub a.current { font-weight: 700; color: #1d2327; }
+  .widefat { width: 100%%; border-collapse: collapse; background: #fff; border: 1px solid #c3c4c7; box-shadow: 0 1px 1px rgba(0,0,0,.04); }
+  .widefat th, .widefat td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #f0f0f1; vertical-align: top; }
+  .card { background: #fff; border: 1px solid #c3c4c7; padding: 14px 16px; margin-bottom: 16px; box-shadow: 0 1px 1px rgba(0,0,0,.04); }
+  .screen-reader-text { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); border: 0; }
+  .clear { clear: both; }
+  .hidden, .hide-if-js, #lost-connection-notice, .wp-auth-check-wrap { display: none; }
+  #lost-connection-notice.is-open, .wp-auth-check-wrap.is-open { display: block; }
 </style>
 </head>
 <body class="wp-admin">
@@ -229,29 +244,41 @@ var coreWPScripts = map[string]coreScriptDef{
 	"wp-keycodes":         {Src: "/wp-includes/js/dist/keycodes.min.js", Deps: []string{"wp-i18n"}},
 	"wp-blob":             {Src: "/wp-includes/js/dist/blob.min.js"},
 	"wp-undo-manager":     {Src: "/wp-includes/js/dist/undo-manager.min.js", Deps: []string{"wp-is-shallow-equal"}},
-	"wp-theme":            {Src: "/wp-includes/js/dist/theme.min.js", Deps: []string{"wp-element", "wp-private-apis"}},
+	"wp-theme":            {Src: "/wp-includes/js/dist/theme.min.js", Deps: []string{"react-jsx-runtime", "wp-compose", "wp-deprecated", "wp-element", "wp-private-apis"}},
 	"wp-element":          {Src: "/wp-includes/js/dist/element.min.js", Deps: []string{"react", "react-dom", "react-jsx-runtime", "wp-escape-html"}},
-	"wp-primitives":       {Src: "/wp-includes/js/dist/primitives.min.js", Deps: []string{"wp-element"}},
+	"wp-primitives":       {Src: "/wp-includes/js/dist/primitives.min.js", Deps: []string{"react-jsx-runtime", "wp-element"}},
 	"wp-compose":          {Src: "/wp-includes/js/dist/compose.min.js", Deps: []string{"react", "react-jsx-runtime", "wp-deprecated", "wp-dom", "wp-element", "wp-is-shallow-equal", "wp-keycodes", "wp-priority-queue", "wp-private-apis", "wp-undo-manager"}},
 	"wp-redux-routine":    {Src: "/wp-includes/js/dist/redux-routine.min.js"},
-	"wp-data":             {Src: "/wp-includes/js/dist/data.min.js", Deps: []string{"wp-compose", "wp-deprecated", "wp-element", "wp-is-shallow-equal", "wp-priority-queue", "wp-private-apis", "wp-redux-routine"}},
+	"wp-data":             {Src: "/wp-includes/js/dist/data.min.js", Deps: []string{"react-jsx-runtime", "wp-compose", "wp-deprecated", "wp-element", "wp-is-shallow-equal", "wp-priority-queue", "wp-private-apis", "wp-redux-routine"}},
+	"wp-data-controls":    {Src: "/wp-includes/js/dist/data-controls.min.js", Deps: []string{"wp-api-fetch", "wp-data", "wp-deprecated"}},
 	"wp-api-fetch":        {Src: "/wp-includes/js/dist/api-fetch.min.js", Deps: []string{"wp-hooks", "wp-i18n", "wp-private-apis", "wp-url"}},
 	"wp-date":             {Src: "/wp-includes/js/dist/date.min.js", Deps: []string{"moment", "wp-deprecated"}},
-	"wp-rich-text":        {Src: "/wp-includes/js/dist/rich-text.min.js", Deps: []string{"wp-a11y", "wp-deprecated", "wp-element", "wp-escape-html", "wp-i18n", "wp-keycodes", "wp-private-apis"}},
-	"wp-notices":          {Src: "/wp-includes/js/dist/notices.min.js", Deps: []string{"wp-a11y", "wp-data"}},
+	"wp-rich-text":        {Src: "/wp-includes/js/dist/rich-text.min.js", Deps: []string{"wp-a11y", "wp-compose", "wp-data", "wp-deprecated", "wp-dom", "wp-element", "wp-escape-html", "wp-i18n", "wp-keycodes", "wp-private-apis"}},
 	"wp-components":       {Src: "/wp-includes/js/dist/components.min.js", Deps: []string{"react", "react-dom", "react-jsx-runtime", "wp-a11y", "wp-compose", "wp-date", "wp-deprecated", "wp-dom", "wp-element", "wp-escape-html", "wp-hooks", "wp-html-entities", "wp-i18n", "wp-is-shallow-equal", "wp-keycodes", "wp-primitives", "wp-private-apis", "wp-rich-text", "wp-theme", "wp-warning"}},
-	"wp-core-data":        {Src: "/wp-includes/js/dist/core-data.min.js", Deps: []string{"wp-api-fetch", "wp-data", "wp-deprecated", "wp-html-entities", "wp-private-apis", "wp-url"}},
-	"wp-blocks":           {Src: "/wp-includes/js/dist/blocks.min.js", Deps: []string{"wp-blob", "wp-data", "wp-deprecated", "wp-dom", "wp-element", "wp-hooks", "wp-html-entities", "wp-i18n", "wp-is-shallow-equal", "wp-private-apis", "wp-rich-text", "wp-warning"}},
-	"wp-plugins":          {Src: "/wp-includes/js/dist/plugins.min.js", Deps: []string{"wp-compose", "wp-deprecated", "wp-element", "wp-hooks", "wp-is-shallow-equal", "wp-primitives"}},
-	"wp-preferences":      {Src: "/wp-includes/js/dist/preferences.min.js", Deps: []string{"wp-data", "wp-deprecated", "wp-private-apis"}},
+	"wp-notices":          {Src: "/wp-includes/js/dist/notices.min.js", Deps: []string{"react-jsx-runtime", "wp-components", "wp-data"}},
+	"wp-preferences-persistence": {Src: "/wp-includes/js/dist/preferences-persistence.min.js", Deps: []string{"wp-api-fetch"}},
+	"wp-preferences":      {Src: "/wp-includes/js/dist/preferences.min.js", Deps: []string{"react-jsx-runtime", "wp-a11y", "wp-components", "wp-compose", "wp-data", "wp-deprecated", "wp-element", "wp-i18n", "wp-preferences-persistence", "wp-primitives", "wp-private-apis"}},
+	"wp-upload-media":     {Src: "/wp-includes/js/dist/upload-media.min.js", Deps: []string{"react-jsx-runtime", "wp-blob", "wp-compose", "wp-data", "wp-element", "wp-i18n", "wp-private-apis", "wp-url"}},
+	"wp-block-serialization-default-parser": {Src: "/wp-includes/js/dist/block-serialization-default-parser.min.js"},
+	"wp-style-engine":     {Src: "/wp-includes/js/dist/style-engine.min.js"},
+	"wp-blocks":           {Src: "/wp-includes/js/dist/blocks.min.js", Deps: []string{"react-jsx-runtime", "wp-autop", "wp-blob", "wp-block-serialization-default-parser", "wp-data", "wp-deprecated", "wp-dom", "wp-element", "wp-hooks", "wp-html-entities", "wp-i18n", "wp-is-shallow-equal", "wp-private-apis", "wp-rich-text", "wp-shortcode", "wp-warning"}},
+	"wp-keyboard-shortcuts": {Src: "/wp-includes/js/dist/keyboard-shortcuts.min.js", Deps: []string{"react-jsx-runtime", "wp-data", "wp-element", "wp-keycodes"}},
+	"wp-commands":         {Src: "/wp-includes/js/dist/commands.min.js", Deps: []string{"react", "react-dom", "react-jsx-runtime", "wp-components", "wp-data", "wp-element", "wp-i18n", "wp-keyboard-shortcuts", "wp-preferences", "wp-primitives", "wp-private-apis"}},
+	"wp-block-editor":     {Src: "/wp-includes/js/dist/block-editor.min.js", Deps: []string{"react", "react-dom", "react-jsx-runtime", "wp-a11y", "wp-blob", "wp-block-serialization-default-parser", "wp-blocks", "wp-commands", "wp-components", "wp-compose", "wp-data", "wp-date", "wp-deprecated", "wp-dom", "wp-element", "wp-hooks", "wp-html-entities", "wp-i18n", "wp-is-shallow-equal", "wp-keyboard-shortcuts", "wp-keycodes", "wp-notices", "wp-preferences", "wp-primitives", "wp-priority-queue", "wp-private-apis", "wp-rich-text", "wp-style-engine", "wp-theme", "wp-token-list", "wp-upload-media", "wp-url", "wp-warning"}},
+	"wp-core-data":        {Src: "/wp-includes/js/dist/core-data.min.js", Deps: []string{"react-jsx-runtime", "wp-api-fetch", "wp-block-editor", "wp-blocks", "wp-compose", "wp-data", "wp-deprecated", "wp-element", "wp-hooks", "wp-html-entities", "wp-i18n", "wp-private-apis", "wp-rich-text", "wp-undo-manager", "wp-url", "wp-warning"}},
+	"wp-media-utils":      {Src: "/wp-includes/js/dist/media-utils.min.js", Deps: []string{"react", "react-dom", "react-jsx-runtime", "wp-a11y", "wp-api-fetch", "wp-blob", "wp-components", "wp-compose", "wp-core-data", "wp-data", "wp-date", "wp-deprecated", "wp-element", "wp-i18n", "wp-keycodes", "wp-notices", "wp-preferences", "wp-primitives", "wp-private-apis", "wp-rich-text", "wp-theme", "wp-url", "wp-warning"}},
+	"wp-plugins":          {Src: "/wp-includes/js/dist/plugins.min.js", Deps: []string{"react-jsx-runtime", "wp-compose", "wp-deprecated", "wp-element", "wp-hooks", "wp-is-shallow-equal", "wp-primitives"}},
 	"wp-viewport":         {Src: "/wp-includes/js/dist/viewport.min.js", Deps: []string{"wp-compose", "wp-data", "wp-element"}},
 	"wp-wordcount":        {Src: "/wp-includes/js/dist/wordcount.min.js"},
-	"wp-commands":         {Src: "/wp-includes/js/dist/commands.min.js", Deps: []string{"react-jsx-runtime", "wp-components", "wp-data", "wp-element", "wp-i18n", "wp-keyboard-shortcuts", "wp-keycodes", "wp-primitives", "wp-private-apis"}},
-	"wp-router":           {Src: "/wp-includes/js/dist/router.min.js", Deps: []string{"react-jsx-runtime", "wp-element", "wp-private-apis", "wp-url"}},
+	"wp-router":           {Src: "/wp-includes/js/dist/router.min.js", Deps: []string{"react-jsx-runtime", "wp-compose", "wp-element", "wp-private-apis", "wp-url"}},
+	"wp-core-commands":    {Src: "/wp-includes/js/dist/core-commands.min.js", Deps: []string{"react-jsx-runtime", "wp-commands", "wp-compose", "wp-core-data", "wp-data", "wp-element", "wp-html-entities", "wp-i18n", "wp-primitives", "wp-private-apis", "wp-router", "wp-url"}},
 	"wp-shortcode":        {Src: "/wp-includes/js/dist/shortcode.min.js"},
 	"wp-autop":            {Src: "/wp-includes/js/dist/autop.min.js"},
 	"wp-token-list":       {Src: "/wp-includes/js/dist/token-list.min.js"},
-	"wp-keyboard-shortcuts": {Src: "/wp-includes/js/dist/keyboard-shortcuts.min.js", Deps: []string{"wp-data", "wp-element", "wp-keycodes"}},
+	"wp-server-side-render": {Src: "/wp-includes/js/dist/server-side-render.min.js", Deps: []string{"react-jsx-runtime", "wp-api-fetch", "wp-blocks", "wp-components", "wp-compose", "wp-data", "wp-element", "wp-i18n", "wp-url"}},
+	"wp-patterns":         {Src: "/wp-includes/js/dist/patterns.min.js", Deps: []string{"react", "react-dom", "react-jsx-runtime", "wp-a11y", "wp-block-editor", "wp-blocks", "wp-components", "wp-compose", "wp-core-data", "wp-data", "wp-element", "wp-html-entities", "wp-i18n", "wp-notices", "wp-primitives", "wp-private-apis", "wp-theme", "wp-url"}},
+	"wp-widgets":          {Src: "/wp-includes/js/dist/widgets.min.js", Deps: []string{"react-jsx-runtime", "wp-api-fetch", "wp-block-editor", "wp-blocks", "wp-components", "wp-compose", "wp-core-data", "wp-data", "wp-element", "wp-i18n", "wp-notices", "wp-primitives"}},
+	"wp-editor":           {Src: "/wp-includes/js/dist/editor.min.js", Deps: []string{"react", "react-dom", "react-jsx-runtime", "wp-a11y", "wp-api-fetch", "wp-blob", "wp-block-editor", "wp-block-serialization-default-parser", "wp-blocks", "wp-commands", "wp-components", "wp-compose", "wp-core-data", "wp-data", "wp-date", "wp-deprecated", "wp-dom", "wp-element", "wp-hooks", "wp-html-entities", "wp-i18n", "wp-keyboard-shortcuts", "wp-keycodes", "wp-media-utils", "wp-notices", "wp-patterns", "wp-plugins", "wp-preferences", "wp-primitives", "wp-private-apis", "wp-rich-text", "wp-server-side-render", "wp-style-engine", "wp-theme", "wp-upload-media", "wp-url", "wp-viewport", "wp-warning", "wp-wordcount"}},
 }
 
 func emitCoreStyleDeps(b *strings.Builder, styles []lifecycle.EnqueuedAsset, scripts []lifecycle.EnqueuedAsset) {
@@ -330,7 +357,7 @@ func emitCoreScriptDeps(b *strings.Builder, scripts []lifecycle.EnqueuedAsset, r
 		emit("jquery")
 	}
 	for _, sc := range scripts {
-		if _, isCore := coreWPScripts[sc.Handle]; isCore && sc.Src == "" {
+		if _, isCore := coreWPScripts[sc.Handle]; isCore {
 			emit(sc.Handle)
 		}
 		for _, dep := range sc.Deps {
@@ -340,18 +367,83 @@ func emitCoreScriptDeps(b *strings.Builder, scripts []lifecycle.EnqueuedAsset, r
 	return emitted
 }
 
+// orderPluginScripts topologically sorts plugin-enqueued scripts by their declared Deps
+// and promotes any footer script depended upon by a head script to the head (mirroring WP_Scripts::all_deps).
+func orderPluginScripts(scripts []lifecycle.EnqueuedAsset) []lifecycle.EnqueuedAsset {
+	if len(scripts) <= 1 {
+		return scripts
+	}
+	byHandle := make(map[string]lifecycle.EnqueuedAsset, len(scripts))
+	for _, sc := range scripts {
+		if _, exists := byHandle[sc.Handle]; !exists {
+			byHandle[sc.Handle] = sc
+		}
+	}
+	forceHead := make(map[string]bool)
+	var markHead func(h string)
+	markHead = func(h string) {
+		if forceHead[h] {
+			return
+		}
+		forceHead[h] = true
+		if sc, ok := byHandle[h]; ok {
+			for _, d := range sc.Deps {
+				markHead(d)
+			}
+		}
+	}
+	for _, sc := range scripts {
+		if !sc.InFooter {
+			markHead(sc.Handle)
+		}
+	}
+	out := make([]lifecycle.EnqueuedAsset, 0, len(scripts))
+	seen := make(map[string]bool, len(scripts))
+	visiting := make(map[string]bool)
+	var visit func(h string)
+	visit = func(h string) {
+		if seen[h] || visiting[h] {
+			return
+		}
+		sc, ok := byHandle[h]
+		if !ok {
+			return
+		}
+		visiting[h] = true
+		for _, dep := range sc.Deps {
+			visit(dep)
+		}
+		visiting[h] = false
+		seen[h] = true
+		if forceHead[h] && sc.InFooter {
+			sc.InFooter = false
+		}
+		out = append(out, sc)
+	}
+	for _, sc := range scripts {
+		visit(sc.Handle)
+	}
+	return out
+}
+
 func renderPluginAssetsHead(res *lifecycle.AdminPageResult, restNonce string) string {
+	head, _ := renderPluginAssetsHeadTracked(res, restNonce)
+	return head
+}
+
+func renderPluginAssetsHeadTracked(res *lifecycle.AdminPageResult, restNonce string) (string, map[string]bool) {
 	var b strings.Builder
 	// Expose standard WordPress admin JS globals (ajaxurl, wpApiSettings, wp.i18n) for interactive plugin UIs
 	fmt.Fprintf(&b, `<script>window.ajaxurl="/wp-admin/admin-ajax.php";window.wpApiSettings={root:"/wp-json/",nonce:%q,versionString:"wp/v2/"};window.wp=window.wp||{};window.wp.i18n=window.wp.i18n||{__:function(t){return t;},_x:function(t){return t;},_n:function(s,p,n){return n===1?s:p;},_nx:function(s,p,n){return n===1?s:p;},sprintf:function(f){var a=Array.prototype.slice.call(arguments,1),i=0;return String(f).replace(/%%[sd]/g,function(){return i<a.length?a[i++]:"";});},setLocaleData:function(){}};</script>`+"\n", restNonce)
 	if res == nil {
 		emitCoreStyleDeps(&b, nil, nil)
-		return b.String()
+		return b.String(), nil
 	}
+	orderedScripts := orderPluginScripts(res.Scripts)
 	// Resolve and load WordPress Core stylesheets & script dependencies in topological order
 	// before any plugin assets execute.
-	emitCoreStyleDeps(&b, res.Styles, res.Scripts)
-	emittedCore := emitCoreScriptDeps(&b, res.Scripts, restNonce)
+	emitCoreStyleDeps(&b, res.Styles, orderedScripts)
+	emittedCore := emitCoreScriptDeps(&b, orderedScripts, restNonce)
 	for _, st := range res.Styles {
 		if st.Src != "" {
 			media := st.Media
@@ -379,33 +471,46 @@ func renderPluginAssetsHead(res *lifecycle.AdminPageResult, restNonce string) st
 		fmt.Fprintf(&b, `<script id="%s-js-extra">var %s = %s;</script>`+"\n",
 			content.EscAttr(loc.Handle), loc.ObjectName, string(raw))
 	}
-	// Head scripts (inFooter == false)
-	for _, sc := range res.Scripts {
+	// Head scripts (inFooter == false): never re-emit core script src tags already emitted above
+	// (prevents duplicate loading of wp-private-apis, wp-data, wp-core-data/Yjs!).
+	for _, sc := range orderedScripts {
 		if sc.InFooter {
 			continue
 		}
-		if emittedCore[sc.Handle] && sc.Src == "" {
-			// Core script tag already emitted; still flush any plugin-attached inline scripts
+		if emittedCore[sc.Handle] {
 			writeScriptTag(&b, lifecycle.EnqueuedAsset{Handle: sc.Handle}, res.InlineScripts[sc.Handle])
 			continue
 		}
+		emittedCore[sc.Handle] = true
 		writeScriptTag(&b, sc, res.InlineScripts[sc.Handle])
 	}
 	if strings.TrimSpace(res.HeadHTML) != "" {
 		b.WriteString(res.HeadHTML)
 		b.WriteString("\n")
 	}
-	return b.String()
+	return b.String(), emittedCore
 }
 
-func renderPluginAssetsFooter(res *lifecycle.AdminPageResult) string {
+func renderPluginAssetsFooter(res *lifecycle.AdminPageResult, alreadyEmitted ...map[string]bool) string {
 	if res == nil {
 		return ""
 	}
+	var emitted map[string]bool
+	if len(alreadyEmitted) > 0 {
+		emitted = alreadyEmitted[0]
+	}
 	var b strings.Builder
-	for _, sc := range res.Scripts {
+	for _, sc := range orderPluginScripts(res.Scripts) {
 		if !sc.InFooter {
 			continue
+		}
+		if emitted != nil && emitted[sc.Handle] {
+			// Core/head script tag already emitted; still flush any plugin-attached inline scripts once
+			writeScriptTag(&b, lifecycle.EnqueuedAsset{Handle: sc.Handle}, res.InlineScripts[sc.Handle])
+			continue
+		}
+		if emitted != nil {
+			emitted[sc.Handle] = true
 		}
 		writeScriptTag(&b, sc, res.InlineScripts[sc.Handle])
 	}
@@ -460,8 +565,8 @@ func formatEmbeddedNotices(noticesHTML string) string {
 // inside GoPress's React 19 Admin SPA iframe (?embedded=1), preserving WP CSS conventions,
 // plugin styles/scripts, form submissions, and intra-admin navigation.
 func renderEmbeddedPluginScreen(siteName, pageTitle, restNonce, noticesHTML, bodyHTML string, res *lifecycle.AdminPageResult, darkMode bool) string {
-	headAssets := renderPluginAssetsHead(res, restNonce)
-	footerAssets := renderPluginAssetsFooter(res)
+	headAssets, emittedScripts := renderPluginAssetsHeadTracked(res, restNonce)
+	footerAssets := renderPluginAssetsFooter(res, emittedScripts)
 	formattedNotices := formatEmbeddedNotices(noticesHTML)
 	themeAttr := "light"
 	if darkMode {

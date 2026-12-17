@@ -5,10 +5,48 @@
  */
 
 import { PhpArray, PhpGenerator, Ref, SlotRef, VarRef, deref, dirtyTrackerBox, isRef, phpArrKV, phpClone, phpIterKV, phpIterVals, phpList, phpMarkByRef, phpObj } from "./array.ts";
-import { arrGetStr, arrIssetStr, arrSetStr, arrSetStrFresh, phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpKeyExists, phpNum, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSet2, phpSet3, phpSetPath, phpSetPropOwn, phpSetPropScalar, phpStr, phpStrictEq, phpVal } from "./coercion.ts";
+import { arrGetStr, arrIssetStr, arrSetStr, arrSetStrFresh, phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpCastObject, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpKeyExists, phpNum, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSet2, phpSet3, phpSetPath, phpSetPropOwn, phpSetPropScalar, phpStr, phpStrictEq, phpVal } from "./coercion.ts";
 import { buildPhpStdlib, formatPhpDate, phpUnserialize } from "./stdlib.ts";
 import { installReflectionClasses } from "./reflection.ts";
 import { jsProfOn, profCount } from "./prof.ts";
+
+// SliceVM's SES Lockdown verifies after every request that no JS built-in intrinsic constructor
+// or prototype was mutated (even with non-enumerable properties, even though Object.isExtensible()
+// reports true inside the isolate). Never attach GoPress caches (__gp_io_cache, __gp_me_cache,
+// __gp_init_statics, __gp_tracked) to any JS intrinsic.
+const JS_INTRINSICS = new Set<any>([
+  Object, Object.prototype,
+  Array, Array.prototype,
+  Function, Function.prototype,
+  String, String.prototype,
+  Number, Number.prototype,
+  Boolean, Boolean.prototype,
+  Symbol, Symbol.prototype,
+  Date, Date.prototype,
+  RegExp, RegExp.prototype,
+  Error, Error.prototype,
+  TypeError, TypeError.prototype,
+  RangeError, RangeError.prototype,
+  SyntaxError, SyntaxError.prototype,
+  ReferenceError, ReferenceError.prototype,
+  URIError, URIError.prototype,
+  EvalError, EvalError.prototype,
+  Map, Map.prototype,
+  Set, Set.prototype,
+  WeakMap, WeakMap.prototype,
+  WeakSet, WeakSet.prototype,
+  Promise, Promise.prototype,
+  ArrayBuffer, ArrayBuffer.prototype,
+  DataView, DataView.prototype,
+  Int8Array, Uint8Array, Uint8ClampedArray,
+  Int16Array, Uint16Array, Int32Array, Uint32Array,
+  Float32Array, Float64Array,
+  JSON, Math, Reflect, Proxy, globalThis,
+]);
+
+export function isJsIntrinsic(v: any): boolean {
+  return JS_INTRINSICS.has(v);
+}
 
 export class PhpExitSignal {
   readonly code: number;
@@ -44,7 +82,7 @@ function findMethodOnTarget(target: any, mKey: string, name: string): { owner: a
   return null;
 }
 
-export function phpMethod(obj: any, name: string, args: any[]): any {
+export function phpMethod(obj: any, name: string, args: any[], boundThis?: any): any {
   if (jsProfOn) profCount("php.phpMethod");
   obj = deref(obj);
   if (obj === null || obj === undefined) return null;
@@ -58,6 +96,15 @@ export function phpMethod(obj: any, name: string, args: any[]): any {
   if (typeof obj === "object" && typeof obj.constructor === "function" && obj.constructor !== Object) {
     const staticHit = findMethodOnTarget(obj.constructor, mKey, name);
     if (staticHit) return staticHit.fn.apply(staticHit.owner, args);
+  }
+  // In PHP, calling a non-static method via `self::fn()` / `static::fn()` / `Class::fn()` from inside
+  // an instance method invokes the prototype method with the current `$this` receiver preserved!
+  if (typeof obj === "function" && obj.prototype) {
+    const recv = deref(boundThis);
+    if (recv && typeof recv === "object") {
+      const protoHit = findMethodOnTarget(obj.prototype, mKey, name);
+      if (protoHit) return protoHit.fn.apply(recv, args);
+    }
   }
   // PHP Magic Methods: __callStatic (when target is a class constructor) or __call (instance)
   if (typeof obj === "function") {
@@ -84,8 +131,8 @@ export function phpMethod(obj: any, name: string, args: any[]): any {
 
 // Closure-free fallback helper for direct method dispatch:
 // `(obj.__m_foo ?? phpMethodFn(obj, "foo")).call(obj, ...args)` — only invoked on the ~0.1% slow path!
-export function phpMethodFn(obj: any, name: string): (...args: any[]) => any {
-  return (...args: any[]) => phpMethod(obj, name, args);
+export function phpMethodFn(obj: any, name: string, boundThis?: any): (...args: any[]) => any {
+  return (...args: any[]) => phpMethod(obj, name, args, boundThis);
 }
 
 /**
@@ -310,8 +357,9 @@ export class PhpContext {
     });
     this.defineFn("get_class", (obj?: any) => {
       obj = deref(obj);
-      if (!obj || typeof obj !== "object") return false;
+      if (!obj || typeof obj !== "object" || obj instanceof PhpArray || Array.isArray(obj)) return false;
       if (obj.constructor?.__php_meta?.n) return obj.constructor.__php_meta.n;
+      if (!obj.constructor || obj.constructor === Object || obj.constructor === this.classes.get("stdclass")) return "stdClass";
       for (const [k, c] of this.classes.entries()) {
         if (obj.constructor === c) return k;
       }
@@ -473,7 +521,10 @@ export class PhpContext {
     this.defineFn("trigger_error", () => true);
 
     // Core Built-in PHP Classes
-    class PhpStdClass { [key: string]: any; }
+    class PhpStdClass {
+      static __php_meta = { n: "stdClass" };
+      [key: string]: any;
+    }
     class PhpException extends Error {
       code: number;
       previous: any = null;
@@ -685,7 +736,7 @@ export class PhpContext {
         // Ultra-fast monomorphic own/prototype exact-case check (95%+ hit rate, 0 prototype walks!)
         if (typeof obj[mKey] === "function" || typeof obj[m] === "function") return true;
         const ctor = obj.constructor;
-        if (ctor && ctor !== Object) {
+        if (ctor && !JS_INTRINSICS.has(ctor)) {
           let meCache: Map<string, boolean> | undefined = Object.prototype.hasOwnProperty.call(ctor, "__gp_me_cache")
             ? ctor.__gp_me_cache
             : undefined;
@@ -1187,9 +1238,11 @@ export class PhpContext {
           initList.push([k, desc.value, "val"]);
         }
       }
-      try {
-        Object.defineProperty(cls, "__gp_init_statics", { value: initList, enumerable: false, configurable: true });
-      } catch {}
+      if (!JS_INTRINSICS.has(cls)) {
+        try {
+          Object.defineProperty(cls, "__gp_init_statics", { value: initList, enumerable: false, configurable: true });
+        } catch {}
+      }
     }
     this.classes.set(name.replace(/^\\+/, "").toLowerCase(), cls);
   }
@@ -1298,7 +1351,7 @@ export class PhpContext {
     if (t !== "object") return false;
     // Ultra-fast per-constructor memoized path for string class/interface checks (30,000+ calls/req in Elementor/WC)
     const ctor = val.constructor;
-    if (typeof clsOrName === "string" && ctor && ctor !== Object) {
+    if (typeof clsOrName === "string" && ctor && !JS_INTRINSICS.has(ctor)) {
       let ioCache: Map<string, boolean> | undefined = Object.prototype.hasOwnProperty.call(ctor, "__gp_io_cache")
         ? ctor.__gp_io_cache
         : undefined;
@@ -1329,6 +1382,9 @@ export class PhpContext {
     const clean = rawName.charCodeAt(0) === 92 ? rawName.replace(/^\\+/, "") : rawName;
     const low = clean.toLowerCase();
     if (!low) return false;
+    if (low === "stdclass") {
+      if ((!ctor || ctor === Object) && !(val instanceof PhpArray) && !Array.isArray(val)) return true;
+    }
     if (low === "throwable" || low === "exception" || low === "error") {
       if (val instanceof Error) return true;
     }
@@ -1550,7 +1606,7 @@ export class PhpContext {
 const LAZY_RT_NAMES = [
   "PhpArray", "PhpContext", "PhpExitSignal", "PhpGenerator", "Ref", "SlotRef", "VarRef",
   "arrGetStr", "arrIssetStr", "arrSetStr", "arrSetStrFresh",
-  "deref", "isRef", "phpAdd", "phpArrKV", "phpArrayIsset", "phpArrayUnset", "phpBool", "phpClassOf",
+  "deref", "isRef", "phpAdd", "phpArrKV", "phpArrayIsset", "phpArrayUnset", "phpBool", "phpCastObject", "phpClassOf",
   "phpClone", "phpConcat", "phpCount", "phpEmpty", "phpEq", "phpFloat", "phpGet", "phpInt",
   "phpIsArray", "phpIsBool", "phpIsInt", "phpIsNull", "phpIsObject", "phpIsString", "phpIsset", "phpIterKV", "phpIterVals", "phpKeyExists",
   "phpList", "phpMarkByRef", "phpMethod", "phpMethodFn", "phpMethodHasByRef", "phpNum", "phpObj", "phpParentCall",
@@ -1561,7 +1617,7 @@ const LAZY_RT_NAMES = [
 const LAZY_RT_VALS = [
   PhpArray, PhpContext, PhpExitSignal, PhpGenerator, Ref, SlotRef, VarRef,
   arrGetStr, arrIssetStr, arrSetStr, arrSetStrFresh,
-  deref, isRef, phpAdd, phpArrKV, phpArrayIsset, phpArrayUnset, phpBool, phpClassOf,
+  deref, isRef, phpAdd, phpArrKV, phpArrayIsset, phpArrayUnset, phpBool, phpCastObject, phpClassOf,
   phpClone, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt,
   phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpIterKV, phpIterVals, phpKeyExists,
   phpList, phpMarkByRef, phpMethod, phpMethodFn, phpMethodHasByRef, phpNum, phpObj, phpParentCall,
@@ -1576,5 +1632,5 @@ export function compileLazyModule(jsBody: string): PhpModuleFn {
 }
 
 export * from "./array.ts";
-export { arrGetStr, arrIssetStr, arrSetStr, arrSetStrFresh, dirtyPropObjs, newPropObjs, phpCount, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpKeyExists, phpSet2, phpSet3, phpSetPropOwn, phpSetPropScalar, phpStrictEq } from "./coercion.ts";
+export { arrGetStr, arrIssetStr, arrSetStr, arrSetStrFresh, dirtyPropObjs, newPropObjs, phpCastObject, phpCount, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpKeyExists, phpSet2, phpSet3, phpSetPropOwn, phpSetPropScalar, phpStrictEq } from "./coercion.ts";
 export * from "./stdlib.ts";
