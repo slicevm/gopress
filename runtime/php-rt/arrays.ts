@@ -2,10 +2,23 @@
  * @gopress/php-rt — General PHP Array Built-ins
  */
 
-import { PhpArray, normalizePhpKey, deref, phpObj } from "./array.ts";
+import { PhpArray, normalizePhpKey, deref, phpListDirect, phpObj } from "./array.ts";
 import { phpBool, phpEq, phpInt, phpStr } from "./coercion.ts";
+import { jsProfOn, profCount } from "./prof.ts";
 
-export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): Record<string, (...args: any[]) => any> {
+export function buildArrayStdlib(
+  callCallable: (cb: any, args: any[]) => any,
+  resolveCallable?: (cb: any) => ((...args: any[]) => any) | null,
+): Record<string, (...args: any[]) => any> {
+  const toFn = (cb: any): ((...args: any[]) => any) | null => {
+    if (!cb) return null;
+    if (typeof cb === "function") return cb;
+    if (resolveCallable) {
+      const r = resolveCallable(cb);
+      if (r) return r;
+    }
+    return (...args: any[]) => callCallable(cb, args);
+  };
   const count = (v: any) => {
     v = deref(v);
     if (v instanceof PhpArray) return v.length;
@@ -70,48 +83,75 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
     array_keys: (arr, ...rest) => {
       const d = deref(arr);
       const a = d instanceof PhpArray ? d : PhpArray.from(d);
-      const out = new PhpArray();
       if (rest.length === 0) {
-        a.forEach((_, k) => out.pushFresh(k));
-        return out;
+        return phpListDirect(a.keys(), false);
       }
       const needle = deref(rest[0]);
       const isStrict = rest.length >= 2 ? phpBool(rest[1]) : false;
-      a.forEach((v, k) => {
-        const dv = deref(v);
-        if (isStrict ? dv === needle : phpEq(dv, needle)) out.pushFresh(k);
-      });
-      return out;
+      const out: any[] = [];
+      if (a._list !== null) {
+        const l = a._list;
+        for (let i = 0; i < l.length; i++) {
+          const dv = deref(l[i]);
+          if (isStrict ? dv === needle : phpEq(dv, needle)) out.push(i);
+        }
+      } else if (a._obj !== null) {
+        const o = a._obj;
+        for (const k in o) {
+          const dv = deref(o[k]);
+          if (isStrict ? dv === needle : phpEq(dv, needle)) out.push(k);
+        }
+      } else {
+        a.forEach((v, k) => {
+          const dv = deref(v);
+          if (isStrict ? dv === needle : phpEq(dv, needle)) out.push(k);
+        });
+      }
+      return phpListDirect(out, false);
     },
     array_values: (arr) => {
       const d = deref(arr);
       const a = d instanceof PhpArray ? d : PhpArray.from(d);
-      const out = new PhpArray();
-      a.forEach((v) => out.pushFresh(v));
-      return out;
+      return phpListDirect(a.values(), a._hasChildArr);
     },
     array_merge: (...arrs) => {
+      if (jsProfOn) profCount("arr.array_merge");
       const n = arrs.length;
       if (n === 0) return new PhpArray();
-      // Ultra-fast 2-arg null-proto spread path (11.8x faster than Map for-of in SliceVM Boa!):
+      // Ultra-fast 2-arg paths (packed _list concat & null-proto _obj spread, preserving _hasChildArr!):
       if (n === 2) {
         const a = deref(arrs[0]);
         const b = deref(arrs[1]);
         if (a instanceof PhpArray && b instanceof PhpArray) {
-          if (a.length === 0) return b._obj !== null ? phpObj({ __proto__: null, ...b._obj }, b._len) : b.clone();
-          if (b.length === 0) return a._obj !== null ? phpObj({ __proto__: null, ...a._obj }, a._len) : a.clone();
+          if (a.length === 0) {
+            if (b._list !== null) return phpListDirect(b._list.slice(), b._hasChildArr);
+            if (b._obj !== null) return phpObj({ __proto__: null, ...b._obj }, b._len, b._hasChildArr);
+            return b.clone();
+          }
+          if (b.length === 0) {
+            if (a._list !== null) return phpListDirect(a._list.slice(), a._hasChildArr);
+            if (a._obj !== null) return phpObj({ __proto__: null, ...a._obj }, a._len, a._hasChildArr);
+            return a.clone();
+          }
           if (a._obj !== null && b._obj !== null) {
-            return phpObj({ __proto__: null, ...a._obj, ...b._obj });
+            return phpObj({ __proto__: null, ...a._obj, ...b._obj }, undefined, a._hasChildArr || b._hasChildArr);
+          }
+          if (a._list !== null && b._list !== null) {
+            return phpListDirect(a._list.concat(b._list), a._hasChildArr || b._hasChildArr);
           }
         }
       }
       let allObj = true;
+      let allList = true;
+      let anyChild = false;
       const resolved: PhpArray[] = [];
       for (let i = 0; i < n; i++) {
         const d = deref(arrs[i]);
         const a = d instanceof PhpArray ? d : PhpArray.from(d);
         if (a.length === 0) continue;
         if (a._obj === null) allObj = false;
+        if (a._list === null) allList = false;
+        if (a._hasChildArr) anyChild = true;
         resolved.push(a);
       }
       if (resolved.length === 0) return new PhpArray();
@@ -120,14 +160,31 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
         for (let i = 0; i < resolved.length; i++) {
           Object.assign(merged, resolved[i]._obj);
         }
-        return phpObj(merged);
+        return phpObj(merged, undefined, anyChild);
+      }
+      if (allList) {
+        const outList: any[] = [];
+        for (let i = 0; i < resolved.length; i++) {
+          const l = resolved[i]._list!;
+          for (let j = 0; j < l.length; j++) outList.push(l[j]);
+        }
+        return phpListDirect(outList, anyChild);
       }
       const out = new PhpArray();
       for (let i = 0; i < resolved.length; i++) {
-        resolved[i].forEach((v, k) => {
-          if (typeof k === "number") out.pushFresh(v);
-          else out.setFresh(k, v);
-        });
+        const r = resolved[i];
+        if (r._list !== null) {
+          const l = r._list;
+          for (let j = 0; j < l.length; j++) out.pushFresh(l[j]);
+        } else if (r._obj !== null) {
+          const o = r._obj;
+          for (const k in o) out.setFresh(k, o[k]);
+        } else {
+          r.forEach((v, k) => {
+            if (typeof k === "number") out.pushFresh(v);
+            else out.setFresh(k, v);
+          });
+        }
       }
       return out;
     },
@@ -203,22 +260,79 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
       return out;
     },
     array_map: (cb, arr) => {
+      const d = deref(arr);
+      const a = d instanceof PhpArray ? d : PhpArray.from(d);
+      const fn = toFn(cb);
+      if (a._list !== null) {
+        const l = a._list;
+        const n = l.length;
+        const out = new Array(n);
+        for (let i = 0; i < n; i++) out[i] = fn ? fn(l[i]) : l[i];
+        return phpListDirect(out);
+      }
+      if (a._obj !== null) {
+        const src = a._obj;
+        const dst: Record<string, any> = Object.create(null);
+        let hasChild = false;
+        for (const k in src) {
+          const r = fn ? fn(src[k]) : src[k];
+          if (r instanceof PhpArray) hasChild = true;
+          dst[k] = r;
+        }
+        return phpObj(dst, a._len, hasChild);
+      }
       const out = new PhpArray();
-      for (const [k, v] of PhpArray.from(deref(arr)).entries()) {
-        out.set(k, cb ? callCallable(cb, [v]) : v);
+      for (const [k, v] of a.entries()) {
+        out.setFresh(k, fn ? fn(v) : v);
       }
       return out;
     },
     array_filter: (arr, cb?, mode = 0) => {
-      const out = new PhpArray();
+      const d = deref(arr);
+      const a = d instanceof PhpArray ? d : PhpArray.from(d);
+      const fn = toFn(cb);
       const m = phpInt(mode);
-      for (const [k, v] of PhpArray.from(deref(arr)).entries()) {
+      if (a._obj !== null) {
+        const src = a._obj;
+        const dst: Record<string, any> = Object.create(null);
+        let len = 0;
+        let hasChild = false;
+        for (const k in src) {
+          const v = src[k];
+          let keep: boolean;
+          if (!fn) keep = phpBool(v);
+          else if (m === 2) keep = phpBool(fn(k));
+          else if (m === 1) keep = phpBool(fn(v, k));
+          else keep = phpBool(fn(v));
+          if (keep) {
+            dst[k] = v;
+            len++;
+            if (v instanceof PhpArray) hasChild = true;
+          }
+        }
+        return phpObj(dst, len, hasChild);
+      }
+      const out = new PhpArray();
+      if (a._list !== null) {
+        const l = a._list;
+        for (let i = 0; i < l.length; i++) {
+          const v = l[i];
+          let keep: boolean;
+          if (!fn) keep = phpBool(v);
+          else if (m === 2) keep = phpBool(fn(i));
+          else if (m === 1) keep = phpBool(fn(v, i));
+          else keep = phpBool(fn(v));
+          if (keep) out.setFresh(i, v);
+        }
+        return out;
+      }
+      for (const [k, v] of a.entries()) {
         let keep: boolean;
-        if (!cb) keep = phpBool(v);
-        else if (m === 2) keep = phpBool(callCallable(cb, [k]));
-        else if (m === 1) keep = phpBool(callCallable(cb, [v, k]));
-        else keep = phpBool(callCallable(cb, [v]));
-        if (keep) out.set(k, v);
+        if (!fn) keep = phpBool(v);
+        else if (m === 2) keep = phpBool(fn(k));
+        else if (m === 1) keep = phpBool(fn(v, k));
+        else keep = phpBool(fn(v));
+        if (keep) out.setFresh(k, v);
       }
       return out;
     },
@@ -413,25 +527,36 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
     usort: (arrRef, cb) => {
       const arr = deref(arrRef);
       if (!(arr instanceof PhpArray)) return false;
-      const vals = arr.values().sort((a, b) => phpInt(callCallable(cb, [a, b])));
-      for (const k of arr.keys()) arr.unset(k);
-      for (const v of vals) arr.push(v);
+      const vals = arr.values();
+      if (vals.length > 1) {
+        const fn = toFn(cb);
+        if (fn) vals.sort((a, b) => phpInt(fn(a, b)));
+      }
+      arr.replaceWithList(vals);
       return true;
     },
     uasort: (arrRef, cb) => {
       const arr = deref(arrRef);
       if (!(arr instanceof PhpArray)) return false;
-      const entries = arr.entries().sort((a, b) => phpInt(callCallable(cb, [a[1], b[1]])));
-      for (const k of arr.keys()) arr.unset(k);
-      for (const [k, v] of entries) arr.set(k, v);
+      const entries = arr.entries();
+      if (entries.length > 1) {
+        const fn = toFn(cb);
+        if (fn) entries.sort((a, b) => phpInt(fn(a[1], b[1])));
+      }
+      arr.clear();
+      for (let i = 0; i < entries.length; i++) arr.set(entries[i][0], entries[i][1]);
       return true;
     },
     uksort: (arrRef, cb) => {
       const arr = deref(arrRef);
       if (!(arr instanceof PhpArray)) return false;
-      const entries = arr.entries().sort((a, b) => phpInt(callCallable(cb, [a[0], b[0]])));
-      for (const k of arr.keys()) arr.unset(k);
-      for (const [k, v] of entries) arr.set(k, v);
+      const entries = arr.entries();
+      if (entries.length > 1) {
+        const fn = toFn(cb);
+        if (fn) entries.sort((a, b) => phpInt(fn(a[0], b[0])));
+      }
+      arr.clear();
+      for (let i = 0; i < entries.length; i++) arr.set(entries[i][0], entries[i][1]);
       return true;
     },
     array_replace: (...arrs) => {
@@ -440,14 +565,22 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
         const a = deref(arrs[0]);
         const b = deref(arrs[1]);
         if (a instanceof PhpArray && b instanceof PhpArray && a._obj !== null && b._obj !== null) {
-          return phpObj({ __proto__: null, ...a._obj, ...b._obj });
+          return phpObj({ __proto__: null, ...a._obj, ...b._obj }, undefined, a._hasChildArr || b._hasChildArr);
         }
       }
       const out = new PhpArray();
       for (let i = 0; i < n; i++) {
         const d = deref(arrs[i]);
         const a = d instanceof PhpArray ? d : PhpArray.from(d);
-        a.forEach((v, k) => out.setFresh(k, v));
+        if (a._list !== null) {
+          const l = a._list;
+          for (let j = 0; j < l.length; j++) out.setFresh(j, l[j]);
+        } else if (a._obj !== null) {
+          const o = a._obj;
+          for (const k in o) out.setFresh(k, o[k]);
+        } else {
+          a.forEach((v, k) => out.setFresh(k, v));
+        }
       }
       return out;
     },
@@ -499,31 +632,74 @@ export function buildArrayStdlib(callCallable: (cb: any, args: any[]) => any): R
       return acc;
     },
     array_reduce: (arr, cb, init = null) => {
+      const d = deref(arr);
+      const a = d instanceof PhpArray ? d : PhpArray.from(d);
+      const fn = toFn(cb);
       let acc = init;
-      for (const v of PhpArray.from(deref(arr)).values()) acc = callCallable(cb, [acc, v]);
+      if (!fn) return acc;
+      if (a._list !== null) {
+        const l = a._list;
+        for (let i = 0; i < l.length; i++) acc = fn(acc, l[i]);
+        return acc;
+      }
+      if (a._obj !== null) {
+        const o = a._obj;
+        for (const k in o) acc = fn(acc, o[k]);
+        return acc;
+      }
+      for (const v of a.rawValues()) acc = fn(acc, v);
       return acc;
     },
     array_walk: (arrRef, cb, userData?) => {
       const arr = deref(arrRef);
       if (!(arr instanceof PhpArray)) return false;
+      const fn = toFn(cb);
+      if (!fn) return true;
+      const hasExtra = userData !== undefined;
+      if (arr._list !== null) {
+        const l = arr._list;
+        for (let i = 0; i < l.length; i++) {
+          if (hasExtra) fn(l[i], i, userData);
+          else fn(l[i], i);
+        }
+        return true;
+      }
+      if (arr._obj !== null) {
+        const o = arr._obj;
+        for (const k in o) {
+          if (hasExtra) fn(o[k], k, userData);
+          else fn(o[k], k);
+        }
+        return true;
+      }
       for (const [k, v] of arr.entries()) {
-        if (userData !== undefined) callCallable(cb, [v, k, userData]);
-        else callCallable(cb, [v, k]);
+        if (hasExtra) fn(v, k, userData);
+        else fn(v, k);
       }
       return true;
     },
     array_key_first: (arr) => {
-      const ks = PhpArray.from(deref(arr)).keys();
+      const d = deref(arr);
+      const a = d instanceof PhpArray ? d : PhpArray.from(d);
+      if (a._list !== null) return a._list.length > 0 ? 0 : null;
+      if (a._obj !== null) {
+        for (const k in a._obj) return k;
+        return null;
+      }
+      const ks = a.keys();
       return ks.length > 0 ? ks[0] : null;
     },
     array_key_last: (arr) => {
-      const ks = PhpArray.from(deref(arr)).keys();
+      const d = deref(arr);
+      const a = d instanceof PhpArray ? d : PhpArray.from(d);
+      if (a._list !== null) return a._list.length > 0 ? a._list.length - 1 : null;
+      const ks = a.keys();
       return ks.length > 0 ? ks[ks.length - 1] : null;
     },
     array_is_list: (arr) => {
-      const ks = PhpArray.from(deref(arr)).keys();
-      for (let i = 0; i < ks.length; i++) if (ks[i] !== i) return false;
-      return true;
+      const d = deref(arr);
+      const a = d instanceof PhpArray ? d : PhpArray.from(d);
+      return a.isList();
     },
     array_change_key_case: (arr, cs = 0) => {
       const out = new PhpArray();

@@ -1,11 +1,14 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +36,24 @@ type HostCallResponse struct {
 	Error string `json:"error,omitempty"`
 }
 
+// metaValuesIdentical returns true only when an existing stored meta value is type- and
+// value-identical to the incoming value (so `"1"` != `1` and `""` != `false`).
+func metaValuesIdentical(cur, next any) bool {
+	if cur == nil || next == nil {
+		return cur == nil && next == nil
+	}
+	if reflect.TypeOf(cur) == reflect.TypeOf(next) && reflect.DeepEqual(cur, next) {
+		return true
+	}
+	// If existing meta is a string (e.g. SQLite TEXT column), only match if incoming is also an identical string.
+	cs, cOK := cur.(string)
+	ns, nOK := next.(string)
+	if cOK && nOK {
+		return cs == ns
+	}
+	return false
+}
+
 // HandleHostCall dispatches generic WordPress Core API calls from SliceVM isolates into GoPress Core.
 // Principle: 100% general WordPress API surface — ZERO plugin- or theme-specific branches.
 func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCallResponse {
@@ -40,8 +61,13 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 	if p == nil {
 		p = map[string]any{}
 	}
-	// Conditional no-op writes (update_option, delete_*_meta) record impurity ONLY if a row actually changed.
-	deferRecord := req.Op == "update_option" || req.Op == "delete_post_meta" || req.Op == "delete_term_meta" || req.Op == "delete_user_meta"
+	noopCoalesce := os.Getenv("GOPRESS_MEMO_NOOP_COALESCE") != "0"
+	// Conditional no-op writes record impurity ONLY if a row/file/event/cache-key actually changed.
+	deferRecord := req.Op == "update_option" ||
+		req.Op == "delete_post_meta" || req.Op == "delete_term_meta" || req.Op == "delete_user_meta" ||
+		(noopCoalesce && (req.Op == "add_option" || req.Op == "delete_option" || req.Op == "wp_unschedule_event" ||
+			req.Op == "wp_cache_delete" || req.Op == "wpdb_query" || req.Op == "wpdb_update" || req.Op == "wpdb_delete" ||
+			req.Op == "update_post_meta" || req.Op == "update_term_meta" || req.Op == "update_user_meta" || req.Op == "write_upload_file"))
 	if !deferRecord {
 		if rc := RequestContextFrom(ctx); rc != nil {
 			if ps := rc.CurrentPurityScope(); ps != nil {
@@ -56,22 +82,56 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		return wrapResp(val, err)
 
 	case "update_option":
-		changed, err := e.Options.UpdateChanged(ctx, strArg(p, "name"), p["value"])
+		optName := strArg(p, "name")
+		changed, err := e.Options.UpdateChanged(ctx, optName, p["value"])
 		if changed || err != nil {
+			if rc := RequestContextFrom(ctx); rc != nil {
+				if ps := rc.CurrentPurityScope(); ps != nil {
+					if debugPurity {
+						log.Printf("[purity-debug] host_op=update_option changed=%v name=%s", changed, optName)
+					}
+					ps.MarkImpure(ImpureOptionWrite)
+				}
+			}
+		} else if e.MemoCache != nil {
+			e.MemoCache.RecordNoopWriteCoalesced()
+		}
+		return wrapResp(changed, err)
+
+	case "add_option":
+		added, err := e.Options.Add(ctx, strArg(p, "name"), p["value"], strArg(p, "autoload"))
+		if noopCoalesce {
+			if added || err != nil {
+				if rc := RequestContextFrom(ctx); rc != nil {
+					if ps := rc.CurrentPurityScope(); ps != nil {
+						ps.MarkImpure(ImpureOptionWrite)
+					}
+				}
+			} else if e.MemoCache != nil {
+				e.MemoCache.RecordNoopWriteCoalesced()
+			}
+		}
+		return wrapResp(added, err)
+
+	case "delete_option":
+		optName := strArg(p, "name")
+		if noopCoalesce {
+			sentinel := struct{}{}
+			if cur, gErr := e.Options.Get(ctx, optName, sentinel); gErr == nil && cur == sentinel {
+				if e.MemoCache != nil {
+					e.MemoCache.RecordNoopWriteCoalesced()
+				}
+				return wrapResp(false, nil)
+			}
+		}
+		err := e.Options.Delete(ctx, optName)
+		if noopCoalesce {
 			if rc := RequestContextFrom(ctx); rc != nil {
 				if ps := rc.CurrentPurityScope(); ps != nil {
 					ps.MarkImpure(ImpureOptionWrite)
 				}
 			}
 		}
-		return wrapResp(changed, err)
-
-	case "add_option":
-		added, err := e.Options.Add(ctx, strArg(p, "name"), p["value"], strArg(p, "autoload"))
-		return wrapResp(added, err)
-
-	case "delete_option":
-		err := e.Options.Delete(ctx, strArg(p, "name"))
 		return wrapResp(err == nil, err)
 
 	case "get_transient":
@@ -140,7 +200,19 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		if e.Cache == nil {
 			return wrapResp(false, nil)
 		}
-		return wrapResp(e.Cache.Delete(strArg(p, "key"), strArg(p, "group")), nil)
+		deleted := e.Cache.Delete(strArg(p, "key"), strArg(p, "group"))
+		if noopCoalesce {
+			if deleted {
+				if rc := RequestContextFrom(ctx); rc != nil {
+					if ps := rc.CurrentPurityScope(); ps != nil {
+						ps.MarkImpure(ImpureCacheWrite)
+					}
+				}
+			} else if e.MemoCache != nil {
+				e.MemoCache.RecordNoopWriteCoalesced()
+			}
+		}
+		return wrapResp(deleted, nil)
 
 	case "wp_cache_flush":
 		if e.Cache == nil {
@@ -180,7 +252,19 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 			return wrapResp(false, nil)
 		}
 		args, _ := p["args"].([]any)
-		return wrapResp(e.Cron.UnscheduleEvent(ctx, strArg(p, "hook"), args...), nil)
+		removed := e.Cron.UnscheduleEvent(ctx, strArg(p, "hook"), args...)
+		if noopCoalesce {
+			if removed {
+				if rc := RequestContextFrom(ctx); rc != nil {
+					if ps := rc.CurrentPurityScope(); ps != nil {
+						ps.MarkImpure(ImpureCronWrite)
+					}
+				}
+			} else if e.MemoCache != nil {
+				e.MemoCache.RecordNoopWriteCoalesced()
+			}
+		}
+		return wrapResp(removed, nil)
 
 	case "wp_unschedule_hook":
 		if e.Cron == nil {
@@ -378,10 +462,44 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		return wrapResp(val, err)
 
 	case "update_post_meta":
-		err := e.Repo.UpdatePostMeta(ctx, int64Arg(p, "post_id"), strArg(p, "key"), p["value"])
+		pid := int64Arg(p, "post_id")
+		mkey := strArg(p, "key")
+		mval := p["value"]
+		if noopCoalesce && mkey != "_edit_lock" {
+			if cur, gErr := e.Repo.GetPostMeta(ctx, pid, mkey, true); gErr == nil && cur != nil && metaValuesIdentical(cur, mval) {
+				if e.MemoCache != nil {
+					e.MemoCache.RecordNoopWriteCoalesced()
+				}
+				return wrapResp(false, nil)
+			}
+		}
+		err := e.Repo.UpdatePostMeta(ctx, pid, mkey, mval)
 		if err == nil {
-			e.Versions.BumpPosts()
-			e.PurgePageCache()
+			if mkey == "_edit_lock" {
+				// Advisory WordPress post-editor lock timestamp: persist to DB without purging
+				// unrelated frontend caches or poisoning purity; memoized editor hits refresh it live in Go.
+				if rc := RequestContextFrom(ctx); rc != nil {
+					if ps := rc.CurrentPurityScope(); ps != nil {
+						ps.RecordEditLock(pid)
+					}
+				}
+			} else {
+				if noopCoalesce {
+					if rc := RequestContextFrom(ctx); rc != nil {
+						if ps := rc.CurrentPurityScope(); ps != nil {
+							ps.MarkImpure(ImpureDBWrite)
+						}
+					}
+				}
+				e.Versions.BumpPosts()
+				e.PurgePageCache()
+			}
+		} else if noopCoalesce {
+			if rc := RequestContextFrom(ctx); rc != nil {
+				if ps := rc.CurrentPurityScope(); ps != nil {
+					ps.MarkImpure(ImpureDBWrite)
+				}
+			}
 		}
 		return wrapResp(err == nil, err)
 
@@ -458,7 +576,25 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		return wrapResp(val, err)
 
 	case "update_term_meta":
-		err := e.Repo.UpdateTermMeta(ctx, int64Arg(p, "term_id"), strArg(p, "key"), p["value"])
+		tid := int64Arg(p, "term_id")
+		mkey := strArg(p, "key")
+		mval := p["value"]
+		if noopCoalesce {
+			if cur, gErr := e.Repo.GetTermMeta(ctx, tid, mkey, true); gErr == nil && cur != nil && metaValuesIdentical(cur, mval) {
+				if e.MemoCache != nil {
+					e.MemoCache.RecordNoopWriteCoalesced()
+				}
+				return wrapResp(false, nil)
+			}
+		}
+		err := e.Repo.UpdateTermMeta(ctx, tid, mkey, mval)
+		if noopCoalesce {
+			if rc := RequestContextFrom(ctx); rc != nil {
+				if ps := rc.CurrentPurityScope(); ps != nil {
+					ps.MarkImpure(ImpureDBWrite)
+				}
+			}
+		}
 		if err == nil {
 			e.Versions.BumpTerms()
 		}
@@ -494,7 +630,25 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		return wrapResp(val, err)
 
 	case "update_user_meta":
-		err := e.Auth.UpdateUserMeta(ctx, int64Arg(p, "user_id"), strArg(p, "key"), p["value"])
+		uid := int64Arg(p, "user_id")
+		mkey := strArg(p, "key")
+		mval := p["value"]
+		if noopCoalesce {
+			if cur, gErr := e.Auth.GetUserMeta(ctx, uid, mkey, true); gErr == nil && cur != nil && metaValuesIdentical(cur, mval) {
+				if e.MemoCache != nil {
+					e.MemoCache.RecordNoopWriteCoalesced()
+				}
+				return wrapResp(false, nil)
+			}
+		}
+		err := e.Auth.UpdateUserMeta(ctx, uid, mkey, mval)
+		if noopCoalesce {
+			if rc := RequestContextFrom(ctx); rc != nil {
+				if ps := rc.CurrentPurityScope(); ps != nil {
+					ps.MarkImpure(ImpureDBWrite)
+				}
+			}
+		}
 		if err == nil {
 			e.Versions.BumpUsers()
 		}
@@ -693,13 +847,44 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 				}
 				return wrapResp(map[string]any{"rows": rows, "rows_affected": int64(len(rows)), "insert_id": int64(0)}, nil)
 			}
+			if strings.HasPrefix(trimmedUpper, "CREATE TABLE ") && e.WPDB.Driver() == "sqlite" {
+				// Route MySQL-dialect plugin CREATE TABLE DDL through DBDelta so SQLite creates
+				// the table cleanly once instead of rejecting AUTO_INCREMENT/ENGINE and retrying every request.
+				if _, err := e.WPDB.DBDelta(ctx, []string{sqlStr}, true); err != nil {
+					return wrapResp(nil, err)
+				}
+				e.Versions.BumpRawDB()
+				if noopCoalesce {
+					if rc := RequestContextFrom(ctx); rc != nil {
+						if ps := rc.CurrentPurityScope(); ps != nil {
+							ps.MarkImpure(ImpureDBWrite)
+						}
+					}
+				}
+				return wrapResp(map[string]any{"rows_affected": int64(0), "insert_id": int64(0)}, nil)
+			}
 			res, err := e.WPDB.Exec(ctx, sqlStr, args...)
 			if err != nil {
 				return wrapResp(nil, err)
 			}
-			e.Versions.BumpRawDB()
 			aff, _ := res.RowsAffected()
 			insID, _ := res.LastInsertId()
+			isDDL := strings.HasPrefix(trimmedUpper, "CREATE ") || strings.HasPrefix(trimmedUpper, "ALTER ") || strings.HasPrefix(trimmedUpper, "DROP ") || strings.HasPrefix(trimmedUpper, "TRUNCATE ")
+			if aff > 0 || isDDL {
+				e.Versions.BumpRawDB()
+				if noopCoalesce {
+					if rc := RequestContextFrom(ctx); rc != nil {
+						if ps := rc.CurrentPurityScope(); ps != nil {
+							if debugPurity {
+								log.Printf("[purity-debug] host_op=wpdb_query aff=%d sql=%q", aff, strings.Join(strings.Fields(sqlStr), " "))
+							}
+							ps.MarkImpure(ImpureDBWrite)
+						}
+					}
+				}
+			} else if noopCoalesce && e.MemoCache != nil {
+				e.MemoCache.RecordNoopWriteCoalesced()
+			}
 			return wrapResp(map[string]any{"rows_affected": aff, "insert_id": insID}, nil)
 		default:
 			rows, err := e.WPDB.GetResults(ctx, sqlStr, args...)
@@ -748,8 +933,17 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		data, _ := p["data"].(map[string]any)
 		where, _ := p["where"].(map[string]any)
 		aff, err := e.WPDB.Update(ctx, tbl, data, where)
-		if err == nil {
+		if err == nil && aff > 0 {
 			e.Versions.BumpRawDB()
+			if noopCoalesce {
+				if rc := RequestContextFrom(ctx); rc != nil {
+					if ps := rc.CurrentPurityScope(); ps != nil {
+						ps.MarkImpure(ImpureDBWrite)
+					}
+				}
+			}
+		} else if err == nil && aff == 0 && noopCoalesce && e.MemoCache != nil {
+			e.MemoCache.RecordNoopWriteCoalesced()
 		}
 		return wrapResp(aff, err)
 
@@ -763,8 +957,17 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		}
 		where, _ := p["where"].(map[string]any)
 		aff, err := e.WPDB.Delete(ctx, tbl, where)
-		if err == nil {
+		if err == nil && aff > 0 {
 			e.Versions.BumpRawDB()
+			if noopCoalesce {
+				if rc := RequestContextFrom(ctx); rc != nil {
+					if ps := rc.CurrentPurityScope(); ps != nil {
+						ps.MarkImpure(ImpureDBWrite)
+					}
+				}
+			}
+		} else if err == nil && aff == 0 && noopCoalesce && e.MemoCache != nil {
+			e.MemoCache.RecordNoopWriteCoalesced()
 		}
 		return wrapResp(aff, err)
 
@@ -923,6 +1126,20 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 	case "register_block_type":
 		return wrapResp(true, nil)
 
+	case "batch_register":
+		if rawItems, ok := p["items"].([]any); ok {
+			for _, it := range rawItems {
+				if m, ok := it.(map[string]any); ok {
+					subOp, _ := m["op"].(string)
+					subParams, _ := m["params"].(map[string]any)
+					if subOp != "" && subOp != "batch_register" {
+						_ = e.HandleHostCall(ctx, HostCallRequest{Op: subOp, Params: subParams})
+					}
+				}
+			}
+		}
+		return wrapResp(true, nil)
+
 	case "load_textdomain":
 		domain := strArg(p, "domain")
 		searchDir := strArg(p, "dir")
@@ -970,11 +1187,26 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		if len(data) > 4<<20 {
 			return HostCallResponse{OK: false, Error: "upload asset exceeds 4MB limit"}
 		}
+		if noopCoalesce {
+			if existing, rErr := os.ReadFile(dst); rErr == nil && bytes.Equal(existing, []byte(data)) {
+				if e.MemoCache != nil {
+					e.MemoCache.RecordNoopWriteCoalesced()
+				}
+				return wrapResp(len(data), nil)
+			}
+		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return wrapResp(nil, err)
 		}
 		if err := os.WriteFile(dst, []byte(data), 0o644); err != nil {
 			return wrapResp(nil, err)
+		}
+		if noopCoalesce {
+			if rc := RequestContextFrom(ctx); rc != nil {
+				if ps := rc.CurrentPurityScope(); ps != nil {
+					ps.MarkImpure(ImpureFSWrite)
+				}
+			}
 		}
 		return wrapResp(len(data), nil)
 

@@ -51,6 +51,8 @@ func (h *Handler) serveStatus(w http.ResponseWriter, _ *http.Request) {
 		"shortcodes":     h.engine.Shortcodes.Tags(),
 		"rest_namespaces": h.engine.REST.Namespaces(),
 		"slicevm":        rtStats,
+		"page_cache":     h.engine.PageCache.Stats(),
+		"memo_cache":     h.engine.MemoCache.Stats(),
 		"security": map[string]any{
 			"sql_parameterized":   true,
 			"safe_php_unserialize": true,
@@ -299,13 +301,17 @@ async function refreshAll() {
   const st = await (await fetch('/_gopress/api/status')).json();
   oracleOrigin = st.oracle_url || oracleOrigin;
   const sl = st.slicevm || {};
+  const mc = st.memo_cache || {};
   document.getElementById('statusBox').innerHTML =
     kv('DB Driver', st.db_driver) +
     kv('Active Theme', st.active_theme) +
     kv('Active Plugins', (st.active_plugins || []).length) +
     kv('SliceVM Runtime', sl.runtime || 'Fallback (No .cas loaded)') +
     kv('Last Isolate Time', sl.last_isolate_us ? sl.last_isolate_us + ' us' : 'n/a') +
-    kv('Last Fuel Used', sl.last_fuel_used ?? 'n/a');
+    kv('Last Fuel Used', sl.last_fuel_used ?? 'n/a') +
+    kv('MemoCache (Hits / Coalesced)', (mc.hits || 0) + ' / ' + (mc.coalesced || 0)) +
+    kv('No-Op Writes Coalesced', mc.noop_writes_coalesced || 0) +
+    kv('Nonce Templates / Guard Rejects', (mc.nonce_template_hits || 0) + ' / ' + (mc.nonce_guard_rejections || 0));
 
   const sec = st.security || {};
   document.getElementById('secBox').innerHTML =

@@ -3,11 +3,13 @@ package lifecycle
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -43,12 +45,37 @@ type cachedRESTResponse struct {
 	NonceTemplates []string          `json:"nt,omitempty"`
 }
 
+// bootNoncePrefix is a per-process 64-bit CSPRNG prefix for nonce-placeholder sentinels.
+// Strictly alphanumeric + underscore so it is 100% invariant under esc_html, esc_attr,
+// urlencode, and JSON encoding, and unguessable by untrusted user content.
+var bootNoncePrefix = func() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "__GP_NS_fallback_"
+	}
+	return "__GP_NS_" + hex.EncodeToString(b[:]) + "_"
+}()
+
+func nonceSentinel(idx int) string {
+	return fmt.Sprintf("%s%d__", bootNoncePrefix, idx)
+}
+
+func nonceSplitEnabled() bool {
+	return os.Getenv("GOPRESS_MEMO_NONCE_SPLIT") != "0"
+}
+
 // templateNonces replaces any generated 10-char WordPress nonce tokens present in body with unique
-// sentinels so pure outputs containing nonces can be cached safely and re-hydrated with fresh nonces.
-// Unused nonces (generated in admin_init/hooks but never emitted into body) are safely ignored.
+// per-boot CSPRNG sentinels so pure outputs containing nonces can be cached safely and re-hydrated
+// with fresh user-bound nonces. Unused nonces (generated in hooks but never emitted) are ignored.
 func templateNonces(body string, created []NonceRecord) (templated string, actions []string, ok bool) {
 	if len(created) == 0 {
 		return body, nil, true
+	}
+	if !nonceSplitEnabled() {
+		return "", nil, false
+	}
+	if strings.Contains(body, bootNoncePrefix) {
+		return "", nil, false
 	}
 	out := body
 	seenTok := make(map[string]int, len(created))
@@ -63,10 +90,7 @@ func templateNonces(body string, created []NonceRecord) (templated string, actio
 			continue
 		}
 		idx := len(actions)
-		sentinel := fmt.Sprintf("{{__GP_NONCE_%d__}}", idx)
-		if strings.Contains(out, sentinel) {
-			return "", nil, false
-		}
+		sentinel := nonceSentinel(idx)
 		out = strings.ReplaceAll(out, rec.Token, sentinel)
 		seenTok[rec.Token] = idx
 		actions = append(actions, rec.Action)
@@ -74,7 +98,8 @@ func templateNonces(body string, created []NonceRecord) (templated string, actio
 	return out, actions, true
 }
 
-// injectFreshNonces substitutes every nonce sentinel with a newly generated user-bound WordPress nonce.
+// injectFreshNonces substitutes every nonce sentinel with a newly generated user-bound WordPress nonce
+// and runs a fail-closed leak guard ensuring zero raw placeholders ever escape to the wire.
 func (e *Engine) injectFreshNonces(body string, actions []string, user *auth.User) string {
 	if len(actions) == 0 || e.Auth == nil {
 		return body
@@ -84,12 +109,27 @@ func (e *Engine) injectFreshNonces(body string, actions []string, user *auth.Use
 		uid = user.ID
 	}
 	now := time.Now()
-	out := body
+	pairs := make([]string, 0, len(actions)*2)
 	for i, act := range actions {
 		fresh := e.Auth.CreateNonce(act, uid, "", now)
-		out = strings.ReplaceAll(out, fmt.Sprintf("{{__GP_NONCE_%d__}}", i), fresh)
+		pairs = append(pairs, nonceSentinel(i), fresh)
+	}
+	out := strings.NewReplacer(pairs...).Replace(body)
+	if e.MemoCache != nil {
+		e.MemoCache.RecordNonceTemplateHit(len(actions))
 	}
 	return out
+}
+
+// HasLeakedNonceSentinel returns true if any raw boot nonce sentinel survived stamping (fail-closed guard).
+func (e *Engine) HasLeakedNonceSentinel(out string) bool {
+	if strings.Contains(out, bootNoncePrefix) {
+		if e.MemoCache != nil {
+			e.MemoCache.RecordNonceGuardRejection()
+		}
+		return true
+	}
+	return false
 }
 
 func (e *Engine) pluginsHash() string {
@@ -103,11 +143,149 @@ func (e *Engine) pluginsHash() string {
 }
 
 func (e *Engine) memoVersionStamp() string {
+	return e.MemoVersionStamp()
+}
+
+// MemoVersionStamp returns the canonical multi-domain data epoch string used to key L0/L1/L2 caches.
+func (e *Engine) MemoVersionStamp() string {
 	var optVer uint64
 	if e.Options != nil {
 		optVer = e.Options.Version()
 	}
 	return e.Versions.Stamp(optVer, e.pluginsHash())
+}
+
+type cachedAdminPage struct {
+	ResultJSON      string   `json:"r"`
+	NonceTemplates  []string `json:"nt,omitempty"`
+	EditLockPostIDs []int64  `json:"el,omitempty"`
+}
+
+func (e *Engine) AdminPageMemoKey(req AdminPageRequest) string {
+	if e.MemoCache == nil || !e.MemoCache.Enabled() {
+		return ""
+	}
+	if req.Method != "" && req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return ""
+	}
+	if req.PageSlug == "" {
+		return ""
+	}
+	for k, v := range req.Headers {
+		if strings.EqualFold(k, "Cache-Control") && (strings.Contains(strings.ToLower(v), "no-cache") || strings.Contains(strings.ToLower(v), "no-store")) {
+			return ""
+		}
+	}
+	keys := make([]string, 0, len(req.GetParams))
+	for k := range req.GetParams {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var qb strings.Builder
+	for _, k := range keys {
+		qb.WriteString(k)
+		qb.WriteByte('=')
+		qb.WriteString(req.GetParams[k])
+		qb.WriteByte('&')
+	}
+	return fmt.Sprintf("admin:%s:%s:%s:%s:%s",
+		req.PageSlug, req.PageNow, shortSHA256(qb.String()), e.MemoVersionStamp(), memoUserScope(req.User))
+}
+
+// HydrateCachedAdminPage decodes a cached admin page payload, stamps fresh user-bound nonces,
+// verifies fail-closed that no raw sentinel leaked, and refreshes advisory _edit_lock post meta.
+func (e *Engine) HydrateCachedAdminPage(ctx context.Context, raw []byte, req AdminPageRequest) (*AdminPageResult, bool) {
+	var cached cachedAdminPage
+	if json.Unmarshal(raw, &cached) != nil || cached.ResultJSON == "" {
+		return nil, false
+	}
+	stamped := e.injectFreshNonces(cached.ResultJSON, cached.NonceTemplates, req.User)
+	if e.HasLeakedNonceSentinel(stamped) {
+		return nil, false
+	}
+	var res AdminPageResult
+	if json.Unmarshal([]byte(stamped), &res) != nil {
+		return nil, false
+	}
+	if len(cached.EditLockPostIDs) > 0 && req.User != nil && e.Repo != nil {
+		lockVal := fmt.Sprintf("%d:%d", time.Now().Unix(), req.User.ID)
+		for _, pid := range cached.EditLockPostIDs {
+			_ = e.Repo.UpdatePostMeta(ctx, pid, "_edit_lock", lockVal)
+		}
+	}
+	return &res, true
+}
+
+// LookupCachedAdminPage retrieves a purity-memoized plugin admin page (such as Elementor Settings,
+// Elementor Site Builder shell, or WooCommerce admin screens), stamps fresh per-user nonces across
+// all HTML/script/localized fields, and refreshes any advisory _edit_lock post timestamps in Go.
+func (e *Engine) LookupCachedAdminPage(ctx context.Context, req AdminPageRequest) (*AdminPageResult, string, bool) {
+	key := e.AdminPageMemoKey(req)
+	if key == "" {
+		return nil, "", false
+	}
+	raw, ok := e.MemoCache.Get(key)
+	if !ok {
+		return nil, key, false
+	}
+	res, ok := e.HydrateCachedAdminPage(ctx, raw, req)
+	if !ok {
+		return nil, key, false
+	}
+	return res, key, true
+}
+
+// StoreCachedAdminPage persists a pure (modulo nonces & advisory _edit_lock) AdminPageResult into MemoCache
+// and returns the marshaled bytes for SingleFlight publication.
+func (e *Engine) StoreCachedAdminPage(key string, res *AdminPageResult, ps *PurityScope) ([]byte, bool) {
+	if e.MemoCache == nil || !e.MemoCache.Enabled() || key == "" || res == nil {
+		return nil, false
+	}
+	if !res.Found || res.Redirect != nil || (res.StatusCode >= 400 && res.StatusCode != 0) || strings.TrimSpace(res.HTML) == "" {
+		return nil, false
+	}
+	for _, h := range res.ResponseHeaders {
+		if strings.EqualFold(h.Name, "Set-Cookie") {
+			e.MemoCache.RecordImpure("set_cookie")
+			return nil, false
+		}
+	}
+	for k := range res.Headers {
+		if strings.EqualFold(k, "Set-Cookie") {
+			e.MemoCache.RecordImpure("set_cookie")
+			return nil, false
+		}
+	}
+	if ps == nil || !ps.IsPureExceptNonces() {
+		if ps != nil && !ps.IsPure() {
+			e.MemoCache.RecordImpure(ps.Reason().String())
+		}
+		return nil, false
+	}
+	rawRes, err := json.Marshal(res)
+	if err != nil {
+		return nil, false
+	}
+	if ps.HasEscapedDateIn(string(rawRes)) {
+		ps.MarkImpure(ImpureNonDeterministic)
+		e.MemoCache.RecordImpure(ps.Reason().String())
+		return nil, false
+	}
+	templated, nonceActs, okT := templateNonces(string(rawRes), ps.CreatedNoncesSnapshot())
+	if !okT {
+		e.MemoCache.RecordImpure("nonce_collision")
+		return nil, false
+	}
+	entry := cachedAdminPage{
+		ResultJSON:      templated,
+		NonceTemplates:  nonceActs,
+		EditLockPostIDs: ps.EditLockPostIDs(),
+	}
+	if blob, err := json.Marshal(entry); err == nil {
+		e.MemoCache.Set(key, blob)
+		return blob, true
+	}
+	return nil, false
 }
 
 func requestHasNoCacheHeader(r *http.Request) bool {
@@ -203,6 +381,9 @@ func (e *Engine) lookupCachedFrontRender(r *http.Request, wpq *query.WPQuery, us
 		return cachedFrontRender{}, key, false
 	}
 	entry.HTML = e.injectFreshNonces(entry.HTML, entry.NonceTemplates, user)
+	if e.HasLeakedNonceSentinel(entry.HTML) {
+		return cachedFrontRender{}, key, false
+	}
 	return entry, key, true
 }
 
@@ -215,6 +396,9 @@ func (e *Engine) storeCachedFrontRender(key, htmlOut, contentType string, hdrs [
 			e.MemoCache.RecordImpure("set_cookie")
 			return "IMPURE:set_cookie"
 		}
+	}
+	if ps != nil && ps.HasEscapedDateIn(htmlOut) {
+		ps.MarkImpure(ImpureNonDeterministic)
 	}
 	if ps == nil || !ps.IsPureExceptNonces() {
 		reason := "unknown"
@@ -268,10 +452,13 @@ func (e *Engine) applyMemoizedContentFilter(ctx context.Context, r *http.Request
 	if raw, ok := e.MemoCache.Get(key); ok {
 		var frag cachedFragment
 		if json.Unmarshal(raw, &frag) == nil {
-			if rc != nil && rc.Assets != nil && len(frag.AssetOps) > 0 {
-				rc.Assets.ReplayOps(frag.AssetOps)
+			stamped := e.injectFreshNonces(frag.Output, frag.NonceTemplates, user)
+			if !e.HasLeakedNonceSentinel(stamped) {
+				if rc != nil && rc.Assets != nil && len(frag.AssetOps) > 0 {
+					rc.Assets.ReplayOps(frag.AssetOps)
+				}
+				return stamped, "HIT", nil
 			}
-			return e.injectFreshNonces(frag.Output, frag.NonceTemplates, user), "HIT", nil
 		}
 	}
 
@@ -280,10 +467,13 @@ func (e *Engine) applyMemoizedContentFilter(ctx context.Context, r *http.Request
 		if raw, ok := wait(); ok {
 			var frag cachedFragment
 			if json.Unmarshal(raw, &frag) == nil {
-				if rc != nil && rc.Assets != nil && len(frag.AssetOps) > 0 {
-					rc.Assets.ReplayOps(frag.AssetOps)
+				stamped := e.injectFreshNonces(frag.Output, frag.NonceTemplates, user)
+				if !e.HasLeakedNonceSentinel(stamped) {
+					if rc != nil && rc.Assets != nil && len(frag.AssetOps) > 0 {
+						rc.Assets.ReplayOps(frag.AssetOps)
+					}
+					return stamped, "HIT", nil
 				}
-				return e.injectFreshNonces(frag.Output, frag.NonceTemplates, user), "HIT", nil
 			}
 		}
 		// Leader failed or was impure -> execute live
@@ -318,6 +508,9 @@ func (e *Engine) applyMemoizedContentFilter(ctx context.Context, r *http.Request
 	}
 	outStr, _ := v.(string)
 
+	if ps != nil && ps.HasEscapedDateIn(outStr) {
+		ps.MarkImpure(ImpureNonDeterministic)
+	}
 	if ps != nil && ps.IsPureExceptNonces() {
 		if templated, nonceActs, okT := templateNonces(outStr, ps.CreatedNoncesSnapshot()); okT {
 			var ops []assets.QueueOp
@@ -472,6 +665,20 @@ func (m *memoResponseRecorder) flushTo(w http.ResponseWriter, memoHdr string) {
 
 // serveMemoizedREST executes Layer 1B purity-tracked memoization for read-only GET/HEAD REST routes.
 func (e *Engine) serveMemoizedREST(ctx context.Context, restRoute string, w http.ResponseWriter, r *http.Request, reqHooks *hooks.Registry, curUser *auth.User) {
+	// Canonical WordPress rest_cookie_check_errors() BEFORE any cache lookup:
+	// an invalid or cross-user X-WP-Nonce/_wpnonce MUST always fail closed with 403.
+	if curUser != nil && e.Auth != nil {
+		presented := r.Header.Get("X-WP-Nonce")
+		if presented == "" {
+			presented = r.URL.Query().Get("_wpnonce")
+		}
+		if presented != "" && e.Auth.VerifyNonce(presented, "wp_rest", curUser.ID, "", time.Now()) == 0 {
+			w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":"rest_cookie_invalid_nonce","message":"Cookie check failed","data":{"status":403}}`))
+			return
+		}
+	}
 	rc := RequestContextFrom(ctx)
 	normRoute := "/" + strings.TrimLeft(restRoute, "/")
 	eligible := e.MemoCache != nil && e.MemoCache.Enabled() &&
@@ -514,6 +721,10 @@ func (e *Engine) serveMemoizedREST(ctx context.Context, restRoute string, w http
 		if len(cached.VerifiedNonces) > 0 && !e.verifyAllNoncesLive(cached.VerifiedNonces, reqNonces, curUser) {
 			return false
 		}
+		stamped := e.injectFreshNonces(cached.Body, cached.NonceTemplates, curUser)
+		if e.HasLeakedNonceSentinel(stamped) {
+			return false
+		}
 		for k, v := range cached.Headers {
 			w.Header().Set(k, v)
 		}
@@ -524,7 +735,7 @@ func (e *Engine) serveMemoizedREST(ctx context.Context, restRoute string, w http
 		if cached.Status > 0 && cached.Status != http.StatusOK {
 			w.WriteHeader(cached.Status)
 		}
-		_, _ = w.Write([]byte(e.injectFreshNonces(cached.Body, cached.NonceTemplates, curUser)))
+		_, _ = w.Write([]byte(stamped))
 		return true
 	}
 
@@ -573,6 +784,9 @@ func (e *Engine) serveMemoizedREST(ctx context.Context, restRoute string, w http
 		ps = rc.PopPurityScope()
 	}
 
+	if ps != nil && ps.HasEscapedDateIn(rec.body.String()) {
+		ps.MarkImpure(ImpureNonDeterministic)
+	}
 	hasSetCookie := len(rec.header.Values("Set-Cookie")) > 0
 	memoHdr := "MISS"
 	if rec.status == http.StatusOK && !hasSetCookie && rec.body.Len() > 0 && ps != nil && ps.IsPureExceptNonces() {
@@ -642,6 +856,10 @@ func (e *Engine) serveMemoizedPluginAjax(ctx context.Context, w http.ResponseWri
 		if !e.verifyAllNoncesLive(cached.VerifiedNonces, reqNonces, user) {
 			return false, "nonce_verify_failed:" + strings.Join(cached.VerifiedNonces, ",")
 		}
+		stamped := e.injectFreshNonces(cached.Body, cached.NonceTemplates, user)
+		if e.HasLeakedNonceSentinel(stamped) {
+			return false, "nonce_guard_rejected"
+		}
 		for _, h := range cached.Headers {
 			if h.Name != "" && !strings.EqualFold(h.Name, "Set-Cookie") {
 				w.Header().Set(h.Name, h.Value)
@@ -656,7 +874,7 @@ func (e *Engine) serveMemoizedPluginAjax(ctx context.Context, w http.ResponseWri
 		if cached.Status > 0 && cached.Status != http.StatusOK {
 			w.WriteHeader(cached.Status)
 		}
-		_, _ = w.Write([]byte(e.injectFreshNonces(cached.Body, cached.NonceTemplates, user)))
+		_, _ = w.Write([]byte(stamped))
 		return true, ""
 	}
 
@@ -725,6 +943,9 @@ func (e *Engine) serveMemoizedPluginAjax(ctx context.Context, w http.ResponseWri
 		}
 	}
 
+	if ps != nil && ps.HasEscapedDateIn(redactedBody) {
+		ps.MarkImpure(ImpureNonDeterministic)
+	}
 	memoHdr := "MISS"
 	verifiedActions := ps.VerifiedNonceActions()
 	// Fail-safe: never cache a POST that supplied a nonce field unless wp_verify_nonce was observed & recorded.

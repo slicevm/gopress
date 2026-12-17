@@ -2,10 +2,14 @@ package lifecycle
 
 import (
 	"fmt"
+	"log"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 )
+
+var debugPurity = os.Getenv("GOPRESS_DEBUG_PURITY") == "1"
 
 // ImpureReason is a bitmask of observed side effects or non-deterministic signals during an execution.
 type ImpureReason uint32
@@ -105,6 +109,8 @@ type PurityScope struct {
 	userScoped      bool
 	verifiedNonces  map[string]struct{}
 	createdNonces   []NonceRecord
+	editLockPostIDs []int64
+	dateVals        []string
 	rpcCount        int
 }
 
@@ -143,6 +149,34 @@ func (p *PurityScope) RecordVerifiedNonce(action string) {
 	}
 	p.verifiedNonces[action] = struct{}{}
 	p.mu.Unlock()
+}
+
+func (p *PurityScope) RecordEditLock(postID int64) {
+	if p == nil || postID <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, existing := range p.editLockPostIDs {
+		if existing == postID {
+			return
+		}
+	}
+	p.editLockPostIDs = append(p.editLockPostIDs, postID)
+}
+
+func (p *PurityScope) EditLockPostIDs() []int64 {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.editLockPostIDs) == 0 {
+		return nil
+	}
+	out := make([]int64, len(p.editLockPostIDs))
+	copy(out, p.editLockPostIDs)
+	return out
 }
 
 func (p *PurityScope) RecordCreatedNonce(action, token string) {
@@ -237,6 +271,8 @@ func (p *PurityScope) MergeFrom(child *PurityScope) {
 		cNonces = append(cNonces, a)
 	}
 	cCreated := append([]NonceRecord(nil), child.createdNonces...)
+	cLocks := append([]int64(nil), child.editLockPostIDs...)
+	cDates := append([]string(nil), child.dateVals...)
 	cRPCs := child.rpcCount
 	child.mu.Unlock()
 
@@ -254,8 +290,43 @@ func (p *PurityScope) MergeFrom(child *PurityScope) {
 	if len(cCreated) > 0 {
 		p.createdNonces = append(p.createdNonces, cCreated...)
 	}
+	for _, pid := range cLocks {
+		found := false
+		for _, ex := range p.editLockPostIDs {
+			if ex == pid {
+				found = true
+				break
+			}
+		}
+		if !found {
+			p.editLockPostIDs = append(p.editLockPostIDs, pid)
+		}
+	}
+	for _, dv := range cDates {
+		if len(p.dateVals) < 32 {
+			p.dateVals = append(p.dateVals, dv)
+		}
+	}
 	p.rpcCount += cRPCs
 	p.mu.Unlock()
+}
+
+// HasEscapedDateIn checks whether any current-time date()/gmdate() string generated during this scope
+// actually escaped into the rendered output body (value-taint check: internal comparisons like sale
+// schedules or cache expiry stay pure, while live clocks like `echo date('H:i:s')` stay impure!).
+func (p *PurityScope) HasEscapedDateIn(body string) bool {
+	if p == nil || body == "" {
+		return false
+	}
+	p.mu.Lock()
+	vals := append([]string(nil), p.dateVals...)
+	p.mu.Unlock()
+	for _, dv := range vals {
+		if len(dv) >= 4 && strings.Contains(body, dv) {
+			return true
+		}
+	}
+	return false
 }
 
 // MergeWorkerFlags folds worker-reported JS-side impurity flags (cookie/session/random/fs writes) into the scope.
@@ -276,7 +347,19 @@ func (p *PurityScope) MergeWorkerFlags(raw map[string]any) {
 	if b, _ := raw["wrote_fs"].(bool); b {
 		mask |= ImpureFSWrite
 	}
+	if rawDates, ok := raw["date_vals"].([]any); ok && len(rawDates) > 0 {
+		p.mu.Lock()
+		for _, item := range rawDates {
+			if s, okS := item.(string); okS && len(s) >= 2 && len(p.dateVals) < 32 {
+				p.dateVals = append(p.dateVals, s)
+			}
+		}
+		p.mu.Unlock()
+	}
 	if mask != ImpureNone {
+		if debugPurity {
+			log.Printf("[purity-debug] worker_flags=%v -> %s", raw, mask.String())
+		}
 		p.MarkImpure(mask)
 	}
 }
@@ -287,6 +370,9 @@ func (p *PurityScope) RecordHostOp(op string, params map[string]any) {
 		return
 	}
 	reason, userScoped := ClassifyHostOp(op, params)
+	if debugPurity && reason != ImpureNone && reason != ImpureNonceCreated {
+		log.Printf("[purity-debug] host_op=%s reason=%s params=%v", op, reason.String(), params)
+	}
 	p.mu.Lock()
 	p.rpcCount++
 	if reason != ImpureNone {
@@ -320,7 +406,9 @@ func ClassifyHostOp(op string, params map[string]any) (ImpureReason, bool) {
 		"enqueue_style", "enqueue_script", "register_style", "register_script",
 		"add_inline_style", "add_inline_script", "localize_script",
 		"wp_enqueue_style", "wp_enqueue_script", "wp_register_style", "wp_register_script",
-		"wp_add_inline_style", "wp_add_inline_script", "wp_localize_script":
+		"wp_add_inline_style", "wp_add_inline_script", "wp_localize_script",
+		"register_post_type", "register_taxonomy", "register_setting", "register_rest_route",
+		"register_block_type", "add_theme_support", "register_nav_menus", "batch_register":
 		return ImpureNone, false
 
 	// User-scoped pure reads (safe to cache, MUST be isolated per user)
@@ -368,12 +456,11 @@ func ClassifyHostOp(op string, params map[string]any) (ImpureReason, bool) {
 	case "write_upload_file", "delete_upload_file":
 		return ImpureFSWrite, false
 
-	// Redirect / header / registration side effects
+	// Redirect / header / dynamic rewrite side effects
 	case "wp_redirect", "set_header", "set_status",
-		"register_post_type", "register_taxonomy", "register_theme_support",
-		"register_shortcode", "register_rest_route", "add_hook",
+		"register_theme_support", "register_shortcode", "add_hook",
 		"add_rewrite_rule", "add_rewrite_tag", "add_rewrite_endpoint", "flush_rewrite_rules",
-		"register_setting", "unregister_setting", "register_block_type":
+		"unregister_setting":
 		return ImpureRedirectOrExit, false
 
 	default:

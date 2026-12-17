@@ -5,6 +5,7 @@
  */
 
 import { DirtyTracker, PhpArray, PhpContext, PhpExitSignal, compileLazyModule, createDirtyTracker, phpStr, setActiveDirtyTracker } from "../php-rt/context.ts";
+import { jsProfOn, profFormat, profNow, profReset } from "../php-rt/prof.ts";
 import { HostBridge } from "../wp-sdk/bridge.ts";
 import { RequestState, WP_Post, installWordPressAPI } from "../wp-sdk/wp_api.ts";
 
@@ -77,7 +78,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (code !== undefined) {
       prefetchedLazyCode.delete(vfsPath);
     } else {
-      const res = b.callHost("load_lazy_module", { path: vfsPath });
+      const res = b.callHost("load_lazy_module", { path: vfsPath, prefetch: true });
       if (res && typeof res.code === "string") {
         code = res.code;
         if (res.extra && typeof res.extra === "object") {
@@ -199,6 +200,12 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         } catch {}
         snap.objPropMap.set(obj, propsList);
         snap.objKeyMap.set(obj, keySet);
+      } else {
+        try {
+          if (!obj.__gp_tracked) {
+            Object.defineProperty(obj, "__gp_tracked", { value: true, enumerable: false, configurable: true });
+          }
+        } catch {}
       }
     }
   }
@@ -240,6 +247,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       }
     }
     scanReachableIntoSnap(snap, roots, seenObj, seenArr, targetCtx);
+    targetBridge.trackedStaticProps = snap.staticProps.map(([cls, k]) => [cls, k]);
     tracker.arrs.length = 0;
     tracker.propObjs.clear();
     tracker.newPropObjs.clear();
@@ -512,39 +520,44 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       }
     }
 
-    // 1. Load active plugins in WordPress canonical order
-    for (const p of bundle.pluginEntries) {
-      bridge.currentSource = `slicevm:plugin:${p.slug}`;
-      try {
-        ctx.requireFile(p.entry, true, true);
-      } catch (e) {
-        if (!(e instanceof PhpExitSignal)) {
-          // Non-fatal plugin boot isolation
+    // 1. Load active plugins in WordPress canonical order (batching registration RPCs into 1 host call)
+    bridge.beginBatchRegistrations();
+    try {
+      for (const p of bundle.pluginEntries) {
+        bridge.currentSource = `slicevm:plugin:${p.slug}`;
+        try {
+          ctx.requireFile(p.entry, true, true);
+        } catch (e) {
+          if (!(e instanceof PhpExitSignal)) {
+            // Non-fatal plugin boot isolation
+          }
         }
       }
-    }
-    try { ctx.callFn("do_action", ["plugins_loaded"]); } catch {}
-    try { ctx.callFn("do_action", ["wp_roles_init", ctx.callFn("wp_roles", [])]); } catch {}
+      try { ctx.callFn("do_action", ["plugins_loaded"]); } catch {}
+      try { ctx.callFn("do_action", ["wp_roles_init", ctx.callFn("wp_roles", [])]); } catch {}
 
-    // 2. Load active child theme functions.php, then parent theme functions.php (exact WP order)
-    if (bundle.themeFunctions) {
-      bridge.currentSource = `slicevm:theme:${bundle.themeSlug}`;
-      try {
-        ctx.requireFile(bundle.themeFunctions, true, true);
-      } catch {
-        // Non-fatal boot warning
+      // 2. Load active child theme functions.php, then parent theme functions.php (exact WP order)
+      if (bundle.themeFunctions) {
+        bridge.currentSource = `slicevm:theme:${bundle.themeSlug}`;
+        try {
+          ctx.requireFile(bundle.themeFunctions, true, true);
+        } catch {
+          // Non-fatal boot warning
+        }
       }
-    }
-    if (bundle.parentThemeFunctions && bundle.parentThemeFunctions !== bundle.themeFunctions) {
-      bridge.currentSource = `slicevm:theme:${bundle.parentThemeSlug || bundle.themeSlug}`;
-      try {
-        ctx.requireFile(bundle.parentThemeFunctions, true, true);
-      } catch {
-        // Non-fatal boot warning
+      if (bundle.parentThemeFunctions && bundle.parentThemeFunctions !== bundle.themeFunctions) {
+        bridge.currentSource = `slicevm:theme:${bundle.parentThemeSlug || bundle.themeSlug}`;
+        try {
+          ctx.requireFile(bundle.parentThemeFunctions, true, true);
+        } catch {
+          // Non-fatal boot warning
+        }
       }
+      try { ctx.callFn("do_action", ["setup_theme"]); } catch {}
+      try { ctx.callFn("do_action", ["after_setup_theme"]); } catch {}
+    } finally {
+      bridge.flushBatchRegistrations();
     }
-    try { ctx.callFn("do_action", ["setup_theme"]); } catch {}
-    try { ctx.callFn("do_action", ["after_setup_theme"]); } catch {}
 
     // Snapshot clean canonical post-after_setup_theme / pre-init heap BEFORE boot-time manifest
     // discovery so every incoming HTTP request runs init() with its real $_SERVER/$_COOKIE/$_GET/$_POST
@@ -555,9 +568,11 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     // Secondary isolates warming lazily on a live request skip double-executing init/rest_api_init
     // (saving ~75% CPU fuel & latency; the live request immediately executes its own init/rest_api_init).
     if (payload.op === "boot" || payload.op === "warm") {
+      bridge.beginBatchRegistrations();
       try { ctx.callFn("do_action", ["init"]); } catch {}
       const preRestCbIds = new Set<string>(bridge.callbacksById.keys());
       try { ctx.callFn("do_action", ["rest_api_init"]); } catch {}
+      bridge.flushBatchRegistrations();
       // Record hooks added specifically by rest_api_init (e.g. rest_post_dispatch / Cart-Token / Nonce headers)
       // so live invoke_rest requests can re-attach them in O(1) without re-instantiating all REST controllers!
       bootRestHooks = [];
@@ -766,6 +781,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (!isSameRequest) {
       const reqUserId = Number(payload.user?.id ?? payload.user?.ID ?? 0) || 0;
       const incomingRoutingVer = typeof payload.routing_ver === "number" ? payload.routing_ver : 0;
+    if (typeof payload.data_epoch === "string") bridge.dataEpoch = payload.data_epoch;
       const eligible = canUseFrontPostInit(payload);
       const routingChanged = incomingRoutingVer > 0 && incomingRoutingVer !== frontPostInitRoutingVer;
 
@@ -864,6 +880,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (payload.home_url) bridge.cfg.homeUrl = payload.home_url;
     const incomingOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
     const incomingRoutingVer = typeof payload.routing_ver === "number" ? payload.routing_ver : 0;
+    if (typeof payload.data_epoch === "string") bridge.dataEpoch = payload.data_epoch;
     const needOptsPull = incomingOptsVer > 0 && incomingOptsVer !== lastOptionsVer && !payload.options;
     const needRoutingPull = incomingRoutingVer > 0 && incomingRoutingVer !== lastRoutingVer && !Array.isArray(payload.remote_hooks) && !Array.isArray(payload.remote_shortcodes);
     if ((needOptsPull || needRoutingPull) && bridge.cfg.rpcUrl) {
@@ -1072,6 +1089,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     ajaxBootUserId: number;
     ajaxBootRoutingVer: number;
     activeSnap: "boot" | "ajax";
+    bootRegisteredStyles: Map<string, any>;
+    bootRegisteredScripts: Map<string, any>;
     lastOptionsVer: number;
     heapDirty: boolean;
   }
@@ -1092,6 +1111,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         parentThemeSlug: bundle.parentThemeSlug || bundle.themeSlug,
       });
       aBridge.moduleSlug = bridge.moduleSlug;
+      aBridge.registeredHostItems = bridge.registeredHostItems;
       const aState: RequestState = {
         query: null,
         posts: [],
@@ -1169,6 +1189,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         ajaxBootUserId: -1,
         ajaxBootRoutingVer: -1,
         activeSnap: "boot",
+        bootRegisteredStyles: new Map(aBridge.registeredStyles),
+        bootRegisteredScripts: new Map(aBridge.registeredScripts),
         lastOptionsVer: typeof payload.options_ver === "number" ? payload.options_ver : lastOptionsVer,
         heapDirty: false,
       };
@@ -1180,6 +1202,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     const reqUserId = Number(payload.user?.id ?? payload.user?.ID ?? 0) || 0;
     const incomingOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
     const incomingRoutingVer = typeof payload.routing_ver === "number" ? payload.routing_ver : 0;
+    if (typeof payload.data_epoch === "string") bridge.dataEpoch = payload.data_epoch;
     const optsChanged = incomingOptsVer > 0 && incomingOptsVer !== env.lastOptionsVer;
     const routingChanged = incomingRoutingVer > 0 && incomingRoutingVer !== env.ajaxBootRoutingVer;
 
@@ -1250,6 +1273,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     env.bridge.runtimeCache.clear();
     env.bridge.cacheMissKeys.clear();
     env.bridge.reqReadCache.clear();
+    env.bridge.registeredStyles = new Map(env.bootRegisteredStyles);
+    env.bridge.registeredScripts = new Map(env.bootRegisteredScripts);
     env.bridge.enqueuedStyles = [];
     env.bridge.enqueuedScripts = [];
     env.bridge.localizedScripts = [];
@@ -1264,6 +1289,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (payload.rpc_url) env.bridge.cfg.rpcUrl = payload.rpc_url;
     if (payload.site_url) env.bridge.cfg.siteUrl = payload.site_url;
     if (payload.home_url) env.bridge.cfg.homeUrl = payload.home_url;
+    if (typeof payload.data_epoch === "string") env.bridge.dataEpoch = payload.data_epoch;
     for (const [feat, val] of bridge.themeSupports.entries()) {
       if (!env.bridge.themeSupports.has(feat)) env.bridge.themeSupports.set(feat, val);
     }
@@ -1329,6 +1355,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     postInitRoutingVer: number;
     activeSnap: "boot" | "post_init";
     bootRestHooks: Array<{ tag: string; rec: any }>;
+    bootRegisteredStyles: Map<string, any>;
+    bootRegisteredScripts: Map<string, any>;
     lastOptionsVer: number;
     heapDirty: boolean;
   }
@@ -1349,6 +1377,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         parentThemeSlug: bundle.parentThemeSlug || bundle.themeSlug,
       });
       rBridge.moduleSlug = bridge.moduleSlug;
+      rBridge.registeredHostItems = bridge.registeredHostItems;
       const rState: RequestState = {
         query: null,
         posts: [],
@@ -1431,6 +1460,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         postInitRoutingVer: typeof payload.routing_ver === "number" ? payload.routing_ver : 0,
         activeSnap: "post_init",
         bootRestHooks: rBootRestHooks,
+        bootRegisteredStyles: new Map(rBridge.registeredStyles),
+        bootRegisteredScripts: new Map(rBridge.registeredScripts),
         lastOptionsVer: typeof payload.options_ver === "number" ? payload.options_ver : lastOptionsVer,
         heapDirty: false,
       };
@@ -1442,6 +1473,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     const reqUserId = Number(payload.user?.id ?? payload.user?.ID ?? 0) || 0;
     const incomingOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
     const incomingRoutingVer = typeof payload.routing_ver === "number" ? payload.routing_ver : 0;
+    if (typeof payload.data_epoch === "string") bridge.dataEpoch = payload.data_epoch;
     const optsChanged = incomingOptsVer > 0 && incomingOptsVer !== env.lastOptionsVer;
     const routingChanged = incomingRoutingVer > 0 && incomingRoutingVer !== env.postInitRoutingVer;
     const cookieKeys = payload.cookies && typeof payload.cookies === "object" ? Object.keys(payload.cookies) : [];
@@ -1504,6 +1536,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     env.bridge.runtimeCache.clear();
     env.bridge.cacheMissKeys.clear();
     env.bridge.reqReadCache.clear();
+    env.bridge.registeredStyles = new Map(env.bootRegisteredStyles);
+    env.bridge.registeredScripts = new Map(env.bootRegisteredScripts);
     env.bridge.enqueuedStyles = [];
     env.bridge.enqueuedScripts = [];
     env.bridge.localizedScripts = [];
@@ -1515,6 +1549,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (payload.rpc_url) env.bridge.cfg.rpcUrl = payload.rpc_url;
     if (payload.site_url) env.bridge.cfg.siteUrl = payload.site_url;
     if (payload.home_url) env.bridge.cfg.homeUrl = payload.home_url;
+    if (typeof payload.data_epoch === "string") env.bridge.dataEpoch = payload.data_epoch;
     if (payload.options) {
       env.bridge.seedOptions(payload.options);
       if (incomingOptsVer > 0) env.lastOptionsVer = incomingOptsVer;
@@ -1623,6 +1658,18 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (purity) {
       out.purity = purity;
     }
+    if (targetBridge.fragL0Hits > 0) {
+      out.frag_l0_hits = targetBridge.fragL0Hits;
+      targetBridge.fragL0Hits = 0;
+    }
+    if (targetBridge.fragL0Misses > 0) {
+      out.frag_l0_misses = targetBridge.fragL0Misses;
+      targetBridge.fragL0Misses = 0;
+    }
+    if (targetBridge.fragDirtySkips > 0) {
+      out.frag_dirty_skips = targetBridge.fragDirtySkips;
+      targetBridge.fragDirtySkips = 0;
+    }
     if (captureQueryOverride && targetCtx === ctx && initialQueryObj) {
       const q = ctx.getGlobal("wp_query");
       if (q && typeof q === "object") {
@@ -1676,7 +1723,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   }
 
   return {
-    async fetch(req: any): Promise<Response> {
+    fetch(req: any): Response {
       const token = req.headers?.get?.("x-gopress-token") ?? "";
       if (expectedToken && token !== expectedToken) {
         return new Response(JSON.stringify({ ok: false, error: "unauthorized" }), {
@@ -1685,7 +1732,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         });
       }
 
-      const rawBody = typeof req._body === "string" ? req._body : await req.text();
+      const rawBody = typeof req._body === "string" ? req._body : (typeof req.textSync === "function" ? req.textSync() : "");
       let payload: any = {};
       if (rawBody) {
         try {
@@ -1698,6 +1745,12 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         }
       }
 
+      const profT0 = jsProfOn ? profNow() : 0;
+      const profLabel = jsProfOn ? `${bridge.moduleSlug}:${payload.op}:${payload.hook ?? payload.page_slug ?? payload.route ?? ""}` : "";
+      if (jsProfOn) {
+        profReset();
+        activeProfFn = () => profFormat(profLabel, profNow() - profT0, 200);
+      }
       try {
         switch (payload.op) {
           case "boot":
@@ -2079,9 +2132,14 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             }
             const cb = bridge.shortcodes.get(payload.tag);
             if (!cb) return jsonResponse({ ok: true, html: "", ...drainResponseMeta() });
-            const res = ctx.callCallable(cb, [PhpArray.from(payload.atts ?? {}), payload.inner ?? "", payload.tag]);
+            const uid = Number(state.user?.ID ?? 0) || 0;
+            const pid = Number(state.currentPost?.ID ?? 0) || 0;
+            const keyPayload = `${pid}|${JSON.stringify(payload.atts ?? {})}|${payload.inner ?? ""}`;
+            const res = bridge.memoFragmentL0(ctx, uid, "sc", phpStr(payload.tag), keyPayload, () =>
+              phpStr(ctx.callCallable(cb, [PhpArray.from(payload.atts ?? {}), payload.inner ?? "", payload.tag])),
+            );
             const echoed = ctx.flushRootOutput();
-            return jsonResponse({ ok: true, html: echoed + phpStr(res), ...drainResponseMeta() });
+            return jsonResponse({ ok: true, html: echoed + res, ...drainResponseMeta() });
           }
 
           case "invoke_rest": {
@@ -2545,9 +2603,14 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   };
 }
 
+let activeProfFn: (() => string) | null = null;
+
 function jsonResponse(data: any, status = 200): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (jsProfOn && activeProfFn) {
+    const txt = activeProfFn();
+    activeProfFn = null;
+    if (txt) headers["x-gopress-js-profile"] = encodeURIComponent(txt);
+  }
+  return new Response(JSON.stringify(data), { status, headers });
 }

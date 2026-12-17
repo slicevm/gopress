@@ -212,13 +212,21 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 			if allStaticPlainStrKeys && len(seenKeys) > 0 {
 				var fields []string
 				fields = append(fields, "__proto__: null")
+				allScalarVals := true
 				for _, item := range items {
 					if item == nil {
 						continue
 					}
 					k := asNode(item["key"])
 					ks, _ := k["value"].(string)
-					fields = append(fields, fmt.Sprintf("%s: %s", jsStr(ks), e.emitExpr(asNode(item["value"]))))
+					vNode := asNode(item["value"])
+					if allScalarVals && !isDefinitelyNonArray(vNode) && !e.isTypedNonArray(vNode) {
+						allScalarVals = false
+					}
+					fields = append(fields, fmt.Sprintf("%s: %s", jsStr(ks), e.emitExpr(vNode)))
+				}
+				if allScalarVals {
+					return fmt.Sprintf("phpObj({ %s }, %d, false)", strings.Join(fields, ", "), len(seenKeys))
 				}
 				return fmt.Sprintf("phpObj({ %s }, %d)", strings.Join(fields, ", "), len(seenKeys))
 			}

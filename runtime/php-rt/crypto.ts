@@ -545,20 +545,93 @@ function getRandomBytes(length: number): Uint8Array {
   return buf;
 }
 
+// Lazy-resolved SliceVM native Rust crypto intrinsics (SHA-NI + ring RFC-2104 HMAC + Buffer codecs).
+// Falls back seamlessly to the pure-TS implementations below for MD5/CRC32/Adler32/FNV or non-SliceVM hosts.
+let _nativeCrypto: any = undefined;
+function getNativeCrypto(): any {
+  if (_nativeCrypto !== undefined) return _nativeCrypto;
+  try {
+    const reqFn = (globalThis as any).require;
+    if (typeof reqFn === "function") {
+      const mod = reqFn("node:crypto");
+      if (mod && typeof mod.createHash === "function" && typeof mod.createHmac === "function") {
+        _nativeCrypto = mod;
+        return mod;
+      }
+    }
+  } catch {}
+  _nativeCrypto = null;
+  return null;
+}
+
+const NATIVE_HASH_ALGOS: Record<string, string> = {
+  sha1: "sha1",
+  sha256: "sha256",
+  sha384: "sha384",
+  sha512: "sha512",
+};
+
+function nativeHashStr(algo: string, dataStr: string, binary: boolean): string | null {
+  const natAlgo = NATIVE_HASH_ALGOS[algo];
+  if (!natAlgo) return null;
+  const nc = getNativeCrypto();
+  if (!nc) return null;
+  try {
+    const h = nc.createHash(natAlgo).update(dataStr);
+    if (!binary) return h.digest("hex");
+    const d = h.digest();
+    if (d instanceof Uint8Array) return bytesToRawString(d);
+    if (typeof d === "string") return d;
+  } catch {}
+  return null;
+}
+
+function nativeHmacStr(algo: string, dataStr: string, keyStr: string, binary: boolean): string | null {
+  const natAlgo = NATIVE_HASH_ALGOS[algo];
+  if (!natAlgo) return null;
+  const nc = getNativeCrypto();
+  if (!nc) return null;
+  try {
+    const h = nc.createHmac(natAlgo, keyStr).update(dataStr);
+    if (!binary) return h.digest("hex");
+    const d = h.digest();
+    if (d instanceof Uint8Array) return bytesToRawString(d);
+    if (typeof d === "string") return d;
+  } catch {}
+  return null;
+}
+
 export function buildCryptoStdlib(): Record<string, (...args: any[]) => any> {
   return {
     md5: (str, binary = false) => formatDigest(md5Bytes(utf8ToBytes(phpStr(str))), phpBool(binary)),
-    sha1: (str, binary = false) => formatDigest(sha1Bytes(utf8ToBytes(phpStr(str))), phpBool(binary)),
+    sha1: (str, binary = false) => {
+      const s = phpStr(str);
+      const bin = phpBool(binary);
+      const nat = nativeHashStr("sha1", s, bin);
+      if (nat !== null) return nat;
+      return formatDigest(sha1Bytes(utf8ToBytes(s)), bin);
+    },
     crc32: (str) => crc32Uint(utf8ToBytes(phpStr(str))),
     hash: (algo, data, binary = false) => {
-      const digest = hashDigestBytes(phpStr(algo), utf8ToBytes(phpStr(data)));
+      const al = phpStr(algo).toLowerCase();
+      const s = phpStr(data);
+      const bin = phpBool(binary);
+      const nat = nativeHashStr(al, s, bin);
+      if (nat !== null) return nat;
+      const digest = hashDigestBytes(al, utf8ToBytes(s));
       if (!digest) return false;
-      return formatDigest(digest, phpBool(binary));
+      return formatDigest(digest, bin);
     },
     hash_hmac: (algo, data, key, binary = false) => {
-      const digest = hmacBytes(phpStr(algo), utf8ToBytes(phpStr(data)), utf8ToBytes(phpStr(key)));
+      const al = phpStr(algo).toLowerCase();
+      const s = phpStr(data);
+      const k = phpStr(key);
+      const bin = phpBool(binary);
+      const nat = nativeHmacStr(al, s, k, bin);
+      if (nat !== null) return nat;
+      const digest = hmacBytes(al, utf8ToBytes(s), utf8ToBytes(k));
       if (!digest) return false;
-      return formatDigest(digest, phpBool(binary));
+      return formatDigest(digest, bin);
     },
     hash_equals: (known, user) => {
       const a = deref(known);

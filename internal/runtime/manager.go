@@ -87,6 +87,42 @@ type SandboxManager struct {
 	adminMenuOwner     map[string]*SliceInstance // menu slug -> owning warm plugin sandbox
 	adminFilterSkipVer uint64
 	adminFilterSkip    map[string]bool // "slug\x00tag" -> plugin does not listen to admin filter tag
+
+	hotModsMu   sync.RWMutex
+	hotLazyMods map[string][]string // slug -> ordered hot VFS paths learned during primary boot/requests
+}
+
+func (m *SandboxManager) recordHotLazyMod(slug, vfsPath string) {
+	if slug == "" || vfsPath == "" {
+		return
+	}
+	m.hotModsMu.Lock()
+	defer m.hotModsMu.Unlock()
+	if m.hotLazyMods == nil {
+		m.hotLazyMods = make(map[string][]string)
+	}
+	list := m.hotLazyMods[slug]
+	if len(list) >= 1500 {
+		return
+	}
+	for _, p := range list {
+		if p == vfsPath {
+			return
+		}
+	}
+	m.hotLazyMods[slug] = append(list, vfsPath)
+}
+
+func (m *SandboxManager) getHotLazyMods(slug string) []string {
+	m.hotModsMu.RLock()
+	defer m.hotModsMu.RUnlock()
+	src := m.hotLazyMods[slug]
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]string, len(src))
+	copy(out, src)
+	return out
 }
 
 // shouldRegisterEngineHook returns true ONLY for top-level WordPress lifecycle, template,
@@ -334,7 +370,7 @@ func (m *SandboxManager) spawnAndBoot(ctx context.Context, man *ModuleManifest) 
 		"--workers=" + strconv.Itoa(workers),
 		"--allow-net=" + strings.Join(allowNet, ","),
 		"--allow-private-networks",
-		"--allow-env=GOPRESS_BRIDGE_ID",
+		"--allow-env=GOPRESS_BRIDGE_ID,GOPRESS_JS_PROFILE,GOPRESS_MEMO_FRAGMENTS",
 		"--fuel=" + strconv.FormatUint(man.OCap.FuelLimit, 10),
 		"--memory=" + strconv.FormatUint(man.OCap.MemoryMB*1024*1024, 10),
 	}
@@ -404,6 +440,21 @@ func (m *SandboxManager) spawnAndBoot(ctx context.Context, man *ModuleManifest) 
 				if desc.ParentThemeFunctions != "" {
 					if code, ok := inst.lazyStore.Get(desc.ParentThemeFunctions); ok {
 						inlineMods[desc.ParentThemeFunctions] = code
+					}
+				}
+				// For secondary replicas, pre-inline up to 384 KB of hot modules learned from the primary replica
+				// (staying safely under SliceVM's 1 MB HTTP request body limit alongside options + vfs_paths).
+				if hotPaths := m.getHotLazyMods(man.Slug); len(hotPaths) > 0 {
+					const maxHotBytes = 384 << 10
+					used := 0
+					for _, hp := range hotPaths {
+						if _, exists := inlineMods[hp]; exists {
+							continue
+						}
+						if code, ok := inst.lazyStore.Get(hp); ok && used+len(code) <= maxHotBytes {
+							inlineMods[hp] = code
+							used += len(code)
+						}
 					}
 				}
 			}

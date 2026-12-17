@@ -115,4 +115,21 @@ func TestWPDBSQLiteMySQLNormalization(t *testing.T) {
 	if err != nil || claim != int64(99) {
 		t.Fatalf("expected claim_id=99 after UPDATE JOIN, got %v (err=%v)", claim, err)
 	}
+
+	// 5. Inline `auto_increment primary key` in DBDelta + SHOW TABLES LIKE + ALTER TABLE ADD INDEX
+	inlineDDL := "CREATE TABLE `wp_e_events` (\n\tid bigint(20) unsigned auto_increment primary key,\n\tevent_data text null,\n\tcreated_at datetime not null\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;"
+	if msgs, err := w.DBDelta(ctx, []string{inlineDDL}, true); err != nil {
+		t.Fatalf("DBDelta inline PK failed: %v (%v)", err, msgs)
+	}
+	foundTbl, err := w.GetVar(ctx, `SHOW TABLES LIKE 'wp\_e\_events'`)
+	if err != nil || foundTbl != "wp_e_events" {
+		t.Fatalf("SHOW TABLES LIKE literal failed: got %v err=%v", foundTbl, err)
+	}
+	foundParam, err := w.GetVar(ctx, `SHOW TABLES LIKE ?`, `wp\_e\_events`)
+	if err != nil || foundParam != "wp_e_events" {
+		t.Fatalf("SHOW TABLES LIKE parameterized failed: got %v err=%v", foundParam, err)
+	}
+	if _, err := w.Exec(ctx, "ALTER TABLE wp_e_events\n\tADD INDEX `created_at_index` (`created_at`)"); err != nil {
+		t.Fatalf("ALTER TABLE ADD INDEX failed: %v", err)
+	}
 }

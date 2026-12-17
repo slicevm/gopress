@@ -38,18 +38,28 @@ export { compilePcre } from "./pcre.ts";
 export { isSerialized, isSerializedString, phpSerialize, phpUnserialize } from "./serialize.ts";
 export { constantTimeEquals, md5Bytes, sha1Bytes, sha256Bytes, sha384Bytes, sha512Bytes, hmacBytes } from "./crypto.ts";
 
-export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any, onImpure?: (kind: "random" | "date") => void): Record<string, (...args: any[]) => any> {
+export function buildPhpStdlib(
+  callCallable: (cb: any, args: any[]) => any,
+  onImpure?: (kind: "random" | "date", sample?: string) => void,
+  resolveCallable?: (cb: any) => ((...args: any[]) => any) | null,
+): Record<string, (...args: any[]) => any> {
   const isInt = (v: any) => typeof deref(v) === "number" && Number.isInteger(deref(v));
   const mtRand = (minV = 0, maxV = 2147483647) => {
-    if (onImpure) onImpure("random");
     const lo = phpInt(minV);
     const hi = phpInt(maxV);
-    return lo + Math.floor(Math.random() * (hi - lo + 1));
+    const val = lo + Math.floor(Math.random() * (hi - lo + 1));
+    if (onImpure) {
+      // High-entropy ranges (>= 100k, e.g. internal IDs) use value-taint tracking;
+      // small ranges (e.g. random choice pickers) stay strictly fail-closed!
+      if (hi - lo >= 100000) onImpure("date", String(val));
+      else onImpure("random");
+    }
+    return val;
   };
 
   return {
     ...buildStringStdlib(),
-    ...buildArrayStdlib(callCallable),
+    ...buildArrayStdlib(callCallable, resolveCallable),
     ...buildPcreStdlib(callCallable),
     ...buildCryptoStdlib(),
     serialize: (v) => phpSerialize(v),
@@ -188,13 +198,15 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any, onIm
     },
     date: (fmt, ts?) => {
       const f = phpStr(fmt);
-      if (ts === undefined && onImpure && /[HGhgisuvcrU]/.test(f)) onImpure("date");
-      return formatPhpDate(f, ts !== undefined ? new Date(phpInt(ts) * 1000) : new Date());
+      const out = formatPhpDate(f, ts !== undefined ? new Date(phpInt(ts) * 1000) : new Date());
+      if (ts === undefined && onImpure && /[HGhgisuvcrU]/.test(f)) onImpure("date", out);
+      return out;
     },
     gmdate: (fmt, ts?) => {
       const f = phpStr(fmt);
-      if (ts === undefined && onImpure && /[HGhgisuvcrU]/.test(f)) onImpure("date");
-      return formatPhpDate(f, ts !== undefined ? new Date(phpInt(ts) * 1000) : new Date(), true);
+      const out = formatPhpDate(f, ts !== undefined ? new Date(phpInt(ts) * 1000) : new Date(), true);
+      if (ts === undefined && onImpure && /[HGhgisuvcrU]/.test(f)) onImpure("date", out);
+      return out;
     },
     strtotime: (s, baseTs?) => {
       const raw = phpStr(s).trim();
@@ -357,7 +369,6 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any, onIm
     json_last_error: () => 0,
     json_last_error_msg: () => "No error",
     uniqid: (prefix = "", moreEntropy = false) => {
-      if (onImpure) onImpure("random");
       const now = Date.now();
       const sec = Math.floor(now / 1000).toString(16).padStart(8, "0");
       const usec = Math.floor(((now % 1000) * 1000 + Math.random() * 999) % 1000000).toString(16).padStart(5, "0");
@@ -365,6 +376,7 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any, onIm
       if (phpBool(moreEntropy)) {
         id += "." + Math.floor(Math.random() * 100000000).toString().padStart(8, "0");
       }
+      if (onImpure) onImpure("date", id);
       return id;
     },
   };

@@ -403,10 +403,10 @@ func TestLayer1BRESTMemoizationIsolationAndInvalidation(t *testing.T) {
 		t.Fatalf("REST user isolation failed: hdr=%q calls=%d body=%s", wU1.Header().Get("X-GoPress-Memo"), restCalls.Load(), wU1.Body.String())
 	}
 
-	// 3. Raw SQL write bumps RawDBVer and immediately invalidates REST cache!
+	// 3. Raw SQL write (affecting >=1 row) bumps RawDBVer and immediately invalidates REST cache!
 	eng.HandleHostCall(ctx, HostCallRequest{
 		Op:     "wpdb_query",
-		Params: map[string]any{"mode": "exec", "sql": "UPDATE wp_options SET option_value = 'x' WHERE option_name = '__nonexistent__'"},
+		Params: map[string]any{"mode": "exec", "sql": "INSERT OR REPLACE INTO wp_options (option_name, option_value, autoload) VALUES ('__plan01_raw_probe__', 'x', 'no')"},
 	})
 	wAfter := doREST("demo/v1/catalog", nil)
 	if wAfter.Header().Get("X-GoPress-Memo") != "MISS" || restCalls.Load() != 3 {

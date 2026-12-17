@@ -359,6 +359,14 @@ export function buildStringStdlib(): Record<string, (...args: any[]) => any> {
     rawurldecode: (s) => decodeURIComponent(phpStr(s)),
     base64_encode: (s) => {
       const str = phpStr(s);
+      const Buf = (globalThis as any).Buffer;
+      if (Buf && typeof Buf.from === "function") {
+        let isLatin1 = true;
+        for (let i = 0; i < str.length; i++) {
+          if (str.charCodeAt(i) > 0xff) { isLatin1 = false; break; }
+        }
+        return Buf.from(str, isLatin1 ? "latin1" : "utf8").toString("base64");
+      }
       for (let i = 0; i < str.length; i++) {
         if (str.charCodeAt(i) > 0xff) {
           const utf8 = unescape(encodeURIComponent(str));
@@ -369,7 +377,12 @@ export function buildStringStdlib(): Record<string, (...args: any[]) => any> {
     },
     base64_decode: (s) => {
       try {
-        return atob(phpStr(s).replace(/\s+/g, ""));
+        const cleaned = phpStr(s).replace(/\s+/g, "");
+        const Buf = (globalThis as any).Buffer;
+        if (Buf && typeof Buf.from === "function") {
+          return Buf.from(cleaned, "base64").toString("latin1");
+        }
+        return atob(cleaned);
       } catch {
         return false;
       }

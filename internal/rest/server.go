@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gopress/gopress/internal/auth"
 	"github.com/gopress/gopress/internal/content"
@@ -125,6 +126,31 @@ func (s *Server) ServeREST(ctx context.Context, restRoute string, w http.Respons
 	if restRoute == "" || restRoute == "/" {
 		s.writeJSON(w, http.StatusOK, nil, s.buildDiscoveryIndex(ctx))
 		return
+	}
+
+	// Canonical WordPress rest_cookie_check_errors(): if an authenticated cookie request presents
+	// an X-WP-Nonce header or _wpnonce query arg, verify it against the authenticated user's ID
+	// and fail closed with 403 rest_cookie_invalid_nonce when invalid or belonging to another user.
+	if user != nil && s.authSvc != nil {
+		if nonce := r.Header.Get("X-WP-Nonce"); nonce != "" {
+			if s.authSvc.VerifyNonce(nonce, "wp_rest", user.ID, "", time.Now()) == 0 {
+				s.writeJSON(w, http.StatusForbidden, nil, map[string]any{
+					"code":    "rest_cookie_invalid_nonce",
+					"message": "Cookie check failed",
+					"data":    map[string]any{"status": 403},
+				})
+				return
+			}
+		} else if qn := r.URL.Query().Get("_wpnonce"); qn != "" {
+			if s.authSvc.VerifyNonce(qn, "wp_rest", user.ID, "", time.Now()) == 0 {
+				s.writeJSON(w, http.StatusForbidden, nil, map[string]any{
+					"code":    "rest_cookie_invalid_nonce",
+					"message": "Cookie check failed",
+					"data":    map[string]any{"status": 403},
+				})
+				return
+			}
+		}
 	}
 
 	req := buildRequest(restRoute, r, user)

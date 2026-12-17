@@ -259,7 +259,9 @@ func (r *Registry) execute(ctx context.Context, kind, tag string, value any, arg
 	})
 
 	cur := value
-	canParallel := kind == "action" && (tag == "init" || tag == "wp_enqueue_scripts" || tag == "shutdown") && dispatcher != nil
+	// Note: wp_enqueue_scripts intentionally runs sequentially in canonical WordPress registration order
+	// (plugins first, then active theme) so CSS/JS cascade order is 100% deterministic across requests!
+	canParallel := kind == "action" && (tag == "init" || tag == "shutdown") && dispatcher != nil
 	for i := 0; i < len(entries); {
 		// Group entries sharing the exact same priority bucket.
 		j := i + 1

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"runtime"
 	"sort"
@@ -221,6 +222,11 @@ func (inst *SliceInstance) callDirect(ctx context.Context, payload map[string]an
 		inst.mu.Unlock()
 		if profileRPC && (isoUs >= 500_000 || resp.StatusCode >= 400) {
 			log.Printf("[slice-perf] mod=%s status=%d iso=%.1fms fuel=%d", inst.Manifest.Slug, resp.StatusCode, float64(isoUs)/1000.0, fuel)
+		}
+	}
+	if profHdr := resp.Header.Get("X-GoPress-Js-Profile"); profHdr != "" {
+		if decoded, decErr := url.QueryUnescape(profHdr); decErr == nil && decoded != "" {
+			log.Printf("\n%s", decoded)
 		}
 	}
 

@@ -5,6 +5,7 @@
  */
 
 import { PhpArray, PhpContext, PhpExitSignal, deref, isSerialized, phpBool, phpInt, phpMarkByRef, phpSerialize, phpStr, phpUnserialize } from "../php-rt/context.ts";
+import { jsProfOn, profAdd, profCount, profNow } from "../php-rt/prof.ts";
 import { HostBridge } from "./bridge.ts";
 import { installBlocksAPI } from "./blocks.ts";
 import { installFormattingAPI } from "./formatting.ts";
@@ -351,7 +352,8 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     const t = phpStr(tag);
     const prio = priority === undefined || priority === null ? 10 : phpInt(priority);
     const nargs = acceptedArgs === undefined || acceptedArgs === null ? 1 : phpInt(acceptedArgs);
-    bridge.registerHook(t, cb, prio, nargs);
+    const resolvedFn = typeof cb === "function" ? cb : (cb instanceof PhpArray ? ctx.resolveCallable(cb) : undefined);
+    bridge.registerHook(t, cb, prio, nargs, resolvedFn);
     syncWpFilter(t);
     return true;
   };
@@ -385,7 +387,10 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     const prio = priority === undefined || priority === null ? 10 : phpInt(priority);
     const idx = list.findIndex((r) => r.priority === prio && (matchCb(r.cb, cb) || String(r.cb) === String(cb)));
     if (idx < 0) return false;
-    list.splice(idx, 1);
+    // Copy-on-write replace so in-flight apply_filters/do_action loops never mutate or need .slice()!
+    const next = list.slice();
+    next.splice(idx, 1);
+    bridge.hooks.set(t, next);
     syncWpFilter(t);
     return true;
   });
@@ -436,26 +441,44 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     const t = typeof tag === "string" ? tag : phpStr(tag);
     const list = bridge.hooks.get(t);
     const hasLocal = list !== undefined && list.length > 0;
-    if (!hasLocal && !bridge.remoteHookTags.has(t)) {
+    const hasRemote = bridge.remoteHookTags.has(t);
+    if (!hasLocal && !hasRemote) {
+      if (jsProfOn) profCount("wp.apply_filters_empty");
       return value;
     }
+    const t0 = jsProfOn ? profNow() : 0;
     let cur = value;
     if (hasLocal) {
       bridge.filterStack.push(t);
       try {
-        const snap = list.length === 1 ? list : list.slice();
-        for (let i = 0; i < snap.length; i++) {
-          const rec = snap[i];
+        // `list` is copy-on-write on add/remove, so iterating `list` directly is 100% re-entrancy safe!
+        const nArgs = args.length;
+        for (let i = 0; i < list.length; i++) {
+          const rec = list[i];
           const maxA = rec.acceptedArgs > 1 ? rec.acceptedArgs : 1;
-          const callArgs = maxA === 1 || args.length === 0 ? [cur] : [cur, ...args].slice(0, maxA);
-          const res = ctx.callCallable(rec.cb, callArgs);
+          let fn = rec.fn;
+          if (fn === undefined) {
+            fn = ctx.resolveCallable(rec.cb);
+            if (fn) rec.fn = fn;
+          }
+          let res: any;
+          if (fn) {
+            if (maxA === 1 || nArgs === 0) res = fn(cur);
+            else if (maxA === 2 || nArgs === 1) res = fn(cur, args[0]);
+            else if (maxA === 3 || nArgs === 2) res = fn(cur, args[0], args[1]);
+            else if (maxA === 4 || nArgs === 3) res = fn(cur, args[0], args[1], args[2]);
+            else res = fn(cur, ...args.slice(0, maxA - 1));
+          } else {
+            const callArgs = maxA === 1 || nArgs === 0 ? [cur] : [cur, ...args].slice(0, maxA);
+            res = ctx.callCallable(rec.cb, callArgs);
+          }
           if (res !== undefined) cur = res;
         }
       } finally {
         bridge.filterStack.pop();
       }
     }
-    if (bridge.remoteHookTags.has(t) && isCrossSandboxSerializable(cur)) {
+    if (hasRemote && isCrossSandboxSerializable(cur)) {
       const plainCur = cur instanceof PhpArray ? cur.toPlain() : cur;
       const plainArgs = args.map(toCrossSandboxArg);
       const remoteRes = bridge.callHost("apply_remote_filters", {
@@ -468,6 +491,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
         cur = cur instanceof PhpArray ? PhpArray.from(remoteRes.value) : remoteRes.value;
       }
     }
+    if (jsProfOn) profAdd("wp.apply_filters_hit", profNow() - t0);
     return cur;
   });
 
@@ -476,24 +500,38 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     bridge.didActionCounts.set(t, (bridge.didActionCounts.get(t) ?? 0) + 1);
     const list = bridge.hooks.get(t);
     const hasLocal = list !== undefined && list.length > 0;
-    if (!hasLocal && !bridge.remoteHookTags.has(t)) {
+    const hasRemote = bridge.remoteHookTags.has(t);
+    if (!hasLocal && !hasRemote) {
       return;
     }
     if (hasLocal) {
       bridge.filterStack.push(t);
       try {
-        const snap = list.length === 1 ? list : list.slice();
-        for (let i = 0; i < snap.length; i++) {
-          const rec = snap[i];
+        const nArgs = args.length;
+        for (let i = 0; i < list.length; i++) {
+          const rec = list[i];
           const maxA = rec.acceptedArgs > 0 ? rec.acceptedArgs : 0;
-          const callArgs = maxA === 0 || args.length === 0 ? [] : (args.length <= maxA ? args : args.slice(0, maxA));
-          ctx.callCallable(rec.cb, callArgs);
+          let fn = rec.fn;
+          if (fn === undefined) {
+            fn = ctx.resolveCallable(rec.cb);
+            if (fn) rec.fn = fn;
+          }
+          if (fn) {
+            if (maxA === 0 || nArgs === 0) fn();
+            else if (maxA === 1 || nArgs === 1) fn(args[0]);
+            else if (maxA === 2 || nArgs === 2) fn(args[0], args[1]);
+            else if (maxA === 3 || nArgs === 3) fn(args[0], args[1], args[2]);
+            else fn(...(nArgs <= maxA ? args : args.slice(0, maxA)));
+          } else {
+            const callArgs = maxA === 0 || nArgs === 0 ? [] : (nArgs <= maxA ? args : args.slice(0, maxA));
+            ctx.callCallable(rec.cb, callArgs);
+          }
         }
       } finally {
         bridge.filterStack.pop();
       }
     }
-    if (bridge.remoteHookTags.has(t)) {
+    if (hasRemote) {
       const plainArgs = args.map(toCrossSandboxArg);
       const remoteRes = bridge.callHost("do_remote_action", {
         tag: t,
@@ -912,7 +950,11 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       const cb = bridge.shortcodes.get(tag);
       let rendered = full;
       if (cb) {
-        rendered = phpStr(ctx.callCallable(cb, [atts, inner, tag]));
+        const uid = Number(state.user?.ID ?? 0) || 0;
+        const pid = Number(state.currentPost?.ID ?? 0) || 0;
+        rendered = bridge.memoFragmentL0(ctx, uid, "sc", tag, `${pid}|${rawAtts || ""}|${inner}`, () =>
+          phpStr(ctx.callCallable(cb, [atts, inner, tag])),
+        );
       } else if (bridge.remoteShortcodes.has(tag)) {
         const remoteHTML = bridge.callHost("invoke_remote_shortcode", { tag, atts: atts.toPlain(), inner });
         if (typeof remoteHTML === "string") rendered = remoteHTML;

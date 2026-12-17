@@ -218,8 +218,12 @@ export interface RequestState {
 // Escapes HTML special chars without double-encoding already-valid HTML entities (&amp;, &#8217;, &#36;, &pound;, &eacute;, etc.).
 const BARE_AMP_RE = /&(?!#(?:[0-9]+|x[0-9a-fA-F]+);|[a-zA-Z][a-zA-Z0-9]+;)/g;
 
+const ESC_NEED_RE = /[&<>"']/;
+
 export function escHtml(s: any): string {
-  return phpStr(s)
+  const str = typeof s === "string" ? s : phpStr(s);
+  if (!str || !ESC_NEED_RE.test(str)) return str;
+  return str
     .replace(BARE_AMP_RE, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -229,7 +233,9 @@ export function escHtml(s: any): string {
 
 // Double-encoding variant used by esc_textarea() (matches WP Core htmlspecialchars(..., ENT_QUOTES, 'UTF-8', true)).
 export function escHtmlDouble(s: any): string {
-  return phpStr(s)
+  const str = typeof s === "string" ? s : phpStr(s);
+  if (!str || !ESC_NEED_RE.test(str)) return str;
+  return str
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")

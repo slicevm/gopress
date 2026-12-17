@@ -39,6 +39,7 @@ func (m *SandboxManager) basePayloadFor(inst *SliceInstance, op string) map[stri
 		"home_url":       m.engine.Cfg.HomeURL,
 		"options_ver":    optsVer,
 		"routing_ver":    m.routingVer.Load(),
+		"data_epoch":     m.engine.MemoVersionStamp(),
 		"is_block_theme": m.engine.IsBlockTheme(),
 	}
 	if inst == nil || inst.lastOptionsVer.Load() != optsVer {
@@ -272,9 +273,10 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, lifecycle.HostCallResponse{OK: false, Error: "lazy module not found"})
 			return
 		}
+		m.recordHotLazyMod(caller.Manifest.Slug, vfsPath)
 		respData := map[string]any{"code": code}
 		if prefetch, _ := req.Params["prefetch"].(bool); prefetch {
-			if extra := caller.lazyStore.DirSiblings(vfsPath, 64<<10, 12); len(extra) > 0 {
+			if extra := caller.lazyStore.DirSiblings(vfsPath, 192<<10, 20); len(extra) > 0 {
 				respData["extra"] = extra
 			}
 		}
@@ -477,6 +479,15 @@ type sandboxResponseMeta struct {
 	InlineScripts    map[string]sandboxInlineScript `json:"inline_scripts,omitempty"`
 	Purity           map[string]any                 `json:"purity,omitempty"`
 	QueryOverride    *sandboxQueryOverride          `json:"query_override,omitempty"`
+	FragL0Hits       int64                          `json:"frag_l0_hits,omitempty"`
+	FragL0Misses     int64                          `json:"frag_l0_misses,omitempty"`
+	FragDirtySkips   int64                          `json:"frag_dirty_skips,omitempty"`
+}
+
+func (m *SandboxManager) recordFragL0Meta(meta sandboxResponseMeta) {
+	if m != nil && m.engine != nil && m.engine.MemoCache != nil && (meta.FragL0Hits > 0 || meta.FragL0Misses > 0 || meta.FragDirtySkips > 0) {
+		m.engine.MemoCache.RecordFragmentL0Stats(meta.FragL0Hits, meta.FragL0Misses, meta.FragDirtySkips)
+	}
 }
 
 func applySandboxResponseMeta(ctx context.Context, meta sandboxResponseMeta, output string) {
@@ -701,6 +712,7 @@ func (m *SandboxManager) invokeHook(ctx context.Context, hookName, callbackID st
 		}
 	}
 	markOptionsSynced(inst, payload)
+	m.recordFragL0Meta(out.sandboxResponseMeta)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, out.Output)
 	if !out.OK {
 		if profileRPC {
@@ -785,6 +797,7 @@ func (m *SandboxManager) RenderTemplate(ctx context.Context, req lifecycle.Templ
 	}
 	markOptionsSynced(inst, payload)
 	inst.lastRoutingVer.Store(curRoutingVer)
+	m.recordFragL0Meta(out.sandboxResponseMeta)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
 	if !out.OK {
 		return "", fmt.Errorf("sandbox %s (%s): %s\n%s", inst.Manifest.Slug, req.TemplateRel, out.Error, out.Stack)
@@ -878,6 +891,7 @@ func (m *SandboxManager) InvokeShortcode(ctx context.Context, tag string, atts m
 	}
 	markOptionsSynced(inst, payload)
 	inst.lastRoutingVer.Store(curRoutingVer)
+	m.recordFragL0Meta(out.sandboxResponseMeta)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
 	if !out.OK {
 		log.Printf("[gopress:sandbox] InvokeShortcode(%s, %s) FAILED: %s", inst.Manifest.Slug, tag, out.Error)
@@ -911,6 +925,7 @@ func (m *SandboxManager) InvokeREST(ctx context.Context, callbackID string, req 
 		return nil, err
 	}
 	markOptionsSynced(inst, payload)
+	m.recordFragL0Meta(out.sandboxResponseMeta)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, "")
 	if !out.OK {
 		return &rest.Response{Status: 500, Data: map[string]any{"error": out.Error}}, nil
@@ -1089,6 +1104,57 @@ func (m *SandboxManager) RenderAdminPage(ctx context.Context, req lifecycle.Admi
 		req.Method = http.MethodGet
 	}
 
+	// Plan 04 Layer 1C: purity-tracked memoization for plugin admin screens & builder shells
+	// (stamps fresh user-bound nonces on every HIT and refreshes advisory _edit_lock in Go).
+	memoKey := ""
+	var sfFinish func([]byte, bool)
+	if m.engine != nil {
+		if cached, key, ok := m.engine.LookupCachedAdminPage(ctx, req); ok {
+			cached.MemoStatus = "HIT"
+			return cached, nil
+		} else if key != "" {
+			memoKey = key
+			leader, wait, finish := m.engine.MemoCache.SingleFlight(memoKey)
+			if !leader {
+				if raw, ok := wait(); ok {
+					if hydrated, okH := m.engine.HydrateCachedAdminPage(ctx, raw, req); okH {
+						hydrated.MemoStatus = "HIT"
+						return hydrated, nil
+					}
+				}
+				memoKey = ""
+			} else {
+				sfFinish = finish
+			}
+		}
+	}
+	var publishedBytes []byte
+	publishedOK := false
+	if sfFinish != nil {
+		defer func() { sfFinish(publishedBytes, publishedOK) }()
+	}
+
+	// Ensure a RequestContext + PurityScope are bound on ctx so every Host RPC (update_option,
+	// update_post_meta, wp_create_nonce, etc.) invoked by the plugin admin screen is tracked!
+	rc := lifecycle.RequestContextFrom(ctx)
+	if rc == nil {
+		rc = lifecycle.NewRequestContext(req.Method, req.URL)
+		rc.User = req.User
+		rc.Headers = req.Headers
+		rc.Cookies = req.Cookies
+		rc.GetParams = req.GetParams
+		rc.PostParams = req.PostParams
+		rc.RawBody = req.RawBody
+		ctx = lifecycle.WithRequestContext(ctx, rc)
+	}
+	ps := rc.PushPurityScope()
+	popped := false
+	defer func() {
+		if !popped {
+			rc.PopPurityScope()
+		}
+	}()
+
 	// Ensure menu owner map is populated (fast cached lookup after first visit)
 	m.mu.RLock()
 	owner := m.adminMenuOwner[req.PageSlug]
@@ -1130,14 +1196,26 @@ func (m *SandboxManager) RenderAdminPage(ctx context.Context, req lifecycle.Admi
 			payload["raw_body"] = req.RawBody
 		}
 		var out struct {
-			OK    bool   `json:"ok"`
-			Error string `json:"error"`
+			OK             bool           `json:"ok"`
+			Error          string         `json:"error"`
+			Purity         map[string]any `json:"purity,omitempty"`
+			FragL0Hits     int64          `json:"frag_l0_hits,omitempty"`
+			FragL0Misses   int64          `json:"frag_l0_misses,omitempty"`
+			FragDirtySkips int64          `json:"frag_dirty_skips,omitempty"`
 			lifecycle.AdminPageResult
 		}
 		if err := inst.call(ctx, payload, &out); err != nil {
 			return nil, err
 		}
 		markOptionsSynced(inst, payload)
+		if len(out.Purity) > 0 && ps != nil {
+			ps.MergeWorkerFlags(out.Purity)
+		}
+		m.recordFragL0Meta(sandboxResponseMeta{
+			FragL0Hits:     out.FragL0Hits,
+			FragL0Misses:   out.FragL0Misses,
+			FragDirtySkips: out.FragDirtySkips,
+		})
 		if !out.OK {
 			return nil, fmt.Errorf("admin_page[%s] %s: %s", inst.Manifest.Slug, req.PageSlug, out.Error)
 		}
@@ -1146,13 +1224,34 @@ func (m *SandboxManager) RenderAdminPage(ctx context.Context, req lifecycle.Admi
 		return &res, nil
 	}
 
+	finalizeAdminMemo := func(res *lifecycle.AdminPageResult) *lifecycle.AdminPageResult {
+		if !popped {
+			ps = rc.PopPurityScope()
+			popped = true
+		}
+		if m.engine != nil && memoKey != "" && res != nil {
+			if blob, stored := m.engine.StoreCachedAdminPage(memoKey, res, ps); stored {
+				publishedBytes = blob
+				publishedOK = true
+				res.MemoStatus = "MISS"
+			} else if ps != nil && !ps.IsPureExceptNonces() {
+				res.MemoStatus = "IMPURE:" + ps.Reason().String()
+			} else {
+				res.MemoStatus = "BYPASS"
+			}
+		} else if res != nil {
+			res.MemoStatus = "BYPASS"
+		}
+		return res
+	}
+
 	if owner != nil {
 		res, err := callOne(owner)
 		if err != nil {
 			return nil, err
 		}
 		if res.Found || res.Redirect != nil || strings.TrimSpace(res.HTML) != "" {
-			return res, nil
+			return finalizeAdminMemo(res), nil
 		}
 	}
 
@@ -1177,7 +1276,7 @@ func (m *SandboxManager) RenderAdminPage(ctx context.Context, req lifecycle.Admi
 			m.mu.Lock()
 			m.adminMenuOwner[req.PageSlug] = inst
 			m.mu.Unlock()
-			return res, nil
+			return finalizeAdminMemo(res), nil
 		}
 	}
 	return &lifecycle.AdminPageResult{Found: false}, nil

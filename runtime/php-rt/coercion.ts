@@ -444,6 +444,7 @@ export function phpPropSet(obj: any, name: string, val: any): any {
       dirtyTrackerBox.current.newPropObjs.add(obj);
     }
     dirtyTrackerBox.current.propObjs.add(obj);
+    dirtyTrackerBox.current.mutGen++;
   }
   obj[name] = val;
   return val;
@@ -482,6 +483,7 @@ export function phpPropUnset(obj: any, name: string): void {
   }
   if (obj.__gp_tracked) {
     dirtyTrackerBox.current.propObjs.add(obj);
+    dirtyTrackerBox.current.mutGen++;
   }
   delete obj[name];
 }
@@ -496,6 +498,7 @@ export function phpSetPropOwn(obj: any, name: string, val: any): any {
   }
   if (obj.__gp_tracked) {
     dirtyTrackerBox.current.propObjs.add(obj);
+    dirtyTrackerBox.current.mutGen++;
   }
   obj[name] = val;
   return val;
@@ -505,6 +508,7 @@ export function phpSetPropOwn(obj: any, name: string, val: any): any {
 export function phpSetPropScalar(obj: any, name: string, val: any): any {
   if (obj.__gp_tracked) {
     dirtyTrackerBox.current.propObjs.add(obj);
+    dirtyTrackerBox.current.mutGen++;
   }
   obj[name] = val;
   return val;

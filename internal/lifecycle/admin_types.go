@@ -81,6 +81,7 @@ type AdminPageResult struct {
 	ResponseHeaders []ResponseHeader             `json:"response_headers,omitempty"`
 	StatusCode      int                          `json:"status_code,omitempty"`
 	Exited          bool                         `json:"exited,omitempty"`
+	MemoStatus      string                       `json:"-"`
 }
 
 // AdminNavNode represents a unified, WordPress-canonical admin sidebar navigation item

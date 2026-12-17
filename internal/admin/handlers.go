@@ -727,6 +727,9 @@ func (h *Handler) handlePluginPage(ctx context.Context, w http.ResponseWriter, r
 
 	// Apply sandbox response headers & Set-Cookie headers
 	if res != nil {
+		if res.MemoStatus != "" {
+			w.Header().Set("X-GoPress-Memo", res.MemoStatus)
+		}
 		for k, v := range res.Headers {
 			if k != "" && !strings.EqualFold(k, "Content-Type") {
 				w.Header().Set(k, v)

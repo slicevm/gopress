@@ -280,6 +280,9 @@ var (
 	reSQLiteInsertIntoHead = regexp.MustCompile(`(?i)^\s*INSERT\s+INTO\b`)
 	reSQLiteForUpdate      = regexp.MustCompile(`(?i)\s+FOR\s+UPDATE(?:\s+SKIP\s+LOCKED|\s+NOWAIT)?|\s+LOCK\s+IN\s+SHARE\s+MODE`)
 	reSQLiteUpdateJoin     = regexp.MustCompile(`(?is)^\s*UPDATE\s+(` + "`?" + `[a-zA-Z0-9_]+` + "`?" + `)\s+([a-zA-Z0-9_]+)\s+(?:INNER\s+)?JOIN\s*\(\s*(SELECT\s+([a-zA-Z0-9_` + "`" + `]+)\s+FROM\s+.+)\s*\)\s+([a-zA-Z0-9_]+)\s+ON\s+([a-zA-Z0-9_.` + "`" + `]+)\s*=\s*([a-zA-Z0-9_.` + "`" + `]+)\s+SET\s+(.+)$`)
+	reSQLiteShowTablesLike = regexp.MustCompile(`(?is)^\s*SHOW\s+(?:FULL\s+)?TABLES\s+LIKE\s+(.+?)\s*;?\s*$`)
+	reSQLiteAlterAddIndex  = regexp.MustCompile(`(?is)^\s*ALTER\s+TABLE\s+` + "`?" + `([a-zA-Z0-9_]+)` + "`?" + `\s+ADD\s+(?:(UNIQUE)\s+)?(?:INDEX|KEY)\s+(?:` + "`?" + `([a-zA-Z0-9_]+)` + "`?" + `\s*)?\((.+)\)\s*;?\s*$`)
+	reSQLiteIdxPrefixLen   = regexp.MustCompile(`\(\s*\d+\s*\)`)
 )
 
 // normalizeSQLForDriver translates standard MySQL/WordPress plugin SQL constructs into ANSI SQLite
@@ -298,6 +301,32 @@ func (w *WPDB) normalizeSQLForDriver(query string) string {
 		})
 	}
 	up := strings.ToUpper(q)
+	trimmedUp := strings.TrimSpace(up)
+	if strings.HasPrefix(trimmedUp, "SHOW ") {
+		if m := reSQLiteShowTablesLike.FindStringSubmatch(q); m != nil {
+			expr := strings.TrimSpace(m[1])
+			if !strings.Contains(strings.ToUpper(expr), " ESCAPE") {
+				expr += ` ESCAPE '\'`
+			}
+			if strings.Contains(trimmedUp, "FULL TABLES") {
+				return fmt.Sprintf("SELECT name, 'BASE TABLE' AS Table_type FROM sqlite_master WHERE type='table' AND name LIKE %s", expr)
+			}
+			return fmt.Sprintf("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE %s", expr)
+		}
+	}
+	if strings.HasPrefix(trimmedUp, "ALTER TABLE ") {
+		if m := reSQLiteAlterAddIndex.FindStringSubmatch(q); m != nil {
+			tbl, uniq, idxName, cols := m[1], strings.ToUpper(m[2]), m[3], m[4]
+			cols = reSQLiteIdxPrefixLen.ReplaceAllString(cols, "")
+			if idxName == "" {
+				idxName = tbl + "_idx"
+			}
+			if uniq == "UNIQUE" {
+				return fmt.Sprintf("CREATE UNIQUE INDEX IF NOT EXISTS `%s_%s` ON `%s` (%s)", tbl, idxName, tbl, cols)
+			}
+			return fmt.Sprintf("CREATE INDEX IF NOT EXISTS `%s_%s` ON `%s` (%s)", tbl, idxName, tbl, cols)
+		}
+	}
 	if strings.Contains(up, "FOR UPDATE") || strings.Contains(up, "LOCK IN SHARE MODE") {
 		q = reSQLiteForUpdate.ReplaceAllString(q, "")
 		up = strings.ToUpper(q)

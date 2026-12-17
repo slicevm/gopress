@@ -4,10 +4,11 @@
  * and virtual-filesystem require_once/include_once over packed .cas modules.
  */
 
-import { PhpArray, PhpGenerator, Ref, SlotRef, VarRef, deref, isRef, phpArrKV, phpClone, phpIterKV, phpIterVals, phpList, phpMarkByRef, phpObj } from "./array.ts";
+import { PhpArray, PhpGenerator, Ref, SlotRef, VarRef, deref, dirtyTrackerBox, isRef, phpArrKV, phpClone, phpIterKV, phpIterVals, phpList, phpMarkByRef, phpObj } from "./array.ts";
 import { arrGetStr, arrIssetStr, arrSetStr, arrSetStrFresh, phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpKeyExists, phpNum, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSet2, phpSet3, phpSetPath, phpSetPropOwn, phpSetPropScalar, phpStr, phpStrictEq, phpVal } from "./coercion.ts";
 import { buildPhpStdlib, formatPhpDate, phpUnserialize } from "./stdlib.ts";
 import { installReflectionClasses } from "./reflection.ts";
+import { jsProfOn, profCount } from "./prof.ts";
 
 export class PhpExitSignal {
   readonly code: number;
@@ -44,6 +45,7 @@ function findMethodOnTarget(target: any, mKey: string, name: string): { owner: a
 }
 
 export function phpMethod(obj: any, name: string, args: any[]): any {
+  if (jsProfOn) profCount("php.phpMethod");
   obj = deref(obj);
   if (obj === null || obj === undefined) return null;
   const mKey = "__m_" + name;
@@ -149,10 +151,19 @@ export class PhpContext {
   constructor() {
     const std = buildPhpStdlib(
       (cb, args) => this.callCallable(cb, args),
-      (kind) => {
+      (kind, sample) => {
         if (kind === "random") this._purityUsedRandom = true;
-        else if (kind === "date") this._purityUsedDate = true;
+        else if (kind === "date") {
+          if (sample && sample.length >= 2) {
+            if (this._purityDateVals.length < 16 && !this._purityDateVals.includes(sample)) {
+              this._purityDateVals.push(sample);
+            }
+          } else {
+            this._purityUsedDate = true;
+          }
+        }
       },
+      (cb) => this.resolveCallable(cb),
     );
     for (const [name, fn] of Object.entries(std)) {
       const low = name.toLowerCase();
@@ -666,17 +677,44 @@ export class PhpContext {
     installReflectionClasses(this);
     this.defineFn("method_exists", (obj: any, method: string) => {
       obj = deref(obj);
-      const m = phpStr(method);
+      if (obj === null || obj === undefined) return false;
+      const m = typeof method === "string" ? method : phpStr(method);
       const mKey = "__m_" + m;
-      if (typeof obj === "string") {
-        const cls = this.getClass(obj, true);
-        return Boolean(cls && (findMethodOnTarget(cls, mKey, m) || findMethodOnTarget(cls.prototype, mKey, m)));
-      }
-      if (obj && (typeof obj === "object" || typeof obj === "function")) {
-        if (findMethodOnTarget(obj, mKey, m)) return true;
-        if (typeof obj === "object" && typeof obj.constructor === "function" && obj.constructor !== Object) {
-          return Boolean(findMethodOnTarget(obj.constructor, mKey, m));
+      const t = typeof obj;
+      if (t === "object") {
+        // Ultra-fast monomorphic own/prototype exact-case check (95%+ hit rate, 0 prototype walks!)
+        if (typeof obj[mKey] === "function" || typeof obj[m] === "function") return true;
+        const ctor = obj.constructor;
+        if (ctor && ctor !== Object) {
+          let meCache: Map<string, boolean> | undefined = Object.prototype.hasOwnProperty.call(ctor, "__gp_me_cache")
+            ? ctor.__gp_me_cache
+            : undefined;
+          if (meCache) {
+            const hit = meCache.get(m);
+            if (hit !== undefined) return hit;
+          }
+          const found = Boolean(findMethodOnTarget(obj, mKey, m) || findMethodOnTarget(ctor, mKey, m));
+          if (!meCache) {
+            meCache = new Map<string, boolean>();
+            try {
+              Object.defineProperty(ctor, "__gp_me_cache", { value: meCache, enumerable: false, configurable: true });
+            } catch {}
+          }
+          meCache.set(m, found);
+          return found;
         }
+        return Boolean(findMethodOnTarget(obj, mKey, m));
+      }
+      if (t === "string") {
+        const cls = this.getClass(obj, true);
+        if (!cls) return false;
+        if (typeof cls[mKey] === "function" || typeof cls[m] === "function") return true;
+        if (cls.prototype && (typeof cls.prototype[mKey] === "function" || typeof cls.prototype[m] === "function")) return true;
+        return Boolean(findMethodOnTarget(cls, mKey, m) || findMethodOnTarget(cls.prototype, mKey, m));
+      }
+      if (t === "function") {
+        if (typeof obj[mKey] === "function" || typeof obj[m] === "function") return true;
+        return Boolean(findMethodOnTarget(obj, mKey, m));
       }
       return false;
     });
@@ -1048,22 +1086,51 @@ export class PhpContext {
     return out;
   }
 
+  obStart(): void {
+    this.obStack.push("");
+  }
+
+  obGetClean(): string {
+    if (this.obStack.length <= 1) {
+      const out = this.obStack[0] ?? "";
+      this.obStack[0] = "";
+      return out;
+    }
+    return this.obStack.pop() ?? "";
+  }
+
   _purityReadCookie = false;
   _purityUsedRandom = false;
   _purityUsedDate = false;
+  _purityDateVals: string[] = [];
+
+  purityFlagsMask(): number {
+    return (
+      (this._purityReadCookie ? 1 : 0) |
+      (this._purityUsedRandom ? 2 : 0) |
+      (this._purityUsedDate || this._purityDateVals.length > 0 ? 4 : 0)
+    );
+  }
 
   resetPurityFlags(): void {
     this._purityReadCookie = false;
     this._purityUsedRandom = false;
     this._purityUsedDate = false;
+    this._purityDateVals.length = 0;
   }
 
-  drainPurityFlags(): Record<string, boolean> | null {
-    if (!this._purityReadCookie && !this._purityUsedRandom && !this._purityUsedDate) return null;
-    const out: Record<string, boolean> = {};
+  drainPurityFlags(): Record<string, any> | null {
+    if (!this._purityReadCookie && !this._purityUsedRandom && !this._purityUsedDate && this._purityDateVals.length === 0) {
+      return null;
+    }
+    const out: Record<string, any> = {};
     if (this._purityReadCookie) out.read_cookie = true;
     if (this._purityUsedRandom) out.used_random = true;
     if (this._purityUsedDate) out.used_date = true;
+    if (this._purityDateVals.length > 0) {
+      out.date_vals = this._purityDateVals.slice();
+      this._purityDateVals.length = 0;
+    }
     this._purityReadCookie = false;
     this._purityUsedRandom = false;
     this._purityUsedDate = false;
@@ -1092,6 +1159,7 @@ export class PhpContext {
   }
 
   setGlobal(name: string, val: any): void {
+    dirtyTrackerBox.current.mutGen++;
     this.globalRef(name).value = val;
   }
 
@@ -1164,6 +1232,7 @@ export class PhpContext {
   }
 
   callFn(name: string, args: any[] = []): any {
+    if (jsProfOn) profCount("php.callFn:" + name);
     let fn = this.functions.get(name);
     if (!fn) {
       const key = name.charCodeAt(0) === 92 ? name.replace(/^\\+/, "").toLowerCase() : name.toLowerCase();
@@ -1275,6 +1344,57 @@ export class PhpContext {
 
   _fb(name: string): (...args: any[]) => any {
     return (...args: any[]) => this.callFn(name, args);
+  }
+
+  /** Pre-resolves a PHP callable (closure, fn string, "Cls::m", [obj, m], invokable) into a direct JS function once. */
+  resolveCallable(cb: any): ((...args: any[]) => any) | null {
+    cb = deref(cb);
+    if (typeof cb === "function") return cb;
+    if (typeof cb === "string") {
+      if (cb.includes("::")) {
+        const sep = cb.indexOf("::");
+        const clsName = cb.slice(0, sep);
+        const method = cb.slice(sep + 2);
+        const cls = this.getClass(clsName);
+        if (cls) {
+          const mKey = "__m_" + method;
+          const direct = typeof cls[mKey] === "function" ? cls[mKey] : (typeof cls[method] === "function" ? cls[method] : null);
+          if (direct) return direct.bind(cls);
+          return (...args: any[]) => phpMethod(cls, method, args);
+        }
+        return null;
+      }
+      let fn = this.functions.get(cb);
+      if (!fn) {
+        const key = cb.charCodeAt(0) === 92 ? cb.replace(/^\\+/, "").toLowerCase() : cb.toLowerCase();
+        fn = this.functions.get(key);
+      }
+      return fn ?? null;
+    }
+    if (cb instanceof PhpArray) {
+      const target = cb.get(0);
+      const method = phpStr(cb.get(1));
+      if (typeof target === "string") {
+        const cls = this.getClass(target);
+        if (!cls) return null;
+        const mKey = "__m_" + method;
+        const direct = typeof cls[mKey] === "function" ? cls[mKey] : (typeof cls[method] === "function" ? cls[method] : null);
+        if (direct) return direct.bind(cls);
+        return (...args: any[]) => phpMethod(cls, method, args);
+      }
+      if (target) {
+        const mKey = "__m_" + method;
+        const direct = typeof target[mKey] === "function" ? target[mKey] : (typeof target[method] === "function" ? target[method] : null);
+        if (direct) return direct.bind(target);
+        return (...args: any[]) => phpMethod(target, method, args);
+      }
+      return null;
+    }
+    if (cb && typeof cb === "object") {
+      if (typeof cb.__m___invoke === "function") return cb.__m___invoke.bind(cb);
+      if (typeof cb.__invoke === "function") return cb.__invoke.bind(cb);
+    }
+    return null;
   }
 
   callCallable(cb: any, args: any[] = []): any {

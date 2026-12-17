@@ -27,9 +27,16 @@ type MemoCacheStats struct {
 	Bypasses       int64            `json:"bypasses"`
 	Impures        int64            `json:"impures"`
 	Evictions      int64            `json:"evictions"`
-	Coalesced      int64            `json:"coalesced"`
-	Purges         int64            `json:"purges"`
-	ImpureByReason map[string]int64 `json:"impure_by_reason,omitempty"`
+	Coalesced            int64            `json:"coalesced"`
+	Purges               int64            `json:"purges"`
+	NoopWritesCoalesced  int64            `json:"noop_writes_coalesced,omitempty"`
+	NonceTemplateHits    int64            `json:"nonce_template_hits,omitempty"`
+	NonceSlotsStamped    int64            `json:"nonce_slots_stamped,omitempty"`
+	NonceGuardRejections int64            `json:"nonce_guard_rejections,omitempty"`
+	FragmentL0Hits       int64            `json:"fragment_l0_hits,omitempty"`
+	FragmentL0Misses     int64            `json:"fragment_l0_misses,omitempty"`
+	FragmentDirtySkips   int64            `json:"fragment_dirty_skips,omitempty"`
+	ImpureByReason       map[string]int64 `json:"impure_by_reason,omitempty"`
 }
 
 type memoEntry struct {
@@ -69,9 +76,16 @@ type MemoCache struct {
 	misses    atomic.Int64
 	bypasses  atomic.Int64
 	impures   atomic.Int64
-	evictions atomic.Int64
-	coalesced atomic.Int64
-	purges    atomic.Int64
+	evictions            atomic.Int64
+	coalesced            atomic.Int64
+	purges               atomic.Int64
+	noopWritesCoalesced  atomic.Int64
+	nonceTemplateHits    atomic.Int64
+	nonceSlotsStamped    atomic.Int64
+	nonceGuardRejections atomic.Int64
+	fragmentL0Hits       atomic.Int64
+	fragmentL0Misses     atomic.Int64
+	fragmentDirtySkips   atomic.Int64
 }
 
 // NewMemoCache builds a purity-tracked MemoCache. maxMB defaults to 64 MB; ttlSeconds defaults to 300s.
@@ -265,6 +279,42 @@ func (m *MemoCache) RecordImpure(reason string) {
 	m.impureMu.Unlock()
 }
 
+func (m *MemoCache) RecordNoopWriteCoalesced() {
+	if m != nil {
+		m.noopWritesCoalesced.Add(1)
+	}
+}
+
+func (m *MemoCache) RecordNonceTemplateHit(slots int) {
+	if m != nil {
+		m.nonceTemplateHits.Add(1)
+		if slots > 0 {
+			m.nonceSlotsStamped.Add(int64(slots))
+		}
+	}
+}
+
+func (m *MemoCache) RecordNonceGuardRejection() {
+	if m != nil {
+		m.nonceGuardRejections.Add(1)
+	}
+}
+
+func (m *MemoCache) RecordFragmentL0Stats(hits, misses, dirtySkips int64) {
+	if m == nil {
+		return
+	}
+	if hits > 0 {
+		m.fragmentL0Hits.Add(hits)
+	}
+	if misses > 0 {
+		m.fragmentL0Misses.Add(misses)
+	}
+	if dirtySkips > 0 {
+		m.fragmentDirtySkips.Add(dirtySkips)
+	}
+}
+
 // PurgeAll flushes every entry in L1 RAM and L2 ObjectCache.
 func (m *MemoCache) PurgeAll() {
 	if m == nil {
@@ -308,9 +358,16 @@ func (m *MemoCache) Stats() MemoCacheStats {
 		Bypasses:       m.bypasses.Load(),
 		Impures:        m.impures.Load(),
 		Evictions:      m.evictions.Load(),
-		Coalesced:      m.coalesced.Load(),
-		Purges:         m.purges.Load(),
-		ImpureByReason: reasons,
+		Coalesced:            m.coalesced.Load(),
+		Purges:               m.purges.Load(),
+		NoopWritesCoalesced:  m.noopWritesCoalesced.Load(),
+		NonceTemplateHits:    m.nonceTemplateHits.Load(),
+		NonceSlotsStamped:    m.nonceSlotsStamped.Load(),
+		NonceGuardRejections: m.nonceGuardRejections.Load(),
+		FragmentL0Hits:       m.fragmentL0Hits.Load(),
+		FragmentL0Misses:     m.fragmentL0Misses.Load(),
+		FragmentDirtySkips:   m.fragmentDirtySkips.Load(),
+		ImpureByReason:       reasons,
 	}
 }
 

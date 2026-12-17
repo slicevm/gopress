@@ -4,16 +4,19 @@
  * auto-increment indexing, and copy-on-write cloning.
  */
 
+import { jsProfOn, profAdd, profCount, profNow } from "./prof.ts";
+
 export type PhpKey = string | number;
 
 export interface DirtyTracker {
   arrs: PhpArray[];
   propObjs: Set<any>;
   newPropObjs: Set<any>;
+  mutGen: number;
 }
 
 export function createDirtyTracker(): DirtyTracker {
-  return { arrs: [], propObjs: new Set<any>(), newPropObjs: new Set<any>() };
+  return { arrs: [], propObjs: new Set<any>(), newPropObjs: new Set<any>(), mutGen: 0 };
 }
 
 export const dirtyTrackerBox: { current: DirtyTracker } = {
@@ -170,12 +173,16 @@ export class PhpArray {
   _dirty = false;
   _tracked = false;
   _cursor = 0;
+  _hasChildArr = false;
   private _shared = false;
-  // Hybrid backing store:
-  //  - Fast null-proto JS object (`_obj !== null, map === null`) for pure string-keyed associative
-  //    arrays (90%+ of WordPress/Elementor/WooCommerce config arrays): 5x faster alloc, 11.8x faster merge!
-  //  - Standard JS Map (`_obj === null, map !== null`) lazily promoted on any integer/mixed key,
-  //    preserving 100% exact PHP mixed-key insertion order semantics.
+  // 3-mode hybrid backing store (at most ONE of _list, _obj, map is non-null):
+  //  1. Dense packed JS Array (`_list !== null`) for sequential 0..N-1 lists: unlocks Boa
+  //     DenseI32/DenseF64/DenseElement fast paths, O(1) phpList(), and direct Json::try_fast_stringify.
+  //  2. Null-proto JS object (`_obj !== null`) for pure string-keyed associative arrays: unlocks
+  //     Boa FastForInState zero-GC iteration and fast object-spread merge.
+  //  3. Standard JS Map (`map !== null`) lazily promoted on sparse/mixed int+string keys or unset,
+  //     preserving 100% exact PHP mixed-key insertion order and nextInt auto-increment semantics.
+  _list: any[] | null = null;
   _obj: Record<string, any> | null = null;
   _len = 0;
   private map: Map<PhpKey, any> | null = null;
@@ -184,11 +191,16 @@ export class PhpArray {
   private ensureMap(): Map<PhpKey, any> {
     if (this.map !== null) return this.map;
     const m = new Map<PhpKey, any>();
-    if (this._obj !== null) {
+    if (this._list !== null) {
+      const l = this._list;
+      for (let i = 0; i < l.length; i++) {
+        m.set(i, l[i]);
+      }
+      this.nextInt = l.length;
+      this._list = null;
+    } else if (this._obj !== null) {
       const o = this._obj;
-      const ks = Object.keys(o);
-      for (let i = 0; i < ks.length; i++) {
-        const k = ks[i];
+      for (const k in o) {
         m.set(k, o[k]);
       }
       this._obj = null;
@@ -199,39 +211,79 @@ export class PhpArray {
   }
 
   // Zend-Engine Copy-on-Write detach: performs a 1-level shallow copy of the backing store
-  // and O(1) COW-clones child PhpArrays so mutations never alias shared snapshots or copies.
+  // and O(1) COW-clones child PhpArrays (only when _hasChildArr is true!) so mutations
+  // never alias shared snapshots or copies.
   detach(): void {
     if (!this._shared) return;
+    const t0 = jsProfOn ? profNow() : 0;
+    if (this._list !== null) {
+      const next = this._list.slice();
+      if (this._hasChildArr) {
+        let hasChild = false;
+        for (let i = 0; i < next.length; i++) {
+          const v = next[i];
+          if (v instanceof PhpArray) {
+            next[i] = v.clone();
+            hasChild = true;
+          }
+        }
+        this._hasChildArr = hasChild;
+      }
+      this._list = next;
+      this._shared = false;
+      if (jsProfOn) profAdd("arr.detach_list", profNow() - t0);
+      return;
+    }
     if (this._obj !== null) {
-      const src = this._obj;
-      const next: Record<string, any> = { __proto__: null, ...src };
-      const ks = Object.keys(next);
-      for (let i = 0; i < ks.length; i++) {
-        const k = ks[i];
-        const v = next[k];
-        if (v instanceof PhpArray) next[k] = v.clone();
+      const next: Record<string, any> = { __proto__: null, ...this._obj };
+      if (this._hasChildArr) {
+        let hasChild = false;
+        for (const k in next) {
+          const v = next[k];
+          if (v instanceof PhpArray) {
+            next[k] = v.clone();
+            hasChild = true;
+          }
+        }
+        this._hasChildArr = hasChild;
       }
       this._obj = next;
       this._shared = false;
+      if (jsProfOn) profAdd("arr.detach_obj", profNow() - t0);
       return;
     }
     if (this.map !== null) {
-      const next = new Map<PhpKey, any>();
-      this.map.forEach((v, k) => {
-        next.set(k, v instanceof PhpArray ? v.clone() : v);
-      });
-      this.map = next;
+      if (!this._hasChildArr) {
+        this.map = new Map(this.map);
+      } else {
+        const next = new Map<PhpKey, any>();
+        let hasChild = false;
+        this.map.forEach((v, k) => {
+          if (v instanceof PhpArray) {
+            next.set(k, v.clone());
+            hasChild = true;
+          } else {
+            next.set(k, v);
+          }
+        });
+        this._hasChildArr = hasChild;
+        this.map = next;
+      }
     }
     this._shared = false;
+    if (jsProfOn) profAdd("arr.detach_map", profNow() - t0);
   }
 
   private markDirty(): void {
     if (this._shared) this.detach();
-    if (!this._dirty) {
-      this._dirty = true;
-      if (this._tracked) {
+    if (this._tracked) {
+      dirtyTrackerBox.current.mutGen++;
+      if (!this._dirty) {
+        this._dirty = true;
         dirtyTrackerBox.current.arrs.push(this);
       }
+    } else if (!this._dirty) {
+      this._dirty = true;
     }
   }
 
@@ -259,7 +311,17 @@ export class PhpArray {
       return arr;
     }
     if (Array.isArray(val)) {
-      for (const item of val) arr.push(item);
+      const len = val.length;
+      if (len > 0) {
+        const copy = val.slice();
+        arr._list = copy;
+        for (let i = 0; i < len; i++) {
+          if (copy[i] instanceof PhpArray) {
+            arr._hasChildArr = true;
+            break;
+          }
+        }
+      }
       return arr;
     }
     if (typeof val === "object") {
@@ -308,11 +370,20 @@ export class PhpArray {
   }
 
   get length(): number {
+    if (this._list !== null) return this._list.length;
     if (this._obj !== null) return this._len;
     return this.map !== null ? this.map.size : 0;
   }
 
   get(key: any): any {
+    if (this._list !== null) {
+      if (typeof key === "number") {
+        const i = Math.trunc(key);
+        return i >= 0 && i < this._list.length ? this._list[i] : undefined;
+      }
+      const nk = normalizePhpKey(key);
+      return typeof nk === "number" && nk >= 0 && nk < this._list.length ? this._list[nk] : undefined;
+    }
     if (this._obj !== null) {
       if (typeof key === "string") return this._obj[key];
       if (key === null || key === undefined) return this._obj[""];
@@ -323,6 +394,10 @@ export class PhpArray {
   }
 
   has(key: any): boolean {
+    if (this._list !== null) {
+      const nk = typeof key === "number" ? Math.trunc(key) : normalizePhpKey(key);
+      return typeof nk === "number" && nk >= 0 && nk < this._list.length;
+    }
     if (this._obj !== null) {
       if (typeof key === "string") return key in this._obj;
       if (key === null || key === undefined) return "" in this._obj;
@@ -337,6 +412,18 @@ export class PhpArray {
       return this.push(value);
     }
     this.markDirty();
+    if (value instanceof PhpArray) this._hasChildArr = true;
+    if (this._list !== null) {
+      const nk = typeof key === "number" ? Math.trunc(key) : normalizePhpKey(key);
+      if (typeof nk === "number" && nk >= 0 && nk <= this._list.length) {
+        this._list[nk] = value;
+        return value;
+      }
+      const m = this.ensureMap();
+      if (typeof nk === "number" && nk >= this.nextInt) this.nextInt = nk + 1;
+      m.set(nk, value);
+      return value;
+    }
     if (this._obj !== null) {
       if (typeof key === "string" && isPlainObjKey(key)) {
         if (!(key in this._obj)) this._len++;
@@ -350,12 +437,18 @@ export class PhpArray {
       m.set(k, value);
       return value;
     }
-    if (this.map === null && typeof key === "string" && isPlainObjKey(key)) {
-      const o: Record<string, any> = Object.create(null);
-      o[key] = value;
-      this._obj = o;
-      this._len = 1;
-      return value;
+    if (this.map === null) {
+      if (typeof key === "string" && isPlainObjKey(key)) {
+        const o: Record<string, any> = Object.create(null);
+        o[key] = value;
+        this._obj = o;
+        this._len = 1;
+        return value;
+      }
+      if (key === 0 || key === "0") {
+        this._list = [value];
+        return value;
+      }
     }
     const m = this.ensureMap();
     const k = normalizePhpKey(key);
@@ -368,8 +461,25 @@ export class PhpArray {
 
   push(...values: any[]): number {
     this.markDirty();
+    const n = values.length;
+    if (!this._hasChildArr) {
+      for (let i = 0; i < n; i++) {
+        if (values[i] instanceof PhpArray) {
+          this._hasChildArr = true;
+          break;
+        }
+      }
+    }
+    if (this._list !== null) {
+      for (let i = 0; i < n; i++) this._list.push(values[i]);
+      return this._list.length;
+    }
+    if (this._obj === null && this.map === null) {
+      this._list = n === 1 ? [values[0]] : values.slice();
+      return this._list.length;
+    }
     const m = this.ensureMap();
-    for (let i = 0; i < values.length; i++) {
+    for (let i = 0; i < n; i++) {
       m.set(this.nextInt, values[i]);
       this.nextInt++;
     }
@@ -378,6 +488,13 @@ export class PhpArray {
 
   unset(key: any): void {
     this.markDirty();
+    if (this._list !== null) {
+      // Promote to Map preserving nextInt === _list.length so subsequent `$a[] = x`
+      // strictly follows PHP's auto-increment semantics after unset!
+      const m = this.ensureMap();
+      m.delete(normalizePhpKey(key));
+      return;
+    }
     if (this._obj !== null) {
       const sk = typeof key === "string" ? key : (key === null || key === undefined ? "" : null);
       if (sk !== null && sk in this._obj) {
@@ -393,6 +510,7 @@ export class PhpArray {
 
   clear(): void {
     this.markDirty();
+    this._list = null;
     if (this._obj !== null) {
       this._obj = Object.create(null);
       this._len = 0;
@@ -401,14 +519,37 @@ export class PhpArray {
       this.map.clear();
     }
     this.nextInt = 0;
+    this._hasChildArr = false;
+  }
+
+  replaceWithList(vals: any[]): void {
+    this.markDirty();
+    this._list = vals;
+    this._obj = null;
+    this._len = 0;
+    this.map = null;
+    this.nextInt = vals.length;
+    let hc = false;
+    for (let i = 0; i < vals.length; i++) {
+      if (vals[i] instanceof PhpArray) {
+        hc = true;
+        break;
+      }
+    }
+    this._hasChildArr = hc;
   }
 
   forEach(cb: (val: any, key: PhpKey) => void): void {
+    if (this._list !== null) {
+      const l = this._list;
+      for (let i = 0; i < l.length; i++) {
+        cb(l[i], i);
+      }
+      return;
+    }
     if (this._obj !== null) {
       const o = this._obj;
-      const ks = Object.keys(o);
-      for (let i = 0; i < ks.length; i++) {
-        const k = ks[i];
+      for (const k in o) {
         cb(o[k], k);
       }
       return;
@@ -423,13 +564,15 @@ export class PhpArray {
     this._dirty = false;
     this._shared = true;
     const entries: Array<[PhpKey, any]> = [];
+    const ni = this._list !== null ? this._list.length : this.nextInt;
     this.forEach((v, k) => {
       entries.push([k, v instanceof PhpArray ? v.clone() : v]);
     });
-    return { entries, nextInt: this.nextInt };
+    return { entries, nextInt: ni };
   }
 
   restoreRaw(entries: Array<[PhpKey, any]>, nextInt: number): void {
+    this._list = null;
     this._obj = null;
     this._len = 0;
     if (this._shared || this.map === null) {
@@ -438,47 +581,79 @@ export class PhpArray {
     } else {
       this.map.clear();
     }
+    let hc = false;
     for (let i = 0; i < entries.length; i++) {
       const v = entries[i][1];
-      this.map.set(entries[i][0], v instanceof PhpArray ? v.clone() : v);
+      if (v instanceof PhpArray) {
+        this.map.set(entries[i][0], v.clone());
+        hc = true;
+      } else {
+        this.map.set(entries[i][0], v);
+      }
     }
+    this._hasChildArr = hc;
     this.nextInt = nextInt;
     this._dirty = false;
   }
 
   keys(): PhpKey[] {
+    if (this._list !== null) {
+      const n = this._list.length;
+      const out = new Array<number>(n);
+      for (let i = 0; i < n; i++) out[i] = i;
+      return out;
+    }
     if (this._obj !== null) return Object.keys(this._obj);
     return this.map !== null ? Array.from(this.map.keys()) : [];
   }
 
   values(): any[] {
+    if (this._list !== null) return this._list.slice();
     if (this._obj !== null) return Object.values(this._obj);
     return this.map !== null ? Array.from(this.map.values()) : [];
   }
 
   entries(): Array<[PhpKey, any]> {
+    if (this._list !== null) {
+      const l = this._list;
+      const n = l.length;
+      const out = new Array<[PhpKey, any]>(n);
+      for (let i = 0; i < n; i++) out[i] = [i, l[i]];
+      return out;
+    }
     if (this._obj !== null) return Object.entries(this._obj);
     return this.map !== null ? Array.from(this.map.entries()) : [];
   }
 
   // Zero-allocation iterables for internal hot loops & foreach
   rawKeys(): Iterable<PhpKey> {
+    if (this._list !== null) return this.keys();
     if (this._obj !== null) return Object.keys(this._obj);
     return this.map !== null ? this.map.keys() : EMPTY_ARR;
   }
 
   rawValues(): Iterable<any> {
+    if (this._list !== null) return this._list;
     if (this._obj !== null) return Object.values(this._obj);
     return this.map !== null ? this.map.values() : EMPTY_ARR;
   }
 
   rawEntries(): Iterable<[PhpKey, any]> {
+    if (this._list !== null) return this.entries();
     if (this._obj !== null) return Object.entries(this._obj);
     return this.map !== null ? this.map.entries() : EMPTY_ARR;
   }
 
   // Fast unchecked insertion for brand-new untracked PhpArrays with already-normalized keys
   setFresh(k: PhpKey, v: any): void {
+    if (v instanceof PhpArray) this._hasChildArr = true;
+    if (this._list !== null) {
+      if (typeof k === "number" && k >= 0 && k <= this._list.length) {
+        this._list[k] = v;
+        return;
+      }
+      this.ensureMap();
+    }
     if (this._obj !== null) {
       if (typeof k === "string" && isPlainObjKey(k)) {
         if (!(k in this._obj)) this._len++;
@@ -487,12 +662,18 @@ export class PhpArray {
       }
       this.ensureMap();
     }
-    if (this.map === null && typeof k === "string" && isPlainObjKey(k)) {
-      const o: Record<string, any> = Object.create(null);
-      o[k] = v;
-      this._obj = o;
-      this._len = 1;
-      return;
+    if (this.map === null) {
+      if (typeof k === "string" && isPlainObjKey(k)) {
+        const o: Record<string, any> = Object.create(null);
+        o[k] = v;
+        this._obj = o;
+        this._len = 1;
+        return;
+      }
+      if (k === 0) {
+        this._list = [v];
+        return;
+      }
     }
     const m = this.ensureMap();
     if (typeof k === "number" && k >= this.nextInt) {
@@ -502,16 +683,31 @@ export class PhpArray {
   }
 
   pushFresh(v: any): void {
+    if (v instanceof PhpArray) this._hasChildArr = true;
+    if (this._list !== null) {
+      this._list.push(v);
+      return;
+    }
+    if (this._obj === null && this.map === null) {
+      this._list = [v];
+      return;
+    }
     const m = this.ensureMap();
     m.set(this.nextInt++, v);
   }
 
   getRaw(k: PhpKey): any {
+    if (this._list !== null) {
+      return typeof k === "number" && k >= 0 && k < this._list.length ? this._list[k] : undefined;
+    }
     if (this._obj !== null) return typeof k === "string" ? this._obj[k] : undefined;
     return this.map !== null ? this.map.get(k) : undefined;
   }
 
   hasRaw(k: PhpKey): boolean {
+    if (this._list !== null) {
+      return typeof k === "number" && k >= 0 && k < this._list.length;
+    }
     if (this._obj !== null) return typeof k === "string" && k in this._obj;
     return this.map !== null ? this.map.has(k) : false;
   }
@@ -519,15 +715,18 @@ export class PhpArray {
   clone(): PhpArray {
     this._shared = true;
     const copy = new PhpArray();
+    copy._list = this._list;
     copy._obj = this._obj;
     copy._len = this._len;
     copy.map = this.map;
     copy.nextInt = this.nextInt;
+    copy._hasChildArr = this._hasChildArr;
     copy._shared = true;
     return copy;
   }
 
   isList(): boolean {
+    if (this._list !== null) return true;
     if (this._obj !== null) return this._len === 0;
     if (this.map === null || this.map.size === 0) return true;
     let i = 0;
@@ -539,34 +738,55 @@ export class PhpArray {
   }
 
   toPlain(): any {
-    if (this._obj !== null) {
-      if (this._len === 0) return [];
-      const src = this._obj;
-      const obj: Record<string, any> = {};
-      const ks = Object.keys(src);
-      for (let i = 0; i < ks.length; i++) {
-        const k = ks[i];
-        const v = src[k];
-        obj[k] = v instanceof PhpArray ? v.toPlain() : v;
+    const t0 = jsProfOn ? profNow() : 0;
+    let outRes: any;
+    if (this._list !== null) {
+      const l = this._list;
+      if (!this._hasChildArr) {
+        outRes = l.slice();
+      } else {
+        const n = l.length;
+        const out = new Array(n);
+        for (let i = 0; i < n; i++) {
+          const v = l[i];
+          out[i] = v instanceof PhpArray ? v.toPlain() : v;
+        }
+        outRes = out;
       }
-      return obj;
-    }
-    if (this.map === null || this.map.size === 0) return [];
-    if (this.isList()) {
+    } else if (this._obj !== null) {
+      if (this._len === 0) outRes = [];
+      else if (!this._hasChildArr) {
+        outRes = { ...this._obj };
+      } else {
+        const src = this._obj;
+        const obj: Record<string, any> = {};
+        for (const k in src) {
+          const v = src[k];
+          obj[k] = v instanceof PhpArray ? v.toPlain() : v;
+        }
+        outRes = obj;
+      }
+    } else if (this.map === null || this.map.size === 0) {
+      outRes = [];
+    } else if (this.isList()) {
       const out: any[] = [];
       this.map.forEach((v) => {
         out.push(v instanceof PhpArray ? v.toPlain() : v);
       });
-      return out;
+      outRes = out;
+    } else {
+      const obj: Record<string, any> = {};
+      this.map.forEach((v, k) => {
+        obj[String(k)] = v instanceof PhpArray ? v.toPlain() : v;
+      });
+      outRes = obj;
     }
-    const obj: Record<string, any> = {};
-    this.map.forEach((v, k) => {
-      obj[String(k)] = v instanceof PhpArray ? v.toPlain() : v;
-    });
-    return obj;
+    if (jsProfOn) profAdd("arr.toPlain", profNow() - t0);
+    return outRes;
   }
 
   [Symbol.iterator](): Iterator<any> {
+    if (this._list !== null) return this._list[Symbol.iterator]();
     if (this._obj !== null) return Object.values(this._obj)[Symbol.iterator]();
     return this.map !== null ? this.map.values() : EMPTY_ARR[Symbol.iterator]();
   }
@@ -580,6 +800,7 @@ const EMPTY_ARR: any[] = [];
 export function phpIterVals(raw: any): any[] {
   if (raw === null || raw === undefined) return EMPTY_ARR;
   if (raw instanceof PhpArray) {
+    if (raw._list !== null) return raw._list.length === 0 ? EMPTY_ARR : raw._list.slice();
     if (raw._obj !== null) return raw._len === 0 ? EMPTY_ARR : Object.values(raw._obj);
     const m = (raw as any).map as Map<PhpKey, any> | null;
     if (m === null || m.size === 0) return EMPTY_ARR;
@@ -593,13 +814,22 @@ export function phpIterVals(raw: any): any[] {
 export function phpIterKV(raw: any): any[] {
   if (raw === null || raw === undefined) return EMPTY_ARR;
   const arr = raw instanceof PhpArray ? raw : PhpArray.from(raw);
+  if (arr._list !== null) {
+    const l = arr._list;
+    const n = l.length;
+    if (n === 0) return EMPTY_ARR;
+    const out = new Array(n * 2);
+    for (let i = 0; i < n; i++) {
+      out[i * 2] = i;
+      out[i * 2 + 1] = l[i];
+    }
+    return out;
+  }
   if (arr._obj !== null) {
     if (arr._len === 0) return EMPTY_ARR;
     const o = arr._obj;
-    const ks = Object.keys(o);
     const out: any[] = [];
-    for (let i = 0; i < ks.length; i++) {
-      const k = ks[i];
+    for (const k in o) {
       out.push(k, o[k]);
     }
     return out;
@@ -612,11 +842,12 @@ export function phpIterKV(raw: any): any[] {
 }
 
 // Zero-Map-allocation builder for pure string-keyed associative PHP array literals:
-// phpObj({ __proto__: null, label: "Title", type: "text" }, 2)
-export function phpObj(obj: Record<string, any>, len?: number): PhpArray {
+// phpObj({ __proto__: null, label: "Title", type: "text" }, 2, false)
+export function phpObj(obj: Record<string, any>, len?: number, hasChildArr = true): PhpArray {
   const a = new PhpArray();
   a._obj = obj;
   a._len = len !== undefined ? len : Object.keys(obj).length;
+  a._hasChildArr = hasChildArr;
   return a;
 }
 
@@ -640,12 +871,38 @@ export function phpArrKV(...kv: any[]): PhpArray {
   return a;
 }
 
-// Zero-tuple-allocation literal indexed list builder: phpList(v0, v1, v2, ...)
+// Zero-Map, O(1) dense packed JS Array builder for indexed list literals: phpList(v0, v1, v2, ...)
 export function phpList(...items: any[]): PhpArray {
+  if (jsProfOn) profCount("arr.phpList");
   const a = new PhpArray();
   const len = items.length;
-  for (let i = 0; i < len; i++) {
-    a.pushFresh(items[i]);
+  if (len > 0) {
+    a._list = items;
+    for (let i = 0; i < len; i++) {
+      if (items[i] instanceof PhpArray) {
+        a._hasChildArr = true;
+        break;
+      }
+    }
+  }
+  return a;
+}
+
+// Direct packed-list constructor for internal array ops (caller hands ownership of `list`).
+export function phpListDirect(list: any[], hasChildArr?: boolean): PhpArray {
+  const a = new PhpArray();
+  if (list.length > 0) {
+    a._list = list;
+    if (hasChildArr !== undefined) {
+      a._hasChildArr = hasChildArr;
+    } else {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i] instanceof PhpArray) {
+          a._hasChildArr = true;
+          break;
+        }
+      }
+    }
   }
   return a;
 }

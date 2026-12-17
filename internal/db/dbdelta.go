@@ -246,7 +246,9 @@ func (w *WPDB) execCreateTableSQLite(ctx context.Context, table, body string) er
 		}
 
 		cm := reColDef.FindStringSubmatch(p)
-		if cm != nil && singleAutoIncPK != "" && strings.EqualFold(cm[1], singleAutoIncPK) && strings.Contains(strings.ToUpper(p), "AUTO_INCREMENT") {
+		upP := strings.ToUpper(p)
+		if cm != nil && strings.Contains(upP, "AUTO_INCREMENT") &&
+			((singleAutoIncPK != "" && strings.EqualFold(cm[1], singleAutoIncPK)) || strings.Contains(upP, "PRIMARY KEY")) {
 			colDefs = append(colDefs, fmt.Sprintf("`%s` INTEGER PRIMARY KEY AUTOINCREMENT", cm[1]))
 			continue
 		}
