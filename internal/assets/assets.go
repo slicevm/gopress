@@ -23,6 +23,22 @@ type Asset struct {
 	Localized    map[string]any
 }
 
+// QueueOp records a single replayable asset mutation so purity-memoized fragments can
+// losslessly replay every style/script registration, enqueue, inline snippet, and localization.
+type QueueOp struct {
+	Kind       string   `json:"k"` // reg_style, enq_style, reg_script, enq_script, inline_style, inline_script, localize
+	Handle     string   `json:"h"`
+	Src        string   `json:"s,omitempty"`
+	Deps       []string `json:"d,omitempty"`
+	Version    string   `json:"v,omitempty"`
+	Media      string   `json:"m,omitempty"`
+	InFooter   bool     `json:"f,omitempty"`
+	Code       string   `json:"c,omitempty"`
+	Position   string   `json:"p,omitempty"`
+	ObjectName string   `json:"o,omitempty"`
+	Data       any      `json:"data,omitempty"`
+}
+
 // Queue manages registered and enqueued styles and scripts with topological dependency sorting.
 type Queue struct {
 	mu             sync.RWMutex
@@ -32,6 +48,61 @@ type Queue struct {
 	enqueuedScript []string
 	printedStyles  map[string]bool
 	printedScripts map[string]bool
+	ops            []QueueOp
+}
+
+// Mark returns the current operation log cursor for capturing an asset delta across a hook/fragment.
+func (q *Queue) Mark() int {
+	if q == nil {
+		return 0
+	}
+	q.mu.RLock()
+	n := len(q.ops)
+	q.mu.RUnlock()
+	return n
+}
+
+// OpsSince returns a copy of all asset operations recorded since mark.
+func (q *Queue) OpsSince(mark int) []QueueOp {
+	if q == nil {
+		return nil
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if mark < 0 {
+		mark = 0
+	}
+	if mark >= len(q.ops) {
+		return nil
+	}
+	out := make([]QueueOp, len(q.ops)-mark)
+	copy(out, q.ops[mark:])
+	return out
+}
+
+// ReplayOps replays previously captured asset operations into this Queue in exact original order.
+func (q *Queue) ReplayOps(ops []QueueOp) {
+	if q == nil || len(ops) == 0 {
+		return
+	}
+	for _, op := range ops {
+		switch op.Kind {
+		case "reg_style":
+			q.RegisterStyle(op.Handle, op.Src, op.Deps, op.Version, op.Media)
+		case "enq_style":
+			q.EnqueueStyle(op.Handle, op.Src, op.Deps, op.Version, op.Media)
+		case "reg_script":
+			q.RegisterScript(op.Handle, op.Src, op.Deps, op.Version, op.InFooter)
+		case "enq_script":
+			q.EnqueueScript(op.Handle, op.Src, op.Deps, op.Version, op.InFooter)
+		case "inline_style":
+			q.AddInlineStyle(op.Handle, op.Code)
+		case "inline_script":
+			q.AddInlineScript(op.Handle, op.Code, op.Position)
+		case "localize":
+			q.LocalizeScript(op.Handle, op.ObjectName, op.Data)
+		}
+	}
 }
 
 // NewQueue creates an empty asset queue.
@@ -177,6 +248,7 @@ func (q *Queue) RegisterStyle(handle, src string, deps []string, ver, media stri
 		media = "all"
 	}
 	q.styles[handle] = &Asset{Handle: handle, Src: src, Deps: deps, Version: ver, Media: media}
+	q.ops = append(q.ops, QueueOp{Kind: "reg_style", Handle: handle, Src: src, Deps: append([]string(nil), deps...), Version: ver, Media: media})
 }
 
 // EnqueueStyle mimics wp_enqueue_style().
@@ -193,6 +265,7 @@ func (q *Queue) EnqueueStyle(handle, src string, deps []string, ver, media strin
 		}
 		q.styles[handle] = &Asset{Handle: handle, Src: src, Deps: deps, Version: ver, Media: media, Inline: prevInline}
 	}
+	q.ops = append(q.ops, QueueOp{Kind: "enq_style", Handle: handle, Src: src, Deps: append([]string(nil), deps...), Version: ver, Media: media})
 	for _, h := range q.enqueuedStyles {
 		if h == handle {
 			return
@@ -218,6 +291,7 @@ func (q *Queue) RegisterScript(handle, src string, deps []string, ver string, in
 		}
 	}
 	q.scripts[handle] = a
+	q.ops = append(q.ops, QueueOp{Kind: "reg_script", Handle: handle, Src: src, Deps: append([]string(nil), deps...), Version: ver, InFooter: inFooter})
 }
 
 // EnqueueScript mimics wp_enqueue_script().
@@ -239,6 +313,7 @@ func (q *Queue) EnqueueScript(handle, src string, deps []string, ver string, inF
 		}
 		q.scripts[handle] = a
 	}
+	q.ops = append(q.ops, QueueOp{Kind: "enq_script", Handle: handle, Src: src, Deps: append([]string(nil), deps...), Version: ver, InFooter: inFooter})
 	for _, h := range q.enqueuedScript {
 		if h == handle {
 			return
@@ -260,6 +335,7 @@ func (q *Queue) AddInlineStyle(handle, css string) {
 		q.styles[handle] = st
 	}
 	st.Inline = append(st.Inline, css)
+	q.ops = append(q.ops, QueueOp{Kind: "inline_style", Handle: handle, Code: css})
 }
 
 // AddInlineScript mimics wp_add_inline_script($handle, $code, $position).
@@ -280,6 +356,7 @@ func (q *Queue) AddInlineScript(handle, code, position string) {
 	} else {
 		sc.InlineAfter = append(sc.InlineAfter, code)
 	}
+	q.ops = append(q.ops, QueueOp{Kind: "inline_script", Handle: handle, Code: code, Position: position})
 }
 
 // HasStyleContaining reports whether any enqueued stylesheet URL contains substr.
@@ -307,6 +384,7 @@ func (q *Queue) LocalizeScript(handle, objectName string, data any) bool {
 		sc.Localized = make(map[string]any)
 	}
 	sc.Localized[objectName] = data
+	q.ops = append(q.ops, QueueOp{Kind: "localize", Handle: handle, ObjectName: objectName, Data: data})
 	return true
 }
 

@@ -33,12 +33,13 @@ func (m *SandboxManager) basePayload(op string) map[string]any {
 func (m *SandboxManager) basePayloadFor(inst *SliceInstance, op string) map[string]any {
 	optsVer := m.engine.Options.Version()
 	p := map[string]any{
-		"op":          op,
-		"rpc_url":     m.hostRPCURL,
-		"site_url":    m.engine.Cfg.SiteURL,
-		"home_url":    m.engine.Cfg.HomeURL,
-		"options_ver": optsVer,
-		"routing_ver": m.routingVer.Load(),
+		"op":             op,
+		"rpc_url":        m.hostRPCURL,
+		"site_url":       m.engine.Cfg.SiteURL,
+		"home_url":       m.engine.Cfg.HomeURL,
+		"options_ver":    optsVer,
+		"routing_ver":    m.routingVer.Load(),
+		"is_block_theme": m.engine.IsBlockTheme(),
 	}
 	if inst == nil || inst.lastOptionsVer.Load() != optsVer {
 		p["options"] = m.engine.Options.Snapshot()
@@ -451,6 +452,18 @@ type sandboxInlineScript struct {
 	After  []string `json:"after"`
 }
 
+type sandboxQueryOverride struct {
+	Posts             []query.Post `json:"posts,omitempty"`
+	HasPosts          bool         `json:"has_posts,omitempty"`
+	IsPage            *bool        `json:"is_page,omitempty"`
+	IsSingle          *bool        `json:"is_single,omitempty"`
+	IsSingular        *bool        `json:"is_singular,omitempty"`
+	IsArchive         *bool        `json:"is_archive,omitempty"`
+	IsPostTypeArchive *bool        `json:"is_post_type_archive,omitempty"`
+	Is404             *bool        `json:"is_404,omitempty"`
+	IsHome            *bool        `json:"is_home,omitempty"`
+}
+
 type sandboxResponseMeta struct {
 	Redirect         *lifecycle.RedirectInfo        `json:"redirect,omitempty"`
 	Headers          map[string]string              `json:"headers,omitempty"`
@@ -462,12 +475,49 @@ type sandboxResponseMeta struct {
 	LocalizedScripts []sandboxLocalizedScript       `json:"localized_scripts,omitempty"`
 	InlineStyles     map[string][]string            `json:"inline_styles,omitempty"`
 	InlineScripts    map[string]sandboxInlineScript `json:"inline_scripts,omitempty"`
+	Purity           map[string]any                 `json:"purity,omitempty"`
+	QueryOverride    *sandboxQueryOverride          `json:"query_override,omitempty"`
 }
 
 func applySandboxResponseMeta(ctx context.Context, meta sandboxResponseMeta, output string) {
 	rc := lifecycle.RequestContextFrom(ctx)
 	if rc == nil {
 		return
+	}
+	if len(meta.Purity) > 0 {
+		if ps := rc.CurrentPurityScope(); ps != nil {
+			ps.MergeWorkerFlags(meta.Purity)
+		}
+	}
+	if qo := meta.QueryOverride; qo != nil {
+		if wpq := rc.Query(); wpq != nil {
+			if qo.HasPosts {
+				wpq.Posts = qo.Posts
+				wpq.PostCount = len(qo.Posts)
+				wpq.FoundPosts = len(qo.Posts)
+			}
+			if qo.IsPage != nil {
+				wpq.IsPage = *qo.IsPage
+			}
+			if qo.IsSingle != nil {
+				wpq.IsSingle = *qo.IsSingle
+			}
+			if qo.IsSingular != nil {
+				wpq.IsSingular = *qo.IsSingular
+			}
+			if qo.IsArchive != nil {
+				wpq.IsArchive = *qo.IsArchive
+			}
+			if qo.IsPostTypeArchive != nil {
+				wpq.IsPostTypeArchive = *qo.IsPostTypeArchive
+			}
+			if qo.Is404 != nil {
+				wpq.Is404 = *qo.Is404
+			}
+			if qo.IsHome != nil {
+				wpq.IsHome = *qo.IsHome
+			}
+		}
 	}
 	if len(meta.Headers) > 0 {
 		rc.AddResponseHeaderMap(meta.Headers)
@@ -653,6 +703,9 @@ func (m *SandboxManager) invokeHook(ctx context.Context, hookName, callbackID st
 	markOptionsSynced(inst, payload)
 	applySandboxResponseMeta(ctx, out.sandboxResponseMeta, out.Output)
 	if !out.OK {
+		if profileRPC {
+			log.Printf("[gopress:sandbox] InvokeHook(%s, %s) not ok: %s", hookName, callbackID, out.Error)
+		}
 		return value, fmt.Errorf("sandbox hook %s: %s", hookName, out.Error)
 	}
 	return out.Value, nil

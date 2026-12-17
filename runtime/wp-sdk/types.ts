@@ -210,6 +210,7 @@ export interface RequestState {
   themeSlug: string;
   parentThemeSlug: string;
   isAdmin: boolean;
+  isBlockTheme?: boolean;
   extraBodyClasses?: string[];
 }
 

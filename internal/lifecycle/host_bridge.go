@@ -40,6 +40,15 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 	if p == nil {
 		p = map[string]any{}
 	}
+	// Conditional no-op writes (update_option, delete_*_meta) record impurity ONLY if a row actually changed.
+	deferRecord := req.Op == "update_option" || req.Op == "delete_post_meta" || req.Op == "delete_term_meta" || req.Op == "delete_user_meta"
+	if !deferRecord {
+		if rc := RequestContextFrom(ctx); rc != nil {
+			if ps := rc.CurrentPurityScope(); ps != nil {
+				ps.RecordHostOp(req.Op, p)
+			}
+		}
+	}
 
 	switch req.Op {
 	case "get_option":
@@ -48,6 +57,13 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 
 	case "update_option":
 		changed, err := e.Options.UpdateChanged(ctx, strArg(p, "name"), p["value"])
+		if changed || err != nil {
+			if rc := RequestContextFrom(ctx); rc != nil {
+				if ps := rc.CurrentPurityScope(); ps != nil {
+					ps.MarkImpure(ImpureOptionWrite)
+				}
+			}
+		}
 		return wrapResp(changed, err)
 
 	case "add_option":
@@ -322,6 +338,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 			id, err = e.Repo.InsertPostWithHooks(ctx, post, e.BaseHooks)
 		}
 		if err == nil {
+			e.Versions.BumpPosts()
 			e.PurgePageCache()
 		}
 		return wrapResp(id, err)
@@ -333,6 +350,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		}
 		id, err := e.Repo.UpdatePost(ctx, post, e.BaseHooks)
 		if err == nil {
+			e.Versions.BumpPosts()
 			e.PurgePageCache()
 		}
 		return wrapResp(id, err)
@@ -340,6 +358,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 	case "wp_trash_post":
 		post, err := e.Repo.TrashPost(ctx, int64Arg(p, "post_id"), e.BaseHooks)
 		if err == nil {
+			e.Versions.BumpPosts()
 			e.PurgePageCache()
 		}
 		return wrapResp(post, err)
@@ -348,6 +367,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		force, _ := p["force"].(bool)
 		post, err := e.Repo.DeletePost(ctx, int64Arg(p, "post_id"), force, e.BaseHooks)
 		if err == nil {
+			e.Versions.BumpPosts()
 			e.PurgePageCache()
 		}
 		return wrapResp(post, err)
@@ -360,6 +380,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 	case "update_post_meta":
 		err := e.Repo.UpdatePostMeta(ctx, int64Arg(p, "post_id"), strArg(p, "key"), p["value"])
 		if err == nil {
+			e.Versions.BumpPosts()
 			e.PurgePageCache()
 		}
 		return wrapResp(err == nil, err)
@@ -368,6 +389,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		unique, _ := p["unique"].(bool)
 		mid, err := e.Repo.AddPostMeta(ctx, int64Arg(p, "post_id"), strArg(p, "key"), p["value"], unique)
 		if err == nil {
+			e.Versions.BumpPosts()
 			e.PurgePageCache()
 		}
 		return wrapResp(mid, err)
@@ -375,6 +397,12 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 	case "delete_post_meta":
 		ok, err := e.Repo.DeletePostMeta(ctx, int64Arg(p, "post_id"), strArg(p, "key"), p["value"])
 		if err == nil && ok {
+			if rc := RequestContextFrom(ctx); rc != nil {
+				if ps := rc.CurrentPurityScope(); ps != nil {
+					ps.MarkImpure(ImpureDBWrite)
+				}
+			}
+			e.Versions.BumpPosts()
 			e.PurgePageCache()
 		}
 		return wrapResp(ok, err)
@@ -394,6 +422,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 	case "wp_insert_term":
 		term, err := e.Repo.InsertTerm(ctx, strArg(p, "name"), strArg(p, "taxonomy"), strArg(p, "slug"), strArg(p, "description"), int64Arg(p, "parent"))
 		if err == nil {
+			e.Versions.BumpTerms()
 			e.PurgePageCache()
 		}
 		return wrapResp(term, err)
@@ -401,6 +430,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 	case "wp_delete_term":
 		ok, err := e.Repo.DeleteTerm(ctx, int64Arg(p, "term_id"), strArg(p, "taxonomy"))
 		if err == nil && ok {
+			e.Versions.BumpTerms()
 			e.PurgePageCache()
 		}
 		return wrapResp(ok, err)
@@ -417,6 +447,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		appendMode, _ := p["append"].(bool)
 		ids, err := e.Repo.SetObjectTerms(ctx, int64Arg(p, "object_id"), terms, strArg(p, "taxonomy"), appendMode)
 		if err == nil {
+			e.Versions.BumpTerms()
 			e.PurgePageCache()
 		}
 		return wrapResp(ids, err)
@@ -428,10 +459,21 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 
 	case "update_term_meta":
 		err := e.Repo.UpdateTermMeta(ctx, int64Arg(p, "term_id"), strArg(p, "key"), p["value"])
+		if err == nil {
+			e.Versions.BumpTerms()
+		}
 		return wrapResp(err == nil, err)
 
 	case "delete_term_meta":
 		ok, err := e.Repo.DeleteTermMeta(ctx, int64Arg(p, "term_id"), strArg(p, "key"), p["value"])
+		if err == nil && ok {
+			if rc := RequestContextFrom(ctx); rc != nil {
+				if ps := rc.CurrentPurityScope(); ps != nil {
+					ps.MarkImpure(ImpureDBWrite)
+				}
+			}
+			e.Versions.BumpTerms()
+		}
 		return wrapResp(ok, err)
 
 	case "wp_get_object_terms":
@@ -453,15 +495,29 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 
 	case "update_user_meta":
 		err := e.Auth.UpdateUserMeta(ctx, int64Arg(p, "user_id"), strArg(p, "key"), p["value"])
+		if err == nil {
+			e.Versions.BumpUsers()
+		}
 		return wrapResp(err == nil, err)
 
 	case "add_user_meta":
 		unique, _ := p["unique"].(bool)
 		mid, err := e.Auth.AddUserMeta(ctx, int64Arg(p, "user_id"), strArg(p, "key"), p["value"], unique)
+		if err == nil {
+			e.Versions.BumpUsers()
+		}
 		return wrapResp(mid, err)
 
 	case "delete_user_meta":
 		ok, err := e.Auth.DeleteUserMeta(ctx, int64Arg(p, "user_id"), strArg(p, "key"), p["value"])
+		if err == nil && ok {
+			if rc := RequestContextFrom(ctx); rc != nil {
+				if ps := rc.CurrentPurityScope(); ps != nil {
+					ps.MarkImpure(ImpureDBWrite)
+				}
+			}
+			e.Versions.BumpUsers()
+		}
 		return wrapResp(ok, err)
 
 	case "get_attachment_info":
@@ -641,6 +697,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 			if err != nil {
 				return wrapResp(nil, err)
 			}
+			e.Versions.BumpRawDB()
 			aff, _ := res.RowsAffected()
 			insID, _ := res.LastInsertId()
 			return wrapResp(map[string]any{"rows_affected": aff, "insert_id": insID}, nil)
@@ -659,6 +716,9 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		}
 		data, _ := p["data"].(map[string]any)
 		id, err := e.WPDB.Insert(ctx, tbl, data)
+		if err == nil {
+			e.Versions.BumpRawDB()
+		}
 		return wrapResp(id, err)
 
 	case "wpdb_replace":
@@ -674,6 +734,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		if err != nil {
 			return wrapResp(nil, err)
 		}
+		e.Versions.BumpRawDB()
 		return wrapResp(map[string]any{"rows_affected": aff, "insert_id": id}, nil)
 
 	case "wpdb_update":
@@ -687,6 +748,9 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		data, _ := p["data"].(map[string]any)
 		where, _ := p["where"].(map[string]any)
 		aff, err := e.WPDB.Update(ctx, tbl, data, where)
+		if err == nil {
+			e.Versions.BumpRawDB()
+		}
 		return wrapResp(aff, err)
 
 	case "wpdb_delete":
@@ -699,6 +763,9 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		}
 		where, _ := p["where"].(map[string]any)
 		aff, err := e.WPDB.Delete(ctx, tbl, where)
+		if err == nil {
+			e.Versions.BumpRawDB()
+		}
 		return wrapResp(aff, err)
 
 	case "db_delta":
@@ -715,6 +782,9 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 			execute = ex
 		}
 		msgs, err := e.WPDB.DBDelta(ctx, queries, execute)
+		if err == nil && execute {
+			e.Versions.BumpRawDB()
+		}
 		return wrapResp(msgs, err)
 
 	case "wpdb_db_version":
@@ -758,11 +828,25 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		return wrapResp(err == nil, err)
 
 	case "wp_create_nonce":
-		nonce := e.Auth.CreateNonce(strArg(p, "action"), int64Arg(p, "uid"), strArg(p, "token"), time.Now())
+		action := strArg(p, "action")
+		nonce := e.Auth.CreateNonce(action, int64Arg(p, "uid"), strArg(p, "token"), time.Now())
+		if rc := RequestContextFrom(ctx); rc != nil {
+			if ps := rc.CurrentPurityScope(); ps != nil {
+				ps.RecordCreatedNonce(action, nonce)
+			}
+		}
 		return wrapResp(nonce, nil)
 
 	case "wp_verify_nonce":
-		code := e.Auth.VerifyNonce(strArg(p, "nonce"), strArg(p, "action"), int64Arg(p, "uid"), strArg(p, "token"), time.Now())
+		action := strArg(p, "action")
+		code := e.Auth.VerifyNonce(strArg(p, "nonce"), action, int64Arg(p, "uid"), strArg(p, "token"), time.Now())
+		if code > 0 {
+			if rc := RequestContextFrom(ctx); rc != nil {
+				if ps := rc.CurrentPurityScope(); ps != nil {
+					ps.RecordVerifiedNonce(action)
+				}
+			}
+		}
 		return wrapResp(code, nil)
 
 	case "wp_hash":
@@ -922,6 +1006,20 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		}
 		_ = os.Remove(dst)
 		return wrapResp(true, nil)
+
+	case "locate_block_template":
+		var candidates []string
+		if rawList, ok := p["templates"].([]any); ok {
+			for _, item := range rawList {
+				if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
+					candidates = append(candidates, s)
+				}
+			}
+		}
+		if fallback := strArg(p, "type"); fallback != "" && len(candidates) == 0 {
+			candidates = append(candidates, fallback)
+		}
+		return wrapResp(e.LocateBlockTemplate(candidates), nil)
 
 	case "read_module_file":
 		// Zero-trust read-only bridge for static non-PHP data assets bundled inside wp-content/plugins/ or themes/

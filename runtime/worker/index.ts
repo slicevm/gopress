@@ -638,6 +638,10 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   }
 
   let lastReqId = "";
+  let initialQueryObj: any = null;
+  let initialQueryPost: any = null;
+  let initialQueryPosts: any = null;
+  let initialQueryFlags: { is_page: boolean; is_single: boolean; is_singular: boolean; is_archive: boolean; is_post_type_archive: boolean; is_404: boolean; is_home: boolean } | null = null;
   const reqFiredActions = new Set<string>();
   const localDidActions = new Set<string>();
   const bootHookSigs = new Map<string, Set<string>>();
@@ -753,6 +757,10 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   function resetPerRequest(payload: any) {
     setActiveDirtyTracker(frontDirtyTracker);
     ensureBooted(payload);
+    if (payload.rpc_url) bridge.cfg.rpcUrl = payload.rpc_url;
+    if (payload.site_url) bridge.cfg.siteUrl = payload.site_url;
+    if (payload.home_url) bridge.cfg.homeUrl = payload.home_url;
+    if (payload.is_block_theme !== undefined) state.isBlockTheme = Boolean(payload.is_block_theme);
     const incomingReqId = typeof payload.req_id === "string" ? payload.req_id : "";
     const isSameRequest = incomingReqId !== "" && incomingReqId === lastReqId;
     if (!isSameRequest) {
@@ -794,6 +802,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         try { ctx.callFn("do_action", ["init"]); } catch {}
         try { ctx.callFn("do_action", ["wp_loaded"]); } catch {}
         ctx.resetOutput();
+        ctx.resetPurityFlags();
         bridge.pendingRedirect = null;
         bridge.pendingHeaders = {};
         ctx.responseHeaders.length = 0;
@@ -927,8 +936,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (qVarsRaw.posts_per_page === undefined) {
       qVarsRaw.posts_per_page = state.query?.Args?.PostsPerPage || 10;
     }
+    const WPQueryCls = ctx.classes.get("wp_query");
     const qObj: any = state.query
-      ? {
+      ? Object.assign(WPQueryCls ? new WPQueryCls() : {}, {
           ...state.query,
           posts: PhpArray.from(state.posts),
           post: state.currentPost,
@@ -971,6 +981,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           __m_is_feed: () => Boolean(state.query?.IsFeed),
           __m_have_posts: () => ctx.callFn("have_posts"),
           __m_the_post: () => ctx.callFn("the_post"),
+          __m_setup_postdata: (p: any) => ctx.callFn("setup_postdata", [p]),
           __m_get: (k: string, def: any = "") => {
             const key = phpStr(k);
             return qObj.query_vars.has(key) ? qObj.query_vars.get(key) : def;
@@ -979,6 +990,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             qObj.query_vars.set(phpStr(k), v);
             ctx.callFn("set_query_var", [k, v]);
           },
+          setup_postdata: (p: any) => ctx.callFn("setup_postdata", [p]),
           get_queried_object: () => ctx.callFn("get_queried_object"),
           get_queried_object_id: () => ctx.callFn("get_queried_object_id"),
           is_main_query: () => state.query?.IsMainQuery !== false,
@@ -990,10 +1002,24 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             qObj.query_vars.set(phpStr(k), v);
             ctx.callFn("set_query_var", [k, v]);
           },
-        }
+        })
       : null;
     ctx.setGlobal("wp_query", qObj);
     ctx.setGlobal("wp_the_query", qObj);
+    initialQueryObj = qObj;
+    initialQueryPost = qObj ? qObj.post : null;
+    initialQueryPosts = qObj ? qObj.posts : null;
+    initialQueryFlags = qObj
+      ? {
+          is_page: Boolean(qObj.is_page),
+          is_single: Boolean(qObj.is_single),
+          is_singular: Boolean(qObj.is_singular),
+          is_archive: Boolean(qObj.is_archive),
+          is_post_type_archive: Boolean(qObj.is_post_type_archive),
+          is_404: Boolean(qObj.is_404),
+          is_home: Boolean(qObj.is_home),
+        }
+      : null;
     const getArr = PhpArray.from(payload.get ?? {});
     const postArr = PhpArray.from(payload.post ?? {});
     const cookieArr = PhpArray.from(payload.cookies ?? {});
@@ -1194,6 +1220,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         try { env.ctx.callFn("do_action", ["admin_init"]); } catch {}
         env.ctx.constants.delete("DOING_AJAX");
         env.ctx.resetOutput();
+        env.ctx.resetPurityFlags();
         env.bridge.pendingRedirect = null;
         env.bridge.pendingHeaders = {};
         env.ctx.responseHeaders.length = 0;
@@ -1214,6 +1241,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     }
     env.heapDirty = true;
     env.ctx.resetOutput();
+    env.ctx.resetPurityFlags();
     env.ctx.responseHeaders.length = 0;
     env.ctx.responseStatusCode = 200;
     env.bridge.reqId = typeof payload.req_id === "string" ? payload.req_id : "";
@@ -1447,6 +1475,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       try { env.ctx.callFn("do_action", ["wp_loaded"]); } catch {}
       try { env.ctx.callFn("do_action", ["rest_api_init", env.ctx.callFn("rest_get_server")]); } catch {}
       env.ctx.resetOutput();
+      env.ctx.resetPurityFlags();
       env.bridge.pendingRedirect = null;
       env.bridge.pendingHeaders = {};
       env.ctx.responseHeaders.length = 0;
@@ -1466,6 +1495,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     }
     env.heapDirty = true;
     env.ctx.resetOutput();
+    env.ctx.resetPurityFlags();
     env.ctx.responseHeaders.length = 0;
     env.ctx.responseStatusCode = 200;
     env.bridge.reqId = typeof payload.req_id === "string" ? payload.req_id : "";
@@ -1532,7 +1562,32 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     return env;
   }
 
-  function drainResponseMeta(targetCtx: PhpContext = ctx, targetBridge: HostBridge = bridge) {
+  function serializePostForHost(p: any): Record<string, any> | null {
+    if (!p || typeof p !== "object") return null;
+    return {
+      ID: Number(p.ID ?? 0) || 0,
+      post_author: Number(p.post_author ?? 0) || 0,
+      post_date: phpStr(p.post_date ?? ""),
+      post_date_gmt: phpStr(p.post_date_gmt ?? ""),
+      post_content: phpStr(p.post_content ?? ""),
+      post_title: phpStr(p.post_title ?? ""),
+      post_excerpt: phpStr(p.post_excerpt ?? ""),
+      post_status: phpStr(p.post_status ?? "publish"),
+      comment_status: phpStr(p.comment_status ?? "closed"),
+      ping_status: phpStr(p.ping_status ?? "closed"),
+      post_password: phpStr(p.post_password ?? ""),
+      post_name: phpStr(p.post_name ?? ""),
+      post_modified: phpStr(p.post_modified ?? ""),
+      post_parent: Number(p.post_parent ?? 0) || 0,
+      guid: phpStr(p.guid ?? ""),
+      menu_order: Number(p.menu_order ?? 0) || 0,
+      post_type: phpStr(p.post_type ?? "page"),
+      post_mime_type: phpStr(p.post_mime_type ?? ""),
+      comment_count: Number(p.comment_count ?? 0) || 0,
+    };
+  }
+
+  function drainResponseMeta(targetCtx: PhpContext = ctx, targetBridge: HostBridge = bridge, captureQueryOverride = false) {
     const drainedHeaders = targetCtx.responseHeaders.splice(0, targetCtx.responseHeaders.length);
     const status = targetCtx.responseStatusCode;
     const out: Record<string, any> = {
@@ -1563,6 +1618,59 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       }
       targetBridge.inlineScripts.clear();
       out.inline_scripts = m;
+    }
+    const purity = targetCtx.drainPurityFlags();
+    if (purity) {
+      out.purity = purity;
+    }
+    if (captureQueryOverride && targetCtx === ctx && initialQueryObj) {
+      const q = ctx.getGlobal("wp_query");
+      if (q && typeof q === "object") {
+        const postsChanged = q.posts !== initialQueryPosts || q.post !== initialQueryPost;
+        const f = initialQueryFlags;
+        const flagsChanged =
+          f !== null &&
+          (Boolean(q.is_page) !== f.is_page ||
+            Boolean(q.is_single) !== f.is_single ||
+            Boolean(q.is_singular) !== f.is_singular ||
+            Boolean(q.is_archive) !== f.is_archive ||
+            Boolean(q.is_post_type_archive) !== f.is_post_type_archive ||
+            Boolean(q.is_404) !== f.is_404 ||
+            Boolean(q.is_home) !== f.is_home);
+        if (postsChanged || flagsChanged) {
+          const qo: Record<string, any> = {
+            is_page: Boolean(q.is_page),
+            is_single: Boolean(q.is_single),
+            is_singular: Boolean(q.is_singular),
+            is_archive: Boolean(q.is_archive),
+            is_post_type_archive: Boolean(q.is_post_type_archive),
+            is_404: Boolean(q.is_404),
+            is_home: Boolean(q.is_home),
+          };
+          if (postsChanged) {
+            const rawPosts =
+              q.posts instanceof PhpArray
+                ? q.posts.values()
+                : Array.isArray(q.posts)
+                  ? q.posts
+                  : q.post
+                    ? [q.post]
+                    : [];
+            const serPosts: Record<string, any>[] = [];
+            for (let i = 0; i < rawPosts.length; i++) {
+              const sp = serializePostForHost(rawPosts[i]);
+              if (sp) serPosts.push(sp);
+            }
+            if (serPosts.length === 0 && q.post) {
+              const sp = serializePostForHost(q.post);
+              if (sp) serPosts.push(sp);
+            }
+            qo.has_posts = true;
+            qo.posts = serPosts;
+          }
+          out.query_override = qo;
+        }
+      }
     }
     return out;
   }
@@ -1709,7 +1817,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             }
             const plain = curVal !== undefined ? (curVal instanceof PhpArray ? curVal.toPlain() : curVal) : payload.value;
             const outText = ctx.flushRootOutput();
-            const meta = drainResponseMeta();
+            const meta = drainResponseMeta(ctx, bridge, hookTag === "template_include" || hookTag === "template_redirect");
             const qVarsOut =
               (hookTag === "pre_get_posts" || hookTag === "parse_query") && ctx.getGlobal("wp_query")?.query_vars instanceof PhpArray
                 ? ctx.getGlobal("wp_query").query_vars.toPlain()
@@ -1878,7 +1986,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             }
             const plain = res !== undefined ? (res instanceof PhpArray ? res.toPlain() : res) : payload.value;
             const outText = ctx.flushRootOutput();
-            const meta = drainResponseMeta();
+            const meta = drainResponseMeta(ctx, bridge, hookTag === "template_include" || hookTag === "template_redirect");
             const qVarsOutSingle =
               (hookTag === "pre_get_posts" || hookTag === "parse_query") && ctx.getGlobal("wp_query")?.query_vars instanceof PhpArray
                 ? ctx.getGlobal("wp_query").query_vars.toPlain()

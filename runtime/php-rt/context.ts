@@ -147,7 +147,13 @@ export class PhpContext {
   private obStack: string[] = [""];
 
   constructor() {
-    const std = buildPhpStdlib((cb, args) => this.callCallable(cb, args));
+    const std = buildPhpStdlib(
+      (cb, args) => this.callCallable(cb, args),
+      (kind) => {
+        if (kind === "random") this._purityUsedRandom = true;
+        else if (kind === "date") this._purityUsedDate = true;
+      },
+    );
     for (const [name, fn] of Object.entries(std)) {
       const low = name.toLowerCase();
       this.functions.set(low, fn);
@@ -1042,6 +1048,28 @@ export class PhpContext {
     return out;
   }
 
+  _purityReadCookie = false;
+  _purityUsedRandom = false;
+  _purityUsedDate = false;
+
+  resetPurityFlags(): void {
+    this._purityReadCookie = false;
+    this._purityUsedRandom = false;
+    this._purityUsedDate = false;
+  }
+
+  drainPurityFlags(): Record<string, boolean> | null {
+    if (!this._purityReadCookie && !this._purityUsedRandom && !this._purityUsedDate) return null;
+    const out: Record<string, boolean> = {};
+    if (this._purityReadCookie) out.read_cookie = true;
+    if (this._purityUsedRandom) out.used_random = true;
+    if (this._purityUsedDate) out.used_date = true;
+    this._purityReadCookie = false;
+    this._purityUsedRandom = false;
+    this._purityUsedDate = false;
+    return out;
+  }
+
   resetOutput(): void {
     this.obStack = [""];
   }
@@ -1056,7 +1084,11 @@ export class PhpContext {
   }
 
   getGlobal(name: string): any {
-    return this.globalRef(name).value;
+    const v = this.globalRef(name).value;
+    if ((name === "_COOKIE" || name === "_SESSION") && v instanceof PhpArray && v.length > 0) {
+      this._purityReadCookie = true;
+    }
+    return v;
   }
 
   setGlobal(name: string, val: any): void {

@@ -87,6 +87,8 @@ type Engine struct {
 	Mailer     *httpapi.Mailer
 	Cache      cache.ObjectCache
 	PageCache  *cache.PageCache
+	MemoCache  *cache.MemoCache
+	Versions   VersionVector
 	Cron       *cron.Runner
 	Rewrite    *rewrite.Router
 	I18n       *i18n.Manager
@@ -141,6 +143,7 @@ func NewEngine(ctx context.Context, cfg *config.Config, wpdb *db.WPDB) (*Engine,
 		objCache = cache.NewMemoryCache(10_000)
 	}
 	pageCache := cache.NewPageCache(objCache, cfg.PageCacheTTL)
+	memoCache := cache.NewMemoCache(objCache, cfg.MemoCacheEnabled, cfg.MemoCacheTTL, cfg.MemoCacheMaxMB)
 	cronRunner := cron.NewRunner(opts, baseHooks)
 	rewriteRouter := rewrite.NewRouter(
 		opts.GetString(ctx, "permalink_structure", "/%year%/%monthnum%/%postname%/"),
@@ -162,6 +165,7 @@ func NewEngine(ctx context.Context, cfg *config.Config, wpdb *db.WPDB) (*Engine,
 		Mailer:     mailer,
 		Cache:      objCache,
 		PageCache:  pageCache,
+		MemoCache:  memoCache,
 		Cron:       cronRunner,
 		Rewrite:    rewriteRouter,
 		I18n:       i18n.NewManager(),
@@ -265,10 +269,14 @@ func (e *Engine) SetAdminHandler(h http.Handler) {
 	e.mu.Unlock()
 }
 
-// PurgePageCache invalidates all cached anonymous pages & REST fragments (e.g. on post/option/plugin update).
+// PurgePageCache invalidates all cached anonymous pages, REST fragments, and memoized pure outputs.
 func (e *Engine) PurgePageCache() {
+	e.Versions.BumpMutation()
 	if e.PageCache != nil {
 		e.PageCache.PurgeAll()
+	}
+	if e.MemoCache != nil {
+		e.MemoCache.PurgeAll()
 	}
 }
 
@@ -436,6 +444,64 @@ func (e *Engine) ThemeSupports() []string {
 	return out
 }
 
+// IsBlockTheme mirrors WordPress Core wp_is_block_theme(), returning true when the active
+// theme (or its parent) provides an FSE block template canvas (templates/index.html).
+func (e *Engine) IsBlockTheme() bool {
+	e.mu.RLock()
+	dirs := []string{e.themeDir}
+	if e.parentThemeDir != "" && e.parentThemeDir != e.themeDir {
+		dirs = append(dirs, e.parentThemeDir)
+	}
+	e.mu.RUnlock()
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		for _, sub := range []string{"templates", "block-templates"} {
+			if st, err := os.Stat(filepath.Join(dir, sub, "index.html")); err == nil && !st.IsDir() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// LocateBlockTemplate mirrors WordPress Core locate_block_template(), resolving the first
+// existing FSE .html block template matching the provided PHP/slug candidate hierarchy.
+func (e *Engine) LocateBlockTemplate(candidates []string) string {
+	e.mu.RLock()
+	dirs := []string{e.themeDir}
+	if e.parentThemeDir != "" && e.parentThemeDir != e.themeDir {
+		dirs = append(dirs, e.parentThemeDir)
+	}
+	e.mu.RUnlock()
+	for _, raw := range candidates {
+		slug := strings.TrimSpace(raw)
+		if slug == "" {
+			continue
+		}
+		slug = strings.TrimPrefix(strings.ReplaceAll(slug, `\`, "/"), "/")
+		slug = filepath.Base(slug)
+		slug = strings.TrimSuffix(slug, ".php")
+		slug = strings.TrimSuffix(slug, ".html")
+		if slug == "" || slug == "." || strings.Contains(slug, "..") {
+			continue
+		}
+		for _, dir := range dirs {
+			if dir == "" {
+				continue
+			}
+			for _, sub := range []string{"templates", "block-templates"} {
+				cand := filepath.Join(dir, sub, slug+".html")
+				if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+					return cand
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // ServeHTTP executes the full WordPress request lifecycle for every incoming HTTP request.
 func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
@@ -576,10 +642,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch match.Kind {
 	case "rest":
-		rc.RecordAction("rest_api_init")
-		_ = reqHooks.DoAction(ctx, "rest_api_init", e.REST)
-		rc.FlushHeaders(statusCapture)
-		e.REST.ServeREST(ctx, match.RestRoute, statusCapture, r, curUser)
+		e.serveMemoizedREST(ctx, match.RestRoute, statusCapture, r, reqHooks, curUser)
 
 	case "login":
 		e.handleLogin(ctx, statusCapture, r)
@@ -633,87 +696,119 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			statusCapture.WriteHeader(http.StatusNotFound)
 		}
 
-		e.mu.RLock()
-		themeDir := e.themeDir
-		parentDir := e.parentThemeDir
-		e.mu.RUnlock()
-		resolved := template.Resolve(themeDir, wpq)
-		if resolved.Kind == "fallback" && parentDir != "" && parentDir != themeDir {
-			resolved = template.Resolve(parentDir, wpq)
-		}
-		resolvedTplName = resolved.RelPath
-		if filteredTpl, err := reqHooks.ApplyFilters(ctx, "template_include", resolved.AbsPath); err == nil {
-			if s, ok := filteredTpl.(string); ok && s != "" && s != resolved.AbsPath {
-				resolved.AbsPath = s
-				norm := strings.ReplaceAll(s, `\`, "/")
-				if idx := strings.Index(norm, "plugins/"); idx >= 0 {
-					resolved.RelPath = norm[idx:]
-					resolved.Kind = "php"
-					resolvedTplName = resolved.RelPath
-				} else if idx := strings.Index(norm, "themes/"); idx >= 0 {
-					parts := strings.SplitN(norm[idx+len("themes/"):], "/", 2)
-					if len(parts) == 2 {
-						resolved.RelPath = parts[1]
+		// Layer 1A: Purity-tracked full frontend render memoization (captures the_content + wp_head + wp_footer
+		// + late inline configs together so MISS and HIT produce byte-for-byte identical HTML & assets!).
+		if cachedFront, frontKey, hit := e.lookupCachedFrontRender(r, wpq, curUser); hit {
+			for _, h := range cachedFront.Headers {
+				statusCapture.Header().Set(h.Name, h.Value)
+			}
+			if cachedFront.ContentType != "" {
+				statusCapture.Header().Set("Content-Type", cachedFront.ContentType)
+			} else if statusCapture.Header().Get("Content-Type") == "" {
+				statusCapture.Header().Set("Content-Type", "text/html; charset=UTF-8")
+			}
+			statusCapture.Header().Set("X-GoPress-Memo", "HIT")
+			_, _ = statusCapture.Write([]byte(cachedFront.HTML))
+			break
+		} else {
+			var frontPS *PurityScope
+			if frontKey != "" {
+				frontPS = rc.PushPurityScope()
+			}
+			e.mu.RLock()
+			themeDir := e.themeDir
+			parentDir := e.parentThemeDir
+			e.mu.RUnlock()
+			resolved := template.Resolve(themeDir, wpq)
+			if resolved.Kind == "fallback" && parentDir != "" && parentDir != themeDir {
+				resolved = template.Resolve(parentDir, wpq)
+			}
+			resolvedTplName = resolved.RelPath
+			if filteredTpl, err := reqHooks.ApplyFilters(ctx, "template_include", resolved.AbsPath); err == nil {
+				if s, ok := filteredTpl.(string); ok && s != "" && s != resolved.AbsPath {
+					resolved.AbsPath = s
+					norm := strings.ReplaceAll(s, `\`, "/")
+					if idx := strings.Index(norm, "plugins/"); idx >= 0 {
+						resolved.RelPath = norm[idx:]
 						resolved.Kind = "php"
 						resolvedTplName = resolved.RelPath
-					}
-				}
-			}
-		}
-
-		// Stage 5: Render Template
-		// WordPress Core template-canvas.php order: for FSE block themes, blocks/shortcodes render FIRST
-		// so block-enqueued styles precede theme wp_enqueue_scripts (preserving theme CSS cascade priority).
-		if resolved.Kind == "php" {
-			rc.RecordAction("wp_enqueue_scripts")
-			_ = reqHooks.DoAction(ctx, "wp_enqueue_scripts", reqAssets)
-			// Pre-evaluate external `the_content` filters (e.g. page builders) directly from Go on singular
-			// views so theme templates avoid nested synchronous RPC timeouts and late-enqueued assets
-			// (inline configs, widget CSS) are already queued before wp_head()/wp_footer() print.
-			if wpq.IsSingular && len(wpq.Posts) == 1 && reqHooks.HasExternalFilter("the_content") {
-				if filtered, err := reqHooks.ApplyFilters(ctx, "the_content", wpq.Posts[0].PostContent); err == nil {
-					if s, ok := filtered.(string); ok {
-						rc.SetPreRenderedContent(wpq.Posts[0].ID, s)
-					}
-				}
-			}
-			// When rendering a plugin-owned template via template_include (e.g. WooCommerce archive-product.php),
-			// pre-collect plugin body_class filters before entering the plugin sandbox so delegated theme
-			// headers (get_header()) still receive plugin body classes without re-entrant deadlocks.
-			if strings.HasPrefix(resolved.RelPath, "plugins/") && reqHooks.HasExternalFilter("body_class") {
-				if bc, err := reqHooks.ApplyFilters(ctx, "body_class", []any{}); err == nil {
-					var clsList []string
-					switch v := bc.(type) {
-					case []any:
-						for _, item := range v {
-							if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
-								clsList = append(clsList, s)
+					} else if idx := strings.Index(norm, "themes/"); idx >= 0 {
+						parts := strings.SplitN(norm[idx+len("themes/"):], "/", 2)
+						if len(parts) == 2 {
+							resolved.RelPath = parts[1]
+							if strings.HasSuffix(strings.ToLower(parts[1]), ".html") {
+								resolved.Kind = "block"
+							} else {
+								resolved.Kind = "php"
 							}
+							resolvedTplName = resolved.RelPath
 						}
-					case []string:
-						clsList = v
-					}
-					if len(clsList) > 0 {
-						rc.SetExtraBodyClasses(clsList)
 					}
 				}
 			}
+
+			// Stage 5: Render Template
+			// WordPress Core template-canvas.php order: for FSE block themes, blocks/shortcodes render FIRST
+			// so block-enqueued styles precede theme wp_enqueue_scripts (preserving theme CSS cascade priority).
+			if resolved.Kind == "php" {
+				rc.RecordAction("wp_enqueue_scripts")
+				_ = reqHooks.DoAction(ctx, "wp_enqueue_scripts", reqAssets)
+				// Pre-evaluate external `the_content` filters (e.g. page builders) directly from Go on singular
+				// views so theme templates avoid nested synchronous RPC timeouts and late-enqueued assets
+				// (inline configs, widget CSS) are already queued before wp_head()/wp_footer() print.
+				if wpq.IsSingular && len(wpq.Posts) == 1 && reqHooks.HasExternalFilter("the_content") {
+					if filtered, err := reqHooks.ApplyFilters(ctx, "the_content", wpq.Posts[0].PostContent); err == nil {
+						if s, ok := filtered.(string); ok {
+							rc.SetPreRenderedContent(wpq.Posts[0].ID, s)
+						}
+					}
+				}
+				// When rendering a plugin-owned template via template_include (e.g. WooCommerce archive-product.php),
+				// pre-collect plugin body_class filters before entering the plugin sandbox so delegated theme
+				// headers (get_header()) still receive plugin body classes without re-entrant deadlocks.
+				if strings.HasPrefix(resolved.RelPath, "plugins/") && reqHooks.HasExternalFilter("body_class") {
+					if bc, err := reqHooks.ApplyFilters(ctx, "body_class", []any{}); err == nil {
+						var clsList []string
+						switch v := bc.(type) {
+						case []any:
+							for _, item := range v {
+								if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
+									clsList = append(clsList, s)
+								}
+							}
+						case []string:
+							clsList = v
+						}
+						if len(clsList) > 0 {
+							rc.SetExtraBodyClasses(clsList)
+						}
+					}
+				}
+			}
+			htmlOut, err := e.renderFrontend(ctx, r, wpq, resolved, reqHooks, reqAssets, curUser)
+			if frontKey != "" {
+				frontPS = rc.PopPurityScope()
+			}
+			if err != nil {
+				http.Error(statusCapture, "Render error: "+err.Error(), http.StatusInternalServerError)
+				break
+			}
+			// Security DLP: redact any secret keys/salts before storing or sending response bytes
+			htmlOut = security.RedactSecrets(htmlOut, e.Cfg.SecretList())
+			rc.FlushHeaders(statusCapture)
+			if statusCapture.Header().Get("Content-Type") == "" {
+				statusCapture.Header().Set("Content-Type", "text/html; charset=UTF-8")
+			}
+			if st := rc.StatusCode(); st != http.StatusOK && !wpq.Is404 {
+				statusCapture.WriteHeader(st)
+			} else if frontKey != "" && !wpq.Is404 && rc.Redirect() == nil {
+				memoHdr := e.storeCachedFrontRender(frontKey, htmlOut, statusCapture.Header().Get("Content-Type"), rc.ResponseHeadersSnapshot(), frontPS)
+				if memoHdr != "" {
+					statusCapture.Header().Set("X-GoPress-Memo", memoHdr)
+				}
+			}
+			_, _ = statusCapture.Write([]byte(htmlOut))
 		}
-		htmlOut, err := e.renderFrontend(ctx, r, wpq, resolved, reqHooks, reqAssets, curUser)
-		if err != nil {
-			http.Error(statusCapture, "Render error: "+err.Error(), http.StatusInternalServerError)
-			break
-		}
-		// Security DLP: redact any secret keys/salts before sending response bytes
-		htmlOut = security.RedactSecrets(htmlOut, e.Cfg.SecretList())
-		rc.FlushHeaders(statusCapture)
-		if statusCapture.Header().Get("Content-Type") == "" {
-			statusCapture.Header().Set("Content-Type", "text/html; charset=UTF-8")
-		}
-		if st := rc.StatusCode(); st != http.StatusOK && !wpq.Is404 {
-			statusCapture.WriteHeader(st)
-		}
-		_, _ = statusCapture.Write([]byte(htmlOut))
 	}
 
 	// Stage 6: Shutdown

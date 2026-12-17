@@ -169,6 +169,7 @@ func (a *API) handleBootstrap(ctx context.Context, req *rest.Request) (*rest.Res
 			"slicevm":           rtStats,
 			"object_cache":      a.engine.Cache.Stats(),
 			"page_cache":        a.engine.PageCache.Stats(),
+			"memo_cache":        a.engine.MemoCache.Stats(),
 			"wp_cron":           a.engine.Cron.Stats(),
 			"admin_menus":       adminMenus,
 			"menu_groups":       menuGroups,
@@ -1146,6 +1147,7 @@ func (a *API) handlePurgeCache(_ context.Context, _ *rest.Request) (*rest.Respon
 		Data: map[string]any{
 			"ok":           true,
 			"page_cache":   a.engine.PageCache.Stats(),
+			"memo_cache":   a.engine.MemoCache.Stats(),
 			"object_cache": a.engine.Cache.Stats(),
 		},
 	}, nil

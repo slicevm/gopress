@@ -161,37 +161,13 @@ func (e *Engine) handleAdminAjax(ctx context.Context, w http.ResponseWriter, r *
 		_, _ = w.Write([]byte(e.Auth.CreateNonce("wp_rest", user.ID, "", time.Now())))
 		return
 	}
-	// Canonical WordPress admin-ajax.php order: fire admin_init before wp_ajax_{$action}
-	if rc != nil {
-		rc.RecordAction("admin_init")
-	}
-	_ = reqHooks.DoAction(ctx, "admin_init")
+	// Canonical WordPress admin-ajax.php order: fire admin_init before wp_ajax_{$action},
+	// wrapped with Layer 1B purity-tracked memoization + live nonce re-verification.
 	hookTag := "wp_ajax_nopriv_" + action
 	if user != nil {
 		hookTag = "wp_ajax_" + action
 	}
-	if !reqHooks.HasFilter(hookTag) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte("0"))
-		return
-	}
-	if err := reqHooks.DoAction(ctx, hookTag); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if rc != nil {
-		rc.FlushHeaders(w)
-		if w.Header().Get("Content-Type") == "" {
-			w.Header().Set("Content-Type", "text/html; charset=UTF-8")
-		}
-		st := rc.StatusCode()
-		if st != http.StatusOK {
-			w.WriteHeader(st)
-		}
-		_, _ = w.Write([]byte(security.RedactSecrets(rc.CapturedOutput(), e.Cfg.SecretList())))
-		return
-	}
-	_, _ = w.Write([]byte("0"))
+	e.serveMemoizedPluginAjax(ctx, w, r, reqHooks, user, action, hookTag)
 }
 
 func (e *Engine) handleAdminShell(ctx context.Context, w http.ResponseWriter, r *http.Request, reqHooks *hooks.Registry, _ *assets.Queue, user *auth.User) {

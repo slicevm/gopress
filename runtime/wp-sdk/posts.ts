@@ -64,6 +64,36 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     query_vars: PhpArray = new PhpArray();
     queried_object: any = null;
     queried_object_id = 0;
+    is_single = false;
+    is_preview = false;
+    is_page = false;
+    is_archive = false;
+    is_date = false;
+    is_year = false;
+    is_month = false;
+    is_day = false;
+    is_time = false;
+    is_author = false;
+    is_category = false;
+    is_tag = false;
+    is_tax = false;
+    is_search = false;
+    is_feed = false;
+    is_comment_feed = false;
+    is_trackback = false;
+    is_home = false;
+    is_privacy_policy = false;
+    is_404 = false;
+    is_embed = false;
+    is_paged = false;
+    is_admin = false;
+    is_attachment = false;
+    is_singular = false;
+    is_robots = false;
+    is_favicon = false;
+    is_posts_page = false;
+    is_post_type_archive = false;
+    is_front_page = false;
     [key: string]: any;
 
     constructor(args?: any) {
@@ -170,14 +200,22 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
       this.query_vars.set(k, v);
     }
     is_main_query(): boolean { return false; }
-    is_singular(): boolean { return false; }
-    is_single(): boolean { return false; }
-    is_page(): boolean { return false; }
-    is_archive(): boolean { return false; }
-    is_post_type_archive(): boolean { return false; }
-    is_tax(): boolean { return false; }
-    is_search(): boolean { return Boolean(this.get("s")); }
-    is_404(): boolean { return false; }
+    __m_is_main_query(): boolean { return this.is_main_query(); }
+    __m_is_singular(): boolean { return Boolean(this.is_singular); }
+    __m_is_single(): boolean { return Boolean(this.is_single); }
+    __m_is_page(): boolean { return Boolean(this.is_page); }
+    __m_is_archive(): boolean { return Boolean(this.is_archive); }
+    __m_is_post_type_archive(): boolean { return Boolean(this.is_post_type_archive); }
+    __m_is_category(): boolean { return Boolean(this.is_category); }
+    __m_is_tag(): boolean { return Boolean(this.is_tag); }
+    __m_is_tax(): boolean { return Boolean(this.is_tax); }
+    __m_is_author(): boolean { return Boolean(this.is_author); }
+    __m_is_date(): boolean { return Boolean(this.is_date); }
+    __m_is_home(): boolean { return Boolean(this.is_home); }
+    __m_is_front_page(): boolean { return Boolean(this.is_front_page); }
+    __m_is_feed(): boolean { return Boolean(this.is_feed); }
+    __m_is_search(): boolean { return Boolean(this.is_search || this.get("s")); }
+    __m_is_404(): boolean { return Boolean(this.is_404); }
     get_queried_object(): any { return this.queried_object; }
     get_queried_object_id(): number { return this.queried_object_id; }
   }
@@ -937,6 +975,19 @@ export function installPostsAPI(ctx: PhpContext, bridge: HostBridge, state: Requ
     const name = typeof pt === "object" ? phpStr(pt?.name) : phpStr(pt);
     const obj = getPostTypesMap().get(name);
     return Boolean(obj && (obj.publicly_queryable || (obj._builtin !== false && obj.public)));
+  });
+  ctx.defineFn("is_post_status_viewable", (postStatus: any) => {
+    const st = typeof postStatus === "object" ? phpStr(postStatus?.name) : phpStr(postStatus);
+    if (!st) return false;
+    return st === "publish" || st === "inherit" || st === "closed";
+  });
+  ctx.defineFn("is_post_publicly_viewable", (postArg: any = null) => {
+    const p = ctx.callFn("get_post", [postArg]);
+    if (!p || typeof p !== "object") return false;
+    const pt = phpStr(p.post_type ?? "");
+    const st = phpStr(p.post_status ?? "");
+    if (!pt || !st) return false;
+    return Boolean(ctx.callFn("is_post_type_viewable", [pt]) && ctx.callFn("is_post_status_viewable", [st]));
   });
   ctx.defineFn("taxonomy_exists", (tx: string) => getTaxosMap().has(phpStr(tx)));
   ctx.defineFn("get_taxonomy", (tx: string) => getTaxosMap().get(phpStr(tx)) ?? false);

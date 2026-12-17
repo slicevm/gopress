@@ -38,9 +38,10 @@ export { compilePcre } from "./pcre.ts";
 export { isSerialized, isSerializedString, phpSerialize, phpUnserialize } from "./serialize.ts";
 export { constantTimeEquals, md5Bytes, sha1Bytes, sha256Bytes, sha384Bytes, sha512Bytes, hmacBytes } from "./crypto.ts";
 
-export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Record<string, (...args: any[]) => any> {
+export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any, onImpure?: (kind: "random" | "date") => void): Record<string, (...args: any[]) => any> {
   const isInt = (v: any) => typeof deref(v) === "number" && Number.isInteger(deref(v));
   const mtRand = (minV = 0, maxV = 2147483647) => {
+    if (onImpure) onImpure("random");
     const lo = phpInt(minV);
     const hi = phpInt(maxV);
     return lo + Math.floor(Math.random() * (hi - lo + 1));
@@ -185,10 +186,60 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
       const sec = Math.floor(now);
       return `${(now - sec).toFixed(8)} ${sec}`;
     },
-    date: (fmt, ts?) => formatPhpDate(phpStr(fmt), ts !== undefined ? new Date(phpInt(ts) * 1000) : new Date()),
-    gmdate: (fmt, ts?) => formatPhpDate(phpStr(fmt), ts !== undefined ? new Date(phpInt(ts) * 1000) : new Date(), true),
-    strtotime: (s) => {
-      const ms = Date.parse(phpStr(s));
+    date: (fmt, ts?) => {
+      const f = phpStr(fmt);
+      if (ts === undefined && onImpure && /[HGhgisuvcrU]/.test(f)) onImpure("date");
+      return formatPhpDate(f, ts !== undefined ? new Date(phpInt(ts) * 1000) : new Date());
+    },
+    gmdate: (fmt, ts?) => {
+      const f = phpStr(fmt);
+      if (ts === undefined && onImpure && /[HGhgisuvcrU]/.test(f)) onImpure("date");
+      return formatPhpDate(f, ts !== undefined ? new Date(phpInt(ts) * 1000) : new Date(), true);
+    },
+    strtotime: (s, baseTs?) => {
+      const raw = phpStr(s).trim();
+      if (!raw) return false;
+      const baseMs = baseTs !== undefined && baseTs !== null ? phpInt(baseTs) * 1000 : Date.now();
+      const low = raw.toLowerCase();
+      if (low === "now") return Math.floor(baseMs / 1000);
+      if (low === "today") {
+        const d = new Date(baseMs);
+        d.setHours(0, 0, 0, 0);
+        return Math.floor(d.getTime() / 1000);
+      }
+      if (low === "tomorrow") {
+        const d = new Date(baseMs);
+        d.setHours(0, 0, 0, 0);
+        d.setDate(d.getDate() + 1);
+        return Math.floor(d.getTime() / 1000);
+      }
+      if (low === "yesterday") {
+        const d = new Date(baseMs);
+        d.setHours(0, 0, 0, 0);
+        d.setDate(d.getDate() - 1);
+        return Math.floor(d.getTime() / 1000);
+      }
+      const rel = /^([+-]?\d+)\s*(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs|day|days|week|weeks|month|months|year|years)(?:\s+(ago))?$/i.exec(low);
+      if (rel) {
+        let n = parseInt(rel[1], 10);
+        if (rel[3]) n = -n;
+        const u = rel[2];
+        const d = new Date(baseMs);
+        if (u.startsWith("sec")) return Math.floor(baseMs / 1000) + n;
+        if (u.startsWith("min")) return Math.floor(baseMs / 1000) + n * 60;
+        if (u.startsWith("h")) return Math.floor(baseMs / 1000) + n * 3600;
+        if (u.startsWith("d")) return Math.floor(baseMs / 1000) + n * 86400;
+        if (u.startsWith("w")) return Math.floor(baseMs / 1000) + n * 7 * 86400;
+        if (u.startsWith("mon")) {
+          d.setMonth(d.getMonth() + n);
+          return Math.floor(d.getTime() / 1000);
+        }
+        if (u.startsWith("y")) {
+          d.setFullYear(d.getFullYear() + n);
+          return Math.floor(d.getTime() / 1000);
+        }
+      }
+      const ms = Date.parse(raw);
       return Number.isNaN(ms) ? false : Math.floor(ms / 1000);
     },
     abs: (n) => Math.abs(phpNum(n)),
@@ -306,6 +357,7 @@ export function buildPhpStdlib(callCallable: (cb: any, args: any[]) => any): Rec
     json_last_error: () => 0,
     json_last_error_msg: () => "No error",
     uniqid: (prefix = "", moreEntropy = false) => {
+      if (onImpure) onImpure("random");
       const now = Date.now();
       const sec = Math.floor(now / 1000).toString(16).padStart(8, "0");
       const usec = Math.floor(((now % 1000) * 1000 + Math.random() * 999) % 1000000).toString(16).padStart(5, "0");

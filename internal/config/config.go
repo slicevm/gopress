@@ -19,7 +19,10 @@ type Config struct {
 	BundleDir    string // Path containing transpiled .cas / .ts bundles
 	CacheURL     string // Optional Valkey/Redis RESP URL (valkey://, redis://, valkeys://, rediss://)
 	CachePrefix  string // Key prefix for shared Valkey/Redis cache
-	PageCacheTTL int64  // Full-page anonymous edge cache TTL in seconds (0 disables)
+	PageCacheTTL     int64  // Full-page anonymous edge cache TTL in seconds (0 disables)
+	MemoCacheEnabled bool   // Purity-tracked fragment/REST/AJAX memoization (GOPRESS_MEMO_CACHE, default true)
+	MemoCacheTTL     int64  // Purity-tracked memoization TTL in seconds (GOPRESS_MEMO_TTL, default 300)
+	MemoCacheMaxMB   int    // Byte-capped L1 RAM limit for memoized payloads (GOPRESS_MEMO_MAX_MB, default 64)
 	SliceMode    string // "slice" (SliceVM CLI/host) or "auto"
 	SliceFuel    uint64 // Deterministic per-request CPU fuel limit
 	SliceMemory  uint64 // Per-isolate heap cap in bytes
@@ -71,7 +74,10 @@ func FromEnv() *Config {
 		BundleDir:    envOr("GOPRESS_BUNDLE_DIR", "bundles"),
 		CacheURL:     envOr("GOPRESS_CACHE_URL", ""),
 		CachePrefix:  envOr("GOPRESS_CACHE_PREFIX", "gopress:"),
-		PageCacheTTL: envInt64Or("GOPRESS_PAGE_CACHE_TTL", 60),
+		PageCacheTTL:     envInt64Or("GOPRESS_PAGE_CACHE_TTL", 60),
+		MemoCacheEnabled: envBoolOr("GOPRESS_MEMO_CACHE", true),
+		MemoCacheTTL:     envInt64Or("GOPRESS_MEMO_TTL", 300),
+		MemoCacheMaxMB:   int(envInt64Or("GOPRESS_MEMO_MAX_MB", 64)),
 		SliceMode:    envOr("GOPRESS_SLICE_MODE", "auto"),
 		SliceFuel:   200_000_000,
 		SliceMemory: 512 * 1024 * 1024,
@@ -104,6 +110,20 @@ func envInt64Or(key string, fallback int64) int64 {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			return n
 		}
+	}
+	return fallback
+}
+
+func envBoolOr(key string, fallback bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	if v == "" {
+		return fallback
+	}
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
 	}
 	return fallback
 }

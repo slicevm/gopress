@@ -52,6 +52,7 @@ type RequestContext struct {
 	didActions         map[string]int
 	preRenderedContent map[int64]string
 	extraBodyClasses   []string
+	purityStack        []*PurityScope
 }
 
 var nextReqID atomic.Uint64
@@ -203,6 +204,72 @@ func (rc *RequestContext) IsSandboxActive(slug string) bool {
 	return rc.activeSandboxes[slug] > 0
 }
 
+// PushPurityScope opens a nested purity tracking scope for a hook, fragment, REST, or AJAX call.
+func (rc *RequestContext) PushPurityScope() *PurityScope {
+	if rc == nil {
+		return nil
+	}
+	sc := NewPurityScope()
+	rc.mu.Lock()
+	rc.purityStack = append(rc.purityStack, sc)
+	rc.mu.Unlock()
+	return sc
+}
+
+// PopPurityScope closes the active purity scope and merges its side effects upward into any parent scope.
+func (rc *RequestContext) PopPurityScope() *PurityScope {
+	if rc == nil {
+		return nil
+	}
+	rc.mu.Lock()
+	n := len(rc.purityStack)
+	if n == 0 {
+		rc.mu.Unlock()
+		return nil
+	}
+	top := rc.purityStack[n-1]
+	rc.purityStack = rc.purityStack[:n-1]
+	var parent *PurityScope
+	if n > 1 {
+		parent = rc.purityStack[n-2]
+	}
+	rc.mu.Unlock()
+	if parent != nil {
+		parent.MergeFrom(top)
+	}
+	return top
+}
+
+// CurrentPurityScope returns the innermost active PurityScope on this request, or nil.
+func (rc *RequestContext) CurrentPurityScope() *PurityScope {
+	if rc == nil {
+		return nil
+	}
+	rc.mu.RLock()
+	n := len(rc.purityStack)
+	var top *PurityScope
+	if n > 0 {
+		top = rc.purityStack[n-1]
+	}
+	rc.mu.RUnlock()
+	return top
+}
+
+// ResponseHeadersSnapshot returns a copy of accumulated sandbox response headers.
+func (rc *RequestContext) ResponseHeadersSnapshot() []ResponseHeader {
+	if rc == nil {
+		return nil
+	}
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	if len(rc.responseHeaders) == 0 {
+		return nil
+	}
+	out := make([]ResponseHeader, len(rc.responseHeaders))
+	copy(out, rc.responseHeaders)
+	return out
+}
+
 func (rc *RequestContext) SetRedirect(r *RedirectInfo) {
 	if rc == nil || r == nil || r.Location == "" {
 		return
@@ -211,7 +278,14 @@ func (rc *RequestContext) SetRedirect(r *RedirectInfo) {
 	if rc.redirect == nil {
 		rc.redirect = r
 	}
+	var ps *PurityScope
+	if n := len(rc.purityStack); n > 0 {
+		ps = rc.purityStack[n-1]
+	}
 	rc.mu.Unlock()
+	if ps != nil {
+		ps.MarkImpure(ImpureRedirectOrExit)
+	}
 }
 
 func (rc *RequestContext) Redirect() *RedirectInfo {
@@ -228,13 +302,24 @@ func (rc *RequestContext) AddResponseHeaders(hdrs []ResponseHeader) {
 	if rc == nil || len(hdrs) == 0 {
 		return
 	}
+	hasSetCookie := false
 	rc.mu.Lock()
 	for _, h := range hdrs {
 		if h.Name != "" {
 			rc.responseHeaders = append(rc.responseHeaders, h)
+			if strings.EqualFold(h.Name, "Set-Cookie") {
+				hasSetCookie = true
+			}
 		}
 	}
+	var ps *PurityScope
+	if hasSetCookie && len(rc.purityStack) > 0 {
+		ps = rc.purityStack[len(rc.purityStack)-1]
+	}
 	rc.mu.Unlock()
+	if ps != nil {
+		ps.MarkImpure(ImpureRedirectOrExit)
+	}
 }
 
 // AddResponseHeaderMap merges single-value headers (e.g. bridge.pendingHeaders).
@@ -242,13 +327,24 @@ func (rc *RequestContext) AddResponseHeaderMap(hdrs map[string]string) {
 	if rc == nil || len(hdrs) == 0 {
 		return
 	}
+	hasSetCookie := false
 	rc.mu.Lock()
 	for k, v := range hdrs {
 		if k != "" && v != "" {
 			rc.responseHeaders = append(rc.responseHeaders, ResponseHeader{Name: k, Value: v})
+			if strings.EqualFold(k, "Set-Cookie") {
+				hasSetCookie = true
+			}
 		}
 	}
+	var ps *PurityScope
+	if hasSetCookie && len(rc.purityStack) > 0 {
+		ps = rc.purityStack[len(rc.purityStack)-1]
+	}
 	rc.mu.Unlock()
+	if ps != nil {
+		ps.MarkImpure(ImpureRedirectOrExit)
+	}
 }
 
 // FlushHeaders writes all accumulated sandbox response headers (Set-Cookie via Add, others via Set) onto w.
@@ -277,7 +373,14 @@ func (rc *RequestContext) SetStatusCode(code int) {
 	if code != http.StatusOK || rc.statusCode == 0 {
 		rc.statusCode = code
 	}
+	var ps *PurityScope
+	if code != http.StatusOK && len(rc.purityStack) > 0 {
+		ps = rc.purityStack[len(rc.purityStack)-1]
+	}
 	rc.mu.Unlock()
+	if ps != nil {
+		ps.MarkImpure(ImpureRedirectOrExit)
+	}
 }
 
 func (rc *RequestContext) StatusCode() int {

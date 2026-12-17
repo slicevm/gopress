@@ -74,6 +74,25 @@ export function installTemplatesAndAssetsAPI(ctx: PhpContext, bridge: HostBridge
   });
   if (!ctx.constants.has("WP_USE_THEMES")) ctx.constants.set("WP_USE_THEMES", true);
   ctx.defineFn("wp_using_themes", () => !state.isAdmin && phpBool(ctx.constants.get("WP_USE_THEMES") ?? true));
+  ctx.defineFn("wp_is_block_theme", () => Boolean(state.isBlockTheme));
+  ctx.defineFn("locate_block_template", (template: any = "", type: any = "", templates: any = new PhpArray()) => {
+    const raw = deref(templates);
+    const list =
+      raw instanceof PhpArray
+        ? raw.values().map(phpStr).filter(Boolean)
+        : Array.isArray(raw)
+          ? raw.map(phpStr).filter(Boolean)
+          : [];
+    const found = bridge.callHost("locate_block_template", {
+      template: phpStr(template),
+      type: phpStr(type),
+      templates: list,
+    });
+    if (typeof found === "string" && found) {
+      return found;
+    }
+    return phpStr(template);
+  });
   ctx.defineFn("load_template", (templateFile: string, requireOnce = true, args: any = new PhpArray()) => {
     const path = phpStr(templateFile);
     if (!path) return;

@@ -21,6 +21,7 @@ import (
 	"github.com/gopress/gopress/internal/phpser"
 	gpruntime "github.com/gopress/gopress/internal/runtime"
 	"github.com/gopress/gopress/internal/sitetemplates"
+	"github.com/gopress/gopress/transpiler/packer"
 )
 
 // TestCommerceGitHubSiteEndToEndMigration executes a full zero-manual-step migration & live
@@ -95,6 +96,11 @@ func TestCommerceGitHubSiteEndToEndMigration(t *testing.T) {
 	}
 	if _, err := phpser.Unserialize(fmt.Sprint(rawStripe)); err != nil {
 		t.Fatalf("corrupted woocommerce_stripe_settings: %v", err)
+	}
+
+	// Refresh shared gopress-runtime.cas if runtime TS sources changed (content-hash cached, ~10ms on cache hit)
+	if _, _, _, err := packer.EnsureSharedRuntimeCAS(ctx, repoRoot, paths.BundlesDir, ""); err != nil {
+		t.Fatalf("EnsureSharedRuntimeCAS: %v", err)
 	}
 
 	// 3. Boot live GoPress lifecycle.Engine + 3 Warm Isolated SliceVM Sandboxes (hello-elementor, elementor, woocommerce+stripe)
@@ -299,4 +305,94 @@ func TestCommerceGitHubSiteEndToEndMigration(t *testing.T) {
 	if restRec.Code != http.StatusOK || strings.Contains(restRec.Body.String(), "__isPhpArray") || !strings.Contains(restRec.Body.String(), `"edit_url"`) {
 		t.Fatalf("Elementor REST recent-posts failed: status=%d body=%s", restRec.Code, restRec.Body.String())
 	}
+
+	// 10. Plan 01: OCap Purity-Tracked Memoization E2E verification (Layer 1A + Layer 1B + Security)
+	// 10a. Layer 1B AJAX: warm get_widgets_config seed -> immediate repeat HIT with byte-identical JSON, tampered _nonce -> REJECTED!
+	ajaxSeedReq := httptest.NewRequest(http.MethodPost, "/wp-admin/admin-ajax.php", strings.NewReader(ajaxForm.Encode()))
+	ajaxSeedReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	ajaxSeedReq.AddCookie(authCookie)
+	ajaxSeedRec := httptest.NewRecorder()
+	eng.ServeHTTP(ajaxSeedRec, ajaxSeedReq)
+	if ajaxSeedRec.Code != http.StatusOK {
+		t.Fatalf("Plan 01 10a seed elementor_ajax failed: status=%d", ajaxSeedRec.Code)
+	}
+	ajaxHitReq := httptest.NewRequest(http.MethodPost, "/wp-admin/admin-ajax.php", strings.NewReader(ajaxForm.Encode()))
+	ajaxHitReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	ajaxHitReq.AddCookie(authCookie)
+	ajaxHitRec := httptest.NewRecorder()
+	eng.ServeHTTP(ajaxHitRec, ajaxHitReq)
+	if ajaxHitRec.Code != http.StatusOK || ajaxHitRec.Header().Get("X-GoPress-Memo") != "HIT" {
+		t.Errorf("Plan 01 10a: expected repeat elementor_ajax X-GoPress-Memo=HIT (200), got status=%d memo=%q (seed=%q)",
+			ajaxHitRec.Code, ajaxHitRec.Header().Get("X-GoPress-Memo"), ajaxSeedRec.Header().Get("X-GoPress-Memo"))
+	}
+	if ajaxHitRec.Body.String() != ajaxSeedRec.Body.String() {
+		t.Errorf("Plan 01 10a: elementor_ajax HIT body mismatch (%dB vs %dB)", ajaxHitRec.Body.Len(), ajaxSeedRec.Body.Len())
+	}
+	badAjaxForm := url.Values{
+		"action":         {"elementor_ajax"},
+		"editor_post_id": {"100"},
+		"_nonce":         {"0000000000_tampered"},
+		"actions":        {`{"get_widgets_config":{"action":"get_widgets_config","data":{"exclude":[]}}}`},
+	}
+	badAjaxReq := httptest.NewRequest(http.MethodPost, "/wp-admin/admin-ajax.php", strings.NewReader(badAjaxForm.Encode()))
+	badAjaxReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badAjaxReq.AddCookie(authCookie)
+	badAjaxRec := httptest.NewRecorder()
+	eng.ServeHTTP(badAjaxRec, badAjaxReq)
+	if badAjaxRec.Header().Get("X-GoPress-Memo") == "HIT" || (badAjaxRec.Code == http.StatusOK && strings.Contains(badAjaxRec.Body.String(), `"success":true`)) {
+		t.Errorf("Plan 01 10a SECURITY: tampered nonce MUST NOT receive cached AJAX success (status=%d memo=%q)",
+			badAjaxRec.Code, badAjaxRec.Header().Get("X-GoPress-Memo"))
+	}
+
+	// 10b. Layer 1B REST: warm authenticated GET seed -> immediate repeat HIT, anonymous GET -> MUST NOT receive admin cached response
+	restSeedReq := httptest.NewRequest(http.MethodGet, "/wp-json/elementor/v1/site-navigation/recent-posts", nil)
+	restSeedReq.Header.Set("X-WP-Nonce", restNonce)
+	restSeedReq.AddCookie(authCookie)
+	restSeedRec := httptest.NewRecorder()
+	eng.ServeHTTP(restSeedRec, restSeedReq)
+	if restSeedRec.Code != http.StatusOK {
+		t.Fatalf("Plan 01 10b seed Elementor REST failed: status=%d", restSeedRec.Code)
+	}
+	restHitReq := httptest.NewRequest(http.MethodGet, "/wp-json/elementor/v1/site-navigation/recent-posts", nil)
+	restHitReq.Header.Set("X-WP-Nonce", restNonce)
+	restHitReq.AddCookie(authCookie)
+	restHitRec := httptest.NewRecorder()
+	eng.ServeHTTP(restHitRec, restHitReq)
+	if restHitRec.Code != http.StatusOK || restHitRec.Header().Get("X-GoPress-Memo") != "HIT" {
+		t.Errorf("Plan 01 10b: expected repeat Elementor REST X-GoPress-Memo=HIT, got status=%d memo=%q (seed=%q)",
+			restHitRec.Code, restHitRec.Header().Get("X-GoPress-Memo"), restSeedRec.Header().Get("X-GoPress-Memo"))
+	}
+	if restHitRec.Body.String() != restSeedRec.Body.String() {
+		t.Errorf("Plan 01 10b: Elementor REST HIT body mismatch (%dB vs %dB)", restHitRec.Body.Len(), restSeedRec.Body.Len())
+	}
+	anonRestRec := httptest.NewRecorder()
+	eng.ServeHTTP(anonRestRec, httptest.NewRequest(http.MethodGet, "/wp-json/elementor/v1/site-navigation/recent-posts", nil))
+	if anonRestRec.Header().Get("X-GoPress-Memo") == "HIT" || anonRestRec.Code == http.StatusOK {
+		t.Errorf("Plan 01 10b SECURITY: anonymous REST request MUST NOT receive admin cached response (status=%d memo=%q)",
+			anonRestRec.Code, anonRestRec.Header().Get("X-GoPress-Memo"))
+	}
+
+	// 10c. Layer 1A Frontend GET / MISS -> HIT produces byte-identical HTML, and update_post_meta invalidates immediately
+	eng.PurgePageCache()
+	missRec := httptest.NewRecorder()
+	eng.ServeHTTP(missRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	hitRec := httptest.NewRecorder()
+	eng.ServeHTTP(hitRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if hitRec.Header().Get("X-GoPress-Memo") != "HIT" {
+		t.Errorf("Plan 01 10c: expected GET / second request X-GoPress-Memo=HIT, got %q (first=%q)",
+			hitRec.Header().Get("X-GoPress-Memo"), missRec.Header().Get("X-GoPress-Memo"))
+	}
+	if missRec.Body.String() != hitRec.Body.String() {
+		t.Errorf("Plan 01 10c: GET / MISS (%dB) != HIT (%dB) byte mismatch", missRec.Body.Len(), hitRec.Body.Len())
+	}
+	eng.HandleHostCall(ctx, lifecycle.HostCallRequest{
+		Op:     "update_post_meta",
+		Params: map[string]any{"post_id": float64(100), "key": "_gopress_memo_e2e_probe", "value": "v2"},
+	})
+	afterWriteRec := httptest.NewRecorder()
+	eng.ServeHTTP(afterWriteRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if afterWriteRec.Header().Get("X-GoPress-Memo") == "HIT" {
+		t.Errorf("Plan 01 10c: expected GET / invalidated after update_post_meta, still got HIT")
+	}
+	t.Logf("Plan 01 MemoCache Stats: %+v", eng.MemoCache.Stats())
 }
