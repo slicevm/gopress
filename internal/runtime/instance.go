@@ -162,6 +162,9 @@ func (inst *SliceInstance) acquireSlot(ctx context.Context, reqID string) func()
 			inst.slotDepth = 0
 			inst.slotOwner = ""
 			inst.slotCond.Broadcast()
+			if inst.pool != nil {
+				go inst.pool.notifyIdleSlot()
+			}
 		}
 		inst.lastUsedNs.Store(time.Now().UnixNano())
 		inst.slotMu.Unlock()
@@ -174,7 +177,7 @@ func (inst *SliceInstance) call(ctx context.Context, payload map[string]any, dst
 	target := inst
 	if inst.pool != nil {
 		reqID, _ := payload["req_id"].(string)
-		if picked := inst.pool.Pick(reqID); picked != nil {
+		if picked := inst.pool.PickCtx(ctx, reqID); picked != nil {
 			target = picked
 		}
 	}

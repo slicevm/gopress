@@ -30,10 +30,11 @@ func ResolveReplicaConfig(man *ModuleManifest) ReplicaConfig {
 		if man.OCap.MaxReplicas > maxR {
 			maxR = man.OCap.MaxReplicas
 		}
-		// General demand-driven burst autoscale default for large plugins (>=500 PHP files):
-		// keeps MinReplicas=1 (zero extra idle RAM or boot latency) and scales up to 4 warm
-		// replicas on parallel REST/editor/traffic bursts, reaping idle replicas automatically.
-		if man.Kind == "plugin" && man.TSFiles >= 500 && man.OCap.MaxReplicas == 0 && maxR <= 1 {
+		// General demand-driven burst autoscale default for active themes and large plugins (>=500 files):
+		// keeps MinReplicas=1 (zero extra idle RAM or boot latency) and scales up to 4 warm replicas on
+		// parallel SSR/REST/editor bursts — preventing cross-sandbox AB-BA deadlocks between theme & plugins
+		// and automatically reaping idle burst replicas after IdleTTL.
+		if (man.Kind == "theme" || (man.Kind == "plugin" && man.TSFiles >= 500)) && man.OCap.MaxReplicas == 0 && maxR <= 1 {
 			maxR = 4
 		}
 	}
@@ -55,7 +56,7 @@ func ResolveReplicaConfig(man *ModuleManifest) ReplicaConfig {
 		}
 	}
 	// Parse GOPRESS_SANDBOX_AUTOSCALE_MAX="4" (override dynamic burst ceiling; set "1" to disable)
-	if raw := strings.TrimSpace(os.Getenv("GOPRESS_SANDBOX_AUTOSCALE_MAX")); raw != "" && man != nil && man.Kind == "plugin" {
+	if raw := strings.TrimSpace(os.Getenv("GOPRESS_SANDBOX_AUTOSCALE_MAX")); raw != "" && man != nil && (man.Kind == "plugin" || man.Kind == "theme") {
 		if n, err := strconv.Atoi(raw); err == nil && n >= 1 {
 			maxR = n
 		}
@@ -82,6 +83,7 @@ type SandboxPool struct {
 	onRemove func(inst *SliceInstance)
 
 	mu        sync.Mutex
+	waitCond  *sync.Cond
 	replicas  []*SliceInstance
 	affinity  map[string]*SliceInstance // req_id -> pinned replica for request lifetime
 	scalingUp bool
@@ -99,6 +101,7 @@ func newSandboxPool(man *ModuleManifest, cfg ReplicaConfig, primary *SliceInstan
 		affinity: make(map[string]*SliceInstance),
 		stopCh:   make(chan struct{}),
 	}
+	p.waitCond = sync.NewCond(&p.mu)
 	primary.pool = p
 	if cfg.MaxReplicas > cfg.MinReplicas {
 		go p.reapIdleLoop()
@@ -130,11 +133,19 @@ func (p *SandboxPool) Replicas() []*SliceInstance {
 	return out
 }
 
-// Pick selects the target replica for reqID:
+// Pick selects the target replica for reqID.
+func (p *SandboxPool) Pick(reqID string) *SliceInstance {
+	return p.PickCtx(context.Background(), reqID)
+}
+
+// PickCtx selects the target replica for reqID:
 //  1. Fast-path: single-replica non-autoscaling pool returns replicas[0] with zero map overhead.
 //  2. Existing req_id affinity returns the exact pinned replica (preserving PHP request heap).
-//  3. Otherwise selects an idle replica first, or the least-loaded replica (triggering async scale-up if all are busy).
-func (p *SandboxPool) Pick(reqID string) *SliceInstance {
+//  3. Selects an idle replica immediately when available.
+//  4. If all replicas are busy AND autoscaling headroom remains (len < MaxReplicas), triggers scale-up
+//     and waits briefly for either an existing replica to go idle or the new replica to join, avoiding
+//     pinning onto a busy replica and triggering cross-sandbox AB-BA deadlocks during cold bursts.
+func (p *SandboxPool) PickCtx(ctx context.Context, reqID string) *SliceInstance {
 	p.mu.Lock()
 	if len(p.replicas) == 0 {
 		p.mu.Unlock()
@@ -152,37 +163,58 @@ func (p *SandboxPool) Pick(reqID string) *SliceInstance {
 		}
 	}
 
-	// Hot-first idle selection: prefer the lowest-index currently idle replica so sequential
-	// requests reuse the hottest warm heap (adminEnv, restEnv, lazy-compiled modules) while
-	// concurrent bursts spread immediately across replicas[0..N-1] via atomic pinnedReqs tracking.
-	n := len(p.replicas)
+	var stopWatch func() bool
+	if ctx != nil && ctx.Done() != nil && p.waitCond != nil {
+		stopWatch = context.AfterFunc(ctx, func() {
+			p.mu.Lock()
+			p.waitCond.Broadcast()
+			p.mu.Unlock()
+		})
+		defer stopWatch()
+	}
+
 	var chosen *SliceInstance
-	bestLoad := int(^uint(0) >> 1)
-	allBusy := true
-	for i := 0; i < n; i++ {
-		cand := p.replicas[i]
-		load := cand.pendingLoad()
-		if load == 0 {
-			chosen = cand
-			allBusy = false
-			break
+	for {
+		n := len(p.replicas)
+		chosen = nil
+		bestLoad := int(^uint(0) >> 1)
+		allBusy := true
+		for i := 0; i < n; i++ {
+			cand := p.replicas[i]
+			load := cand.pendingLoad()
+			if load == 0 {
+				chosen = cand
+				allBusy = false
+				break
+			}
+			if load < bestLoad {
+				bestLoad = load
+				chosen = cand
+			}
 		}
-		if load < bestLoad {
-			bestLoad = load
-			chosen = cand
+		if chosen == nil && n > 0 {
+			chosen = p.replicas[0]
 		}
-	}
-	if chosen == nil {
-		chosen = p.replicas[0]
+
+		// If all replicas are busy and we still have burst-autoscale headroom, spawn a fresh replica
+		// and wait for either a newly warmed replica or a released slot before pinning reqID!
+		if allBusy && n < p.cfg.MaxReplicas && !p.closed && p.spawnFn != nil {
+			if !p.scalingUp {
+				p.scalingUp = true
+				go p.scaleUpAsync()
+			}
+			if p.waitCond != nil && (ctx == nil || ctx.Err() == nil) {
+				p.waitCond.Wait()
+				if p.closed || (ctx != nil && ctx.Err() != nil) {
+					break
+				}
+				continue
+			}
+		}
+		break
 	}
 
-	// Trigger async burst scale-up if all replicas are busy and headroom remains
-	if allBusy && len(p.replicas) < p.cfg.MaxReplicas && !p.scalingUp && !p.closed && p.spawnFn != nil {
-		p.scalingUp = true
-		go p.scaleUpAsync()
-	}
-
-	if reqID != "" {
+	if reqID != "" && chosen != nil {
 		// Bound map size defensively in case a synthetic caller omits ReleaseRequest
 		if len(p.affinity) > 4096 {
 			for _, old := range p.affinity {
@@ -212,7 +244,19 @@ func (p *SandboxPool) ReleaseRequest(reqID string) {
 				old.pinnedReqs.Store(0)
 			}
 		}
+		if p.waitCond != nil {
+			p.waitCond.Broadcast()
+		}
 	}
+	p.mu.Unlock()
+}
+
+func (p *SandboxPool) notifyIdleSlot() {
+	if p == nil || p.waitCond == nil {
+		return
+	}
+	p.mu.Lock()
+	p.waitCond.Broadcast()
 	p.mu.Unlock()
 }
 
@@ -220,6 +264,9 @@ func (p *SandboxPool) scaleUpAsync() {
 	defer func() {
 		p.mu.Lock()
 		p.scalingUp = false
+		if p.waitCond != nil {
+			p.waitCond.Broadcast()
+		}
 		p.mu.Unlock()
 	}()
 	for {
@@ -241,6 +288,9 @@ func (p *SandboxPool) scaleUpAsync() {
 		}
 		inst.pool = p
 		p.replicas = append(p.replicas, inst)
+		if p.waitCond != nil {
+			p.waitCond.Broadcast()
+		}
 		cnt := len(p.replicas)
 		// If a parallel burst still has requests queued across all existing replicas,
 		// immediately continue scaling up toward MaxReplicas without waiting for another Pick().
@@ -336,6 +386,9 @@ func (p *SandboxPool) Close() {
 	}
 	p.closed = true
 	close(p.stopCh)
+	if p.waitCond != nil {
+		p.waitCond.Broadcast()
+	}
 	reps := p.replicas
 	p.replicas = nil
 	p.affinity = make(map[string]*SliceInstance)

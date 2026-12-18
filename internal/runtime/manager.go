@@ -48,8 +48,9 @@ func (w *prefixedWriter) Write(p []byte) (int, error) {
 }
 
 type activeReqEntry struct {
-	rc   *lifecycle.RequestContext
-	refs int
+	rc       *lifecycle.RequestContext
+	refs     int
+	admitted bool
 }
 
 // SandboxManager orchestrates a pool of warm, ready-to-run per-plugin and per-theme SliceVM sandboxes,
@@ -63,6 +64,7 @@ type SandboxManager struct {
 	hostSrv    *http.Server
 
 	routingVer       atomic.Uint64
+	admitSem         chan struct{} // Re-entrant top-level concurrency cap (matches MaxReplicas=4, prevents AB-BA deadlocks)
 	activeReqMu      sync.Mutex
 	activeReqs       map[string]*activeReqEntry // req_id -> ref-counted RequestContext (safe under parallel hook goroutines)
 	mu               sync.RWMutex

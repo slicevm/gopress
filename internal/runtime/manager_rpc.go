@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +79,21 @@ func (m *SandboxManager) resolveReplica(ctx context.Context, primary *SliceInsta
 
 // attachRequestContext enriches a sandbox RPC payload with the live HTTP RequestContext
 // (URL, headers, cookies, GET/POST params, user, WPQuery, and cross-sandbox correlation req_id).
+func (m *SandboxManager) ensureAdmitSem() chan struct{} {
+	m.activeReqMu.Lock()
+	defer m.activeReqMu.Unlock()
+	if m.admitSem == nil {
+		capN := 4
+		if raw := strings.TrimSpace(os.Getenv("GOPRESS_MAX_CONCURRENT_SSR")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= 32 {
+				capN = n
+			}
+		}
+		m.admitSem = make(chan struct{}, capN)
+	}
+	return m.admitSem
+}
+
 func (m *SandboxManager) attachRequestContext(ctx context.Context, payload map[string]any) func() {
 	rc := lifecycle.RequestContextFrom(ctx)
 	if rc == nil {
@@ -88,12 +104,32 @@ func (m *SandboxManager) attachRequestContext(ctx context.Context, payload map[s
 		m.activeReqs = make(map[string]*activeReqEntry)
 	}
 	ent := m.activeReqs[rc.ID]
-	if ent == nil {
-		ent = &activeReqEntry{rc: rc}
-		m.activeReqs[rc.ID] = ent
+	if ent != nil {
+		// Re-entrant call for an already-admitted request (e.g., cross-sandbox Host RPC): never block!
+		ent.refs++
+		m.activeReqMu.Unlock()
+	} else {
+		m.activeReqMu.Unlock()
+		sem := m.ensureAdmitSem()
+		admitted := false
+		select {
+		case sem <- struct{}{}:
+			admitted = true
+		case <-ctx.Done():
+		}
+		m.activeReqMu.Lock()
+		ent = m.activeReqs[rc.ID]
+		if ent == nil {
+			ent = &activeReqEntry{rc: rc, refs: 1, admitted: admitted}
+			m.activeReqs[rc.ID] = ent
+		} else {
+			ent.refs++
+			if admitted {
+				<-sem
+			}
+		}
+		m.activeReqMu.Unlock()
 	}
-	ent.refs++
-	m.activeReqMu.Unlock()
 	payload["req_id"] = rc.ID
 	if rc.Method != "" {
 		payload["method"] = rc.Method
@@ -132,14 +168,20 @@ func (m *SandboxManager) attachRequestContext(ctx context.Context, payload map[s
 		payload["extra_body_classes"] = ebc
 	}
 	return func() {
+		releasePermit := false
 		m.activeReqMu.Lock()
 		if e := m.activeReqs[rc.ID]; e != nil {
 			e.refs--
 			if e.refs <= 0 {
 				delete(m.activeReqs, rc.ID)
+				releasePermit = e.admitted
 			}
 		}
+		sem := m.admitSem
 		m.activeReqMu.Unlock()
+		if releasePermit && sem != nil {
+			<-sem
+		}
 	}
 }
 
