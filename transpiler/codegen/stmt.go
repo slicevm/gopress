@@ -178,6 +178,16 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 			e.emitStmtList(stmts)
 		}
 
+	case "Stmt_Goto":
+		lblName := extractName(n["name"])
+		if sc := e.curScope(); sc != nil && sc.gotoTargets != nil {
+			if jumpStmt, ok := sc.gotoTargets[lblName]; ok {
+				e.line("%s;", jumpStmt)
+				break
+			}
+		}
+		e.line("/* unresolved goto %s */", lblName)
+
 	case "Stmt_Unset":
 		for _, v := range asNodeSlice(n["vars"]) {
 			e.emitUnsetVar(v)
@@ -189,10 +199,118 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 	}
 }
 
-func (e *Emitter) emitStmtList(stmts []astbridge.Node) {
-	for _, s := range stmts {
-		e.emitStmt(s)
+func collectGotoRefs(stmts []astbridge.Node, out map[string]bool) {
+	for _, n := range stmts {
+		if n == nil {
+			continue
+		}
+		switch n.Type() {
+		case "Stmt_Function", "Stmt_Class", "Stmt_Interface", "Stmt_Trait", "Stmt_Enum", "Expr_Closure", "Expr_ArrowFunction":
+			continue
+		case "Stmt_Goto":
+			if lbl := extractName(n["name"]); lbl != "" {
+				out[lbl] = true
+			}
+		default:
+			for _, k := range []string{"stmts", "elseifs", "catches", "cases"} {
+				if sub := asNodeSlice(n[k]); len(sub) > 0 {
+					collectGotoRefs(sub, out)
+				}
+			}
+			for _, k := range []string{"else", "finally"} {
+				if sub := asNode(n[k]); sub != nil {
+					collectGotoRefs(asNodeSlice(sub["stmts"]), out)
+				}
+			}
+		}
 	}
+}
+
+func sanitizeGotoLabel(lbl string) string {
+	var b strings.Builder
+	b.WriteString("__php_goto_")
+	for _, r := range lbl {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+func (e *Emitter) emitStmtList(stmts []astbridge.Node) {
+	// Fast path: check for any Stmt_Label in this statement list.
+	labelIdx := -1
+	labelName := ""
+	for i, s := range stmts {
+		if s != nil && s.Type() == "Stmt_Label" {
+			labelIdx = i
+			labelName = extractName(s["name"])
+			break
+		}
+	}
+	if labelIdx < 0 {
+		for _, s := range stmts {
+			e.emitStmt(s)
+		}
+		return
+	}
+
+	before := stmts[:labelIdx]
+	after := stmts[labelIdx+1:]
+	beforeRefs := map[string]bool{}
+	afterRefs := map[string]bool{}
+	collectGotoRefs(before, beforeRefs)
+	collectGotoRefs(after, afterRefs)
+
+	jsLbl := sanitizeGotoLabel(labelName)
+	sc := e.curScope()
+	if sc.gotoTargets == nil {
+		sc.gotoTargets = make(map[string]string)
+	}
+	prevTarget, hadPrev := sc.gotoTargets[labelName]
+
+	if beforeRefs[labelName] && !afterRefs[labelName] {
+		// Pure forward goto (e.g. Twig CoreExtension `goto methodCheck; ... methodCheck:`):
+		// lower to a JS labeled block so `break __php_goto_<lbl>;` jumps cleanly out of nested if/try/catch!
+		sc.gotoTargets[labelName] = "break " + jsLbl
+		e.line("%s: {", jsLbl)
+		e.indent++
+		e.emitStmtList(before)
+		e.indent--
+		e.line("}")
+		if hadPrev {
+			sc.gotoTargets[labelName] = prevTarget
+		} else {
+			delete(sc.gotoTargets, labelName)
+		}
+		e.emitStmtList(after)
+		return
+	}
+
+	if afterRefs[labelName] {
+		// Backward goto (retry loop): emit before, then wrap after in a labeled single-pass loop
+		// where `continue __php_goto_<lbl>;` jumps back to the label!
+		e.emitStmtList(before)
+		sc.gotoTargets[labelName] = "continue " + jsLbl
+		e.line("%s: while (true) {", jsLbl)
+		e.indent++
+		e.emitStmtList(after)
+		e.line("break %s;", jsLbl)
+		e.indent--
+		e.line("}")
+		if hadPrev {
+			sc.gotoTargets[labelName] = prevTarget
+		} else {
+			delete(sc.gotoTargets, labelName)
+		}
+		return
+	}
+
+	// Unreferenced label: emit before and after sequentially
+	e.emitStmtList(before)
+	e.emitStmtList(after)
 }
 
 func (e *Emitter) emitIf(n astbridge.Node) {

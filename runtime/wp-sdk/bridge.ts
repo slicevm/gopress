@@ -475,8 +475,40 @@ export class HostBridge {
     return retVal;
   }
 
+  private callableKey(cb: any): string {
+    if (typeof cb === "string") return `fn:${cb}`;
+    if (typeof cb === "function") return cb.name ? `js:${cb.name}` : "closure";
+    if (cb && typeof cb === "object") {
+      let c0: any;
+      let c1: any;
+      if (typeof cb.get === "function") {
+        c0 = cb.get(0);
+        c1 = cb.get(1);
+      } else if (Array.isArray(cb) && cb.length >= 2) {
+        c0 = cb[0];
+        c1 = cb[1];
+      }
+      if (c0 !== undefined && typeof c1 === "string" && c1 !== "") {
+        if (typeof c0 === "string") return `cls:${c0}::${c1}`;
+        if (c0 && typeof c0 === "object") {
+          const cls = c0.__phpClass || c0.constructor?.__phpClass || c0.constructor?.name || "obj";
+          return `obj:${cls}::${c1}`;
+        }
+      }
+    }
+    return `cb_${this.nextCbId++}`;
+  }
+
   registerHook(tag: string, cb: any, priority = 10, acceptedArgs = 1, resolvedFn?: ((...args: any[]) => any) | null): string {
-    const id = `${this.moduleSlug}:cb_${this.nextCbId++}`;
+    // Deterministic content-addressed callback ID scoped to (moduleSlug, tag, priority, callableKey)
+    // so autoscaled replicas always assign identical callback IDs even if unrelated boot hooks differ.
+    const baseId = `${this.moduleSlug}:${tag}:${priority}:${this.callableKey(cb)}`;
+    let id = baseId;
+    let dup = 1;
+    while (this.callbacksById.has(id)) {
+      dup++;
+      id = `${baseId}#${dup}`;
+    }
     const rec: HookCallbackRecord = {
       id,
       tag,

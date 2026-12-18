@@ -33,6 +33,7 @@ type scope struct {
 	unsafeScope  bool
 	temps        []string
 	loopLabels   []string
+	gotoTargets  map[string]string // PHP goto label -> JS jump stmt ("break __php_goto_..." or "continue __php_goto_...")
 	inClass      string
 	parentCls    string
 	inFunction   string

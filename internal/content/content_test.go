@@ -19,6 +19,12 @@ func TestFormattingAndSecurityEscaping(t *testing.T) {
 	if got := WPAutop("Line 1\n\nLine 2"); !strings.Contains(got, "<p>Line 1</p>") || !strings.Contains(got, "<p>Line 2</p>") {
 		t.Fatalf("unexpected wpautop: %q", got)
 	}
+	// Block-level HTML trees (Elementor / WooCommerce) with closing tags after blank lines must NOT receive stray <br /> or </p>!
+	builderHTML := "<div class=\"elementor\">\n\t<div class=\"box\"><h2>Title</h2></div>\n\n\t\t</div>\n\t\t<div class=\"next\">\n\t\t\t<ul>\n\t\t\t\t<li>Item</li>\n\t\t\t</ul>\n\t\t</div>"
+	gotHTML := WPAutop(builderHTML)
+	if strings.Contains(gotHTML, "<br />") || strings.Contains(gotHTML, "<p>") || strings.Contains(gotHTML, "</p>") {
+		t.Fatalf("WPAutop must not inject <br /> or <p> around block HTML trees, got: %q", gotHTML)
+	}
 }
 
 func TestShortcodesAndBlocks(t *testing.T) {

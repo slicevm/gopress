@@ -65,7 +65,15 @@ func SanitizeTextField(s string) string {
 	return strings.Join(fields, " ")
 }
 
-// WPAutop mimics WordPress's wpautop() converting double newlines to <p> blocks while preserving block HTML.
+var (
+	wpAutopDoubleNLRe    = regexp.MustCompile(`\n\s*\n`)
+	wpAutopBlockEdgeRe   = regexp.MustCompile(`(?i)^\s*</?(?:p|div|h[1-6]|ul|ol|li|dl|dt|dd|blockquote|pre|table|thead|tbody|tfoot|tr|td|th|form|fieldset|legend|section|article|header|footer|nav|aside|main|figure|figcaption|hr|script|style|svg|noscript|template|iframe|details|summary|address|!--)[\s/>]`)
+	wpAutopContainsBlkRe = regexp.MustCompile(`(?i)</?(?:div|section|article|header|footer|nav|aside|main|ul|ol|li|table|thead|tbody|tfoot|tr|td|th|form|fieldset|blockquote|pre|figure|figcaption|h[1-6]|p|hr|script|style|svg|noscript|template|iframe|details|summary)[\s/>]`)
+)
+
+// WPAutop mimics canonical WordPress wpautop(): converts double newlines in prose into <p> blocks
+// and single newlines in prose into <br />, while preserving block-level HTML trees (Elementor,
+// Gutenberg, WooCommerce, forms, tables) without injecting stray <p> or <br /> tags between block tags.
 func WPAutop(pee string) string {
 	pee = strings.TrimSpace(pee)
 	if pee == "" {
@@ -73,15 +81,14 @@ func WPAutop(pee string) string {
 	}
 	pee = strings.ReplaceAll(pee, "\r\n", "\n")
 	pee = strings.ReplaceAll(pee, "\r", "\n")
-	blocks := regexp.MustCompile(`\n\s*\n`).Split(pee, -1)
+	blocks := wpAutopDoubleNLRe.Split(pee, -1)
 	var out strings.Builder
-	blockTagRe := regexp.MustCompile(`(?i)^\s*<(?:p|div|h[1-6]|ul|ol|li|blockquote|pre|table|form|section|article|header|footer|nav|aside|figure|hr|script|style|!--)`)
 	for _, blk := range blocks {
 		blk = strings.TrimSpace(blk)
 		if blk == "" {
 			continue
 		}
-		if blockTagRe.MatchString(blk) {
+		if wpAutopBlockEdgeRe.MatchString(blk) || wpAutopContainsBlkRe.MatchString(blk) {
 			out.WriteString(blk)
 			out.WriteByte('\n')
 		} else {

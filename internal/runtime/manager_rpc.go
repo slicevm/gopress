@@ -71,7 +71,7 @@ func (m *SandboxManager) resolveReplica(ctx context.Context, primary *SliceInsta
 	if rc := lifecycle.RequestContextFrom(ctx); rc != nil {
 		reqID = rc.ID
 	}
-	if picked := primary.pool.Pick(reqID); picked != nil {
+	if picked := primary.pool.PickCtx(ctx, reqID); picked != nil {
 		return picked
 	}
 	return primary
@@ -419,6 +419,7 @@ func (m *SandboxManager) InvokeRemoteFn(ctx context.Context, fnName string, args
 	if rc := lifecycle.RequestContextFrom(ctx); rc != nil && rc.IsSandboxActive(target.Manifest.Slug) {
 		return nil, "", nil
 	}
+	target = m.resolveReplica(ctx, target)
 	payload := m.basePayloadFor(target, "invoke_fn")
 	cleanup := m.attachRequestContext(ctx, payload)
 	defer cleanup()
@@ -465,6 +466,9 @@ func (m *SandboxManager) applyRemoteFilters(ctx context.Context, tag string, val
 	m.mu.RUnlock()
 	cur := val
 	for _, hr := range routes {
+		if ctx.Err() != nil {
+			break
+		}
 		if hr.moduleSlug == excludeSlug || rc.IsSandboxActive(hr.moduleSlug) {
 			continue
 		}
@@ -615,13 +619,31 @@ func applySandboxResponseMeta(ctx context.Context, meta sandboxResponseMeta, out
 	}
 }
 
+func isGoCoreOrchestratedLifecycleHook(tag string) bool {
+	switch tag {
+	case "plugins_loaded", "after_setup_theme", "init", "wp_loaded", "wp", "template_redirect", "shutdown", "admin_init", "admin_menu":
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *SandboxManager) doRemoteAction(ctx context.Context, tag string, args []any, excludeSlug string) string {
+	rc := lifecycle.RequestContextFrom(ctx)
+	// Go Core orchestrates top-level WordPress lifecycle hooks across all sandboxes in canonical priority
+	// order. Never re-fan-out those hooks across sandboxes from inside a single sandbox once Go Core has
+	// already dispatched (or is dispatching) them for this request.
+	if rc != nil && isGoCoreOrchestratedLifecycleHook(tag) && rc.DidActionsSnapshot()[tag] > 0 {
+		return ""
+	}
 	m.mu.RLock()
 	routes := m.hooksByTag[tag]
 	m.mu.RUnlock()
-	rc := lifecycle.RequestContextFrom(ctx)
 	var buf strings.Builder
 	for _, hr := range routes {
+		if ctx.Err() != nil {
+			break
+		}
 		if hr.moduleSlug == excludeSlug || rc.IsSandboxActive(hr.moduleSlug) {
 			continue
 		}
@@ -631,6 +653,7 @@ func (m *SandboxManager) doRemoteAction(ctx context.Context, tag string, args []
 		if inst == nil {
 			continue
 		}
+		inst = m.resolveReplica(ctx, inst)
 		payload := m.basePayloadFor(inst, "invoke_hook")
 		cleanup := m.attachRequestContext(ctx, payload)
 		payload["hook"] = tag
@@ -664,6 +687,9 @@ func (m *SandboxManager) InvokeHook(ctx context.Context, hookName, callbackID st
 }
 
 func (m *SandboxManager) invokeHook(ctx context.Context, hookName, callbackID string, isAction bool, value any, args []any) (any, error) {
+	if ctx.Err() != nil {
+		return value, ctx.Err()
+	}
 	m.mu.RLock()
 	batch, isBatch := m.hookBatchByCB[callbackID]
 	inst := m.hookByCB[callbackID]
@@ -688,6 +714,10 @@ func (m *SandboxManager) invokeHook(ctx context.Context, hookName, callbackID st
 	payload["hook"] = hookName
 	if isBatch {
 		payload["callback_ids"] = batch.callbackIDs
+		if batch.hasDynRange {
+			payload["dyn_min_priority"] = batch.dynMinPrio
+			payload["dyn_max_priority"] = batch.dynMaxPrio
+		}
 	} else {
 		payload["callback_id"] = callbackID
 	}
@@ -863,6 +893,7 @@ func (m *SandboxManager) RenderThemePart(ctx context.Context, kind, name string)
 	if rc := lifecycle.RequestContextFrom(ctx); rc != nil && rc.IsSandboxActive(inst.Manifest.Slug) {
 		return "", nil
 	}
+	inst = m.resolveReplica(ctx, inst)
 	curRoutingVer := m.routingVer.Load()
 	payload := m.basePayloadFor(inst, "render_theme_part")
 	cleanup := m.attachRequestContext(ctx, payload)

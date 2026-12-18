@@ -635,29 +635,6 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   });
   ctx.defineFn("get_site_option", (name: string, def: any = false) => ctx.callFn("get_option", [name, def]));
   ctx.defineFn("get_network_option", (_netId: any, name: string, def: any = false) => ctx.callFn("get_option", [name, def]));
-  ctx.defineFn("wp_using_ext_object_cache", () => true);
-  ctx.defineFn("get_transient", (k: string) => {
-    const key = phpStr(k);
-    const ck = `trans:${key}`;
-    if (bridge.reqReadCache.has(ck)) return bridge.reqReadCache.get(ck);
-    const val = bridge.callHost("get_transient", { key }) ?? false;
-    bridge.reqReadCache.set(ck, val);
-    return val;
-  });
-  ctx.defineFn("set_transient", (k: string, v: any, exp = 0) => {
-    const key = phpStr(k);
-    bridge.reqReadCache.delete(`trans:${key}`);
-    return Boolean(bridge.callHost("set_transient", { key, value: v instanceof PhpArray ? v.toPlain() : v, expiration: phpInt(exp) }));
-  });
-  ctx.defineFn("delete_transient", (k: string) => {
-    const key = phpStr(k);
-    bridge.reqReadCache.delete(`trans:${key}`);
-    return Boolean(bridge.callHost("delete_transient", { key }));
-  });
-  ctx.defineFn("get_site_transient", (k: string) => ctx.callFn("get_transient", [`site_${phpStr(k)}`]));
-  ctx.defineFn("set_site_transient", (k: string, v: any, exp = 0) => ctx.callFn("set_transient", [`site_${phpStr(k)}`, v, exp]));
-  ctx.defineFn("delete_site_transient", (k: string) => ctx.callFn("delete_transient", [`site_${phpStr(k)}`]));
-
   const encodeCacheVal = (v: any): any => {
     const d = deref(v);
     if (d === null || d === undefined || typeof d !== "object") return d;
@@ -669,8 +646,34 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     if (v && typeof v === "object" && typeof v.__gp_phpser === "string") {
       return ctx.callFn("unserialize", [v.__gp_phpser]);
     }
+    if (v && typeof v === "object") {
+      return jsToPhp(v);
+    }
     return v;
   };
+  ctx.defineFn("wp_using_ext_object_cache", () => true);
+  ctx.defineFn("get_transient", (k: string) => {
+    const key = phpStr(k);
+    const ck = `trans:${key}`;
+    if (bridge.reqReadCache.has(ck)) return bridge.reqReadCache.get(ck);
+    const raw = bridge.callHost("get_transient", { key });
+    const val = raw === null || raw === undefined || raw === false ? false : decodeCacheVal(raw);
+    bridge.reqReadCache.set(ck, val);
+    return val;
+  });
+  ctx.defineFn("set_transient", (k: string, v: any, exp = 0) => {
+    const key = phpStr(k);
+    bridge.reqReadCache.delete(`trans:${key}`);
+    return Boolean(bridge.callHost("set_transient", { key, value: encodeCacheVal(v), expiration: phpInt(exp) }));
+  });
+  ctx.defineFn("delete_transient", (k: string) => {
+    const key = phpStr(k);
+    bridge.reqReadCache.delete(`trans:${key}`);
+    return Boolean(bridge.callHost("delete_transient", { key }));
+  });
+  ctx.defineFn("get_site_transient", (k: string) => ctx.callFn("get_transient", [`site_${phpStr(k)}`]));
+  ctx.defineFn("set_site_transient", (k: string, v: any, exp = 0) => ctx.callFn("set_transient", [`site_${phpStr(k)}`, v, exp]));
+  ctx.defineFn("delete_site_transient", (k: string) => ctx.callFn("delete_transient", [`site_${phpStr(k)}`]));
   const cacheL1Key = (group: string, key: string) => `${group || "default"}:${key}`;
 
   ctx.defineFn("wp_cache_get", phpMarkByRef((key: string, group = "default", force = false, foundRef?: any) => {

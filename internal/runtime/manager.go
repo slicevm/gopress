@@ -29,6 +29,9 @@ type hookRoute struct {
 type hookBatch struct {
 	inst        *SliceInstance
 	callbackIDs []string
+	dynMinPrio  int
+	dynMaxPrio  int
+	hasDynRange bool
 }
 
 type prefixedWriter struct {
@@ -554,6 +557,7 @@ func (m *SandboxManager) warmReplica(ctx context.Context, rep *SliceInstance) {
 		"options":           optsSnap,
 		"options_ver":       optsVer,
 		"routing_ver":       curVer,
+		"theme_supports":    m.engine.ThemeSupports(),
 		"remote_fns":        remoteFns,
 		"remote_classes":    remoteClasses,
 		"remote_shortcodes": remoteShortcodes,
@@ -655,9 +659,13 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 				grouped[bk] = append(grouped[bk], hookItem{id: h.ID, source: h.Source, acceptedArgs: h.AcceptedArgs})
 			}
 		}
+		prevEnqueuePrio := -999999
 		for _, bk := range groupOrder {
 			list := grouped[bk]
-			if len(list) == 1 {
+			// For wp_enqueue_scripts, ALWAYS use invoke_hook_batch with priority bracket (prevPrio, bk.priority]
+			// so dynamically registered priority-20 styles (e.g. page builders) are NOT prematurely flushed
+			// during a priority-5 or priority-9 registration batch before theme styles (priority 10).
+			if len(list) == 1 && bk.tag != "wp_enqueue_scripts" {
 				h := list[0]
 				m.engine.BaseHooks.AddExternalFilter(bk.tag, h.source, h.id, bk.priority, h.acceptedArgs)
 				continue
@@ -671,7 +679,14 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 				}
 			}
 			batchID := fmt.Sprintf("batch:%s:%s:%d", inst.Manifest.Slug, bk.tag, bk.priority)
-			m.hookBatchByCB[batchID] = hookBatch{inst: inst, callbackIDs: ids}
+			hb := hookBatch{inst: inst, callbackIDs: ids}
+			if bk.tag == "wp_enqueue_scripts" {
+				hb.dynMinPrio = prevEnqueuePrio + 1
+				hb.dynMaxPrio = bk.priority
+				hb.hasDynRange = true
+				prevEnqueuePrio = bk.priority
+			}
+			m.hookBatchByCB[batchID] = hb
 			m.engine.BaseHooks.AddExternalFilter(bk.tag, list[0].source, batchID, bk.priority, maxArgs)
 		}
 		// If a sandbox hooks template_redirect/wp, plugins like Elementor & WooCommerce dynamically register
@@ -679,8 +694,12 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 		// Ensure those lifecycle hooks invoke a lightweight dynamic pass-through batch on this sandbox.
 		hasLateSetup := false
 		registeredTags := map[string]bool{}
+		maxEnqueuePrio := -999999
 		for _, bk := range groupOrder {
 			registeredTags[bk.tag] = true
+			if bk.tag == "wp_enqueue_scripts" && bk.priority > maxEnqueuePrio {
+				maxEnqueuePrio = bk.priority
+			}
 			if bk.tag == "template_redirect" || bk.tag == "wp" {
 				hasLateSetup = true
 			}
@@ -688,6 +707,26 @@ func (m *SandboxManager) rebuildRoutingAndPrewarm(ctx context.Context) {
 		if hasLateSetup {
 			srcLabel := fmt.Sprintf("slicevm:%s:%s", inst.Manifest.Kind, inst.Manifest.Slug)
 			for _, dynTag := range []string{"wp_enqueue_scripts", "wp_head", "wp_footer", "body_class"} {
+				if dynTag == "wp_enqueue_scripts" {
+					// Preserve WordPress stylesheet cascade order for dynamically registered callbacks:
+					// priority <= 10 runs at priority 10; priority > 10 (e.g. page-builder priority 20
+					// frontend/post CSS) runs at priority 20 AFTER priority-10 theme stylesheets!
+					if maxEnqueuePrio < 10 {
+						earlyID := fmt.Sprintf("batch:%s:%s:dyn", inst.Manifest.Slug, dynTag)
+						m.hookBatchByCB[earlyID] = hookBatch{inst: inst, callbackIDs: nil, dynMinPrio: maxEnqueuePrio + 1, dynMaxPrio: 10, hasDynRange: true}
+						m.engine.BaseHooks.AddExternalFilter(dynTag, srcLabel, earlyID, 10, 1)
+					}
+					if maxEnqueuePrio < 20 {
+						minLate := 11
+						if maxEnqueuePrio >= 11 {
+							minLate = maxEnqueuePrio + 1
+						}
+						lateID := fmt.Sprintf("batch:%s:%s:dyn_late", inst.Manifest.Slug, dynTag)
+						m.hookBatchByCB[lateID] = hookBatch{inst: inst, callbackIDs: nil, dynMinPrio: minLate, dynMaxPrio: 999999, hasDynRange: true}
+						m.engine.BaseHooks.AddExternalFilter(dynTag, srcLabel, lateID, 20, 1)
+					}
+					continue
+				}
 				if registeredTags[dynTag] {
 					continue
 				}

@@ -101,11 +101,15 @@ func (inst *SliceInstance) close() {
 	}
 }
 
-func (inst *SliceInstance) pendingLoad() int {
+func (inst *SliceInstance) activeSlotLoad() int {
 	inst.slotMu.Lock()
 	d := inst.slotDepth
 	inst.slotMu.Unlock()
-	load := d + int(inst.waiters.Load())
+	return d + int(inst.waiters.Load())
+}
+
+func (inst *SliceInstance) pendingLoad() int {
+	load := inst.activeSlotLoad()
 	if p := int(inst.pinnedReqs.Load()); p > load {
 		load = p
 	}

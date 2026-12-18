@@ -737,23 +737,32 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   function ensureFrontHooksReplayed(currentTag: string, payload: any) {
     const da = payload.did_actions;
     if (!da || typeof da !== "object") return;
-    if (currentTag !== "init" && Number(da.init) > 0 && !localDidActions.has("init")) {
-      localDidActions.add("init");
-      try { ctx.callFn("do_action", ["init"]); } catch {}
-    }
-    if (currentTag !== "init" && currentTag !== "wp_loaded" && Number(da.wp_loaded) > 0 && !localDidActions.has("wp_loaded")) {
-      localDidActions.add("wp_loaded");
-      try { ctx.callFn("do_action", ["wp_loaded"]); } catch {}
-    }
-    if (
-      currentTag !== "init" &&
-      currentTag !== "wp_loaded" &&
-      currentTag !== "template_redirect" &&
-      Number(da.template_redirect) > 0 &&
-      !localDidActions.has("template_redirect")
-    ) {
-      localDidActions.add("template_redirect");
-      try { ctx.callFn("do_action", ["template_redirect"]); } catch {}
+    // Catch-up replay MUST stay strictly local to this sandbox: Go Core has already orchestrated
+    // init / wp_loaded / template_redirect across all other sandboxes, so suppressing remoteHookTags
+    // here prevents massive redundant cross-sandbox do_remote_action storms and AB-BA timeouts!
+    const savedRemoteHookTags = bridge.remoteHookTags;
+    bridge.remoteHookTags = new Set<string>();
+    try {
+      if (currentTag !== "init" && Number(da.init) > 0 && !localDidActions.has("init")) {
+        localDidActions.add("init");
+        try { ctx.callFn("do_action", ["init"]); } catch {}
+      }
+      if (currentTag !== "init" && currentTag !== "wp_loaded" && Number(da.wp_loaded) > 0 && !localDidActions.has("wp_loaded")) {
+        localDidActions.add("wp_loaded");
+        try { ctx.callFn("do_action", ["wp_loaded"]); } catch {}
+      }
+      if (
+        currentTag !== "init" &&
+        currentTag !== "wp_loaded" &&
+        currentTag !== "template_redirect" &&
+        Number(da.template_redirect) > 0 &&
+        !localDidActions.has("template_redirect")
+      ) {
+        localDidActions.add("template_redirect");
+        try { ctx.callFn("do_action", ["template_redirect"]); } catch {}
+      }
+    } finally {
+      bridge.remoteHookTags = savedRemoteHookTags;
     }
   }
 
@@ -777,19 +786,59 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     return true;
   }
 
-  function resetPerRequest(payload: any) {
-    setActiveDirtyTracker(frontDirtyTracker);
-    ensureBooted(payload);
+  function syncOptionsAndRouting(payload: any) {
     if (payload.rpc_url) bridge.cfg.rpcUrl = payload.rpc_url;
     if (payload.site_url) bridge.cfg.siteUrl = payload.site_url;
     if (payload.home_url) bridge.cfg.homeUrl = payload.home_url;
+    syncRemoteBridges(payload);
+    const incomingOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
+    const incomingRoutingVer = typeof payload.routing_ver === "number" ? payload.routing_ver : 0;
+    if (typeof payload.data_epoch === "string") bridge.dataEpoch = payload.data_epoch;
+    const needOptsPull = incomingOptsVer > 0 && incomingOptsVer !== lastOptionsVer && !payload.options;
+    const needRoutingPull = incomingRoutingVer > 0 && incomingRoutingVer !== lastRoutingVer && !Array.isArray(payload.remote_hooks) && !Array.isArray(payload.remote_shortcodes);
+    if ((needOptsPull || needRoutingPull) && bridge.cfg.rpcUrl) {
+      const meta = bridge.callHost("get_routing_meta", {});
+      if (meta && typeof meta === "object") {
+        if (meta.options) {
+          bridge.seedOptions(meta.options);
+          if (typeof meta.options_ver === "number" && meta.options_ver > 0) lastOptionsVer = meta.options_ver;
+        }
+        if (Array.isArray(meta.theme_supports)) {
+          for (const feat of meta.theme_supports) {
+            if (typeof feat === "string" && feat) bridge.themeSupports.set(feat, true);
+          }
+        }
+        syncRemoteBridges(meta);
+        if (typeof meta.routing_ver === "number" && meta.routing_ver > 0) lastRoutingVer = meta.routing_ver;
+      }
+    }
+    if (payload.options) {
+      const incomingVer = incomingOptsVer > 0 ? incomingOptsVer : -1;
+      if (incomingVer <= 0 || incomingVer !== lastOptionsVer) {
+        bridge.seedOptions(payload.options);
+        if (incomingVer > 0) lastOptionsVer = incomingVer;
+      }
+    }
+    if (incomingRoutingVer > 0 && (Array.isArray(payload.remote_hooks) || Array.isArray(payload.remote_shortcodes))) {
+      lastRoutingVer = incomingRoutingVer;
+    }
+    if (Array.isArray(payload.theme_supports)) {
+      for (const feat of payload.theme_supports) {
+        if (typeof feat === "string" && feat) bridge.themeSupports.set(feat, true);
+      }
+    }
+  }
+
+  function resetPerRequest(payload: any) {
+    setActiveDirtyTracker(frontDirtyTracker);
+    ensureBooted(payload);
+    syncOptionsAndRouting(payload);
     if (payload.is_block_theme !== undefined) state.isBlockTheme = Boolean(payload.is_block_theme);
     const incomingReqId = typeof payload.req_id === "string" ? payload.req_id : "";
     const isSameRequest = incomingReqId !== "" && incomingReqId === lastReqId;
     if (!isSameRequest) {
       const reqUserId = Number(payload.user?.id ?? payload.user?.ID ?? 0) || 0;
       const incomingRoutingVer = typeof payload.routing_ver === "number" ? payload.routing_ver : 0;
-    if (typeof payload.data_epoch === "string") bridge.dataEpoch = payload.data_epoch;
       const eligible = canUseFrontPostInit(payload);
       const routingChanged = incomingRoutingVer > 0 && incomingRoutingVer !== frontPostInitRoutingVer;
 
@@ -815,7 +864,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           }
           frontActiveSnap = "boot";
         }
-        syncRemoteBridges(payload);
+        syncOptionsAndRouting(payload);
         bridge.reqId = incomingReqId;
         state.isAdmin = false;
         state.user = payload.user ?? null;
@@ -823,8 +872,14 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
         ctx.setGlobal("_POST", new PhpArray());
         ctx.setGlobal("_COOKIE", new PhpArray());
         ctx.setGlobal("_REQUEST", new PhpArray());
-        try { ctx.callFn("do_action", ["init"]); } catch {}
-        try { ctx.callFn("do_action", ["wp_loaded"]); } catch {}
+        const savedRemoteHookTags = bridge.remoteHookTags;
+        bridge.remoteHookTags = new Set<string>();
+        try {
+          try { ctx.callFn("do_action", ["init"]); } catch {}
+          try { ctx.callFn("do_action", ["wp_loaded"]); } catch {}
+        } finally {
+          bridge.remoteHookTags = savedRemoteHookTags;
+        }
         ctx.resetOutput();
         ctx.resetPurityFlags();
         bridge.pendingRedirect = null;
@@ -882,40 +937,6 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       bridge.printedStyles.clear();
       bridge.printedScripts.clear();
       bridge.adminMenus = [];
-    }
-    if (payload.rpc_url) bridge.cfg.rpcUrl = payload.rpc_url;
-    if (payload.site_url) bridge.cfg.siteUrl = payload.site_url;
-    if (payload.home_url) bridge.cfg.homeUrl = payload.home_url;
-    const incomingOptsVer = typeof payload.options_ver === "number" ? payload.options_ver : 0;
-    const incomingRoutingVer = typeof payload.routing_ver === "number" ? payload.routing_ver : 0;
-    if (typeof payload.data_epoch === "string") bridge.dataEpoch = payload.data_epoch;
-    const needOptsPull = incomingOptsVer > 0 && incomingOptsVer !== lastOptionsVer && !payload.options;
-    const needRoutingPull = incomingRoutingVer > 0 && incomingRoutingVer !== lastRoutingVer && !Array.isArray(payload.remote_hooks) && !Array.isArray(payload.remote_shortcodes);
-    if ((needOptsPull || needRoutingPull) && bridge.cfg.rpcUrl) {
-      const meta = bridge.callHost("get_routing_meta", {});
-      if (meta && typeof meta === "object") {
-        if (meta.options) {
-          bridge.seedOptions(meta.options);
-          if (typeof meta.options_ver === "number" && meta.options_ver > 0) lastOptionsVer = meta.options_ver;
-        }
-        syncRemoteBridges(meta);
-        if (typeof meta.routing_ver === "number" && meta.routing_ver > 0) lastRoutingVer = meta.routing_ver;
-      }
-    }
-    if (payload.options) {
-      const incomingVer = incomingOptsVer > 0 ? incomingOptsVer : -1;
-      if (incomingVer <= 0 || incomingVer !== lastOptionsVer) {
-        bridge.seedOptions(payload.options);
-        if (incomingVer > 0) lastOptionsVer = incomingVer;
-      }
-    }
-    if (incomingRoutingVer > 0 && (Array.isArray(payload.remote_hooks) || Array.isArray(payload.remote_shortcodes))) {
-      lastRoutingVer = incomingRoutingVer;
-    }
-    if (Array.isArray(payload.theme_supports)) {
-      for (const feat of payload.theme_supports) {
-        if (typeof feat === "string" && feat) bridge.themeSupports.set(feat, true);
-      }
     }
     if (payload.did_actions && typeof payload.did_actions === "object") {
       for (const [tag, cnt] of Object.entries(payload.did_actions)) {
@@ -1764,8 +1785,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           case "boot":
           case "warm": {
             ensureBooted(payload);
-            if (payload.op === "warm" && (Array.isArray(payload.remote_fns) || Array.isArray(payload.remote_hooks) || Array.isArray(payload.remote_classes) || Array.isArray(payload.remote_shortcodes))) {
-              syncRemoteBridges(payload);
+            if (payload.op === "warm") {
+              syncOptionsAndRouting(payload);
               if (typeof Slice !== "undefined" && typeof Slice.checkpoint === "function") {
                 if (bootCheckpoint !== null && typeof Slice.releaseCheckpoint === "function") {
                   try { Slice.releaseCheckpoint(bootCheckpoint); } catch {}
@@ -1848,6 +1869,11 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             }
             // Also execute callbacks dynamically registered during this request (e.g. during template_redirect/wp)
             const dynErrors: string[] = [];
+            const hasDynMin = typeof payload.dyn_min_priority === "number";
+            const hasDynMax = typeof payload.dyn_max_priority === "number";
+            const dynMinPrio = hasDynMin ? Number(payload.dyn_min_priority) : -Infinity;
+            const dynMaxPrio = hasDynMax ? Number(payload.dyn_max_priority) : Infinity;
+            const dynRunKey = hasDynMin || hasDynMax ? `__dyn_${hookTag}_${dynMinPrio}_${dynMaxPrio}` : `__dyn_${hookTag}`;
             if (
               (hookTag === "shutdown" ||
                 hookTag === "wp_enqueue_scripts" ||
@@ -1856,12 +1882,15 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
                 hookTag === "body_class" ||
                 hookTag === "the_content" ||
                 hookTag.startsWith("wp_ajax_")) &&
-              !reqFiredActions.has(`__dyn_${hookTag}`)
+              !reqFiredActions.has(dynRunKey)
             ) {
-              reqFiredActions.add(`__dyn_${hookTag}`);
+              reqFiredActions.add(dynRunKey);
               const bootIds = bootHeap?.callbackIds;
               const knownBootSigs = bootHookSigs.get(hookTag);
-              for (const dyn of (bridge.hooks.get(hookTag) ?? []).slice()) {
+              const dynList = (bridge.hooks.get(hookTag) ?? []).slice().sort((a, b) => (a.priority ?? 10) - (b.priority ?? 10));
+              for (const dyn of dynList) {
+                const dp = dyn.priority ?? 10;
+                if (dp < dynMinPrio || dp > dynMaxPrio) continue;
                 if (ranIds.has(dyn.id) || (bootIds && bootIds.has(dyn.id))) continue;
                 const dSig = callableSignature(dyn.cb);
                 if (dSig && knownBootSigs?.has(dSig)) continue;
