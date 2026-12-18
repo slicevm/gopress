@@ -85,41 +85,26 @@ GoPress ships with **`gopress-site`**, a one-command dev & parity harness that c
 | **`community`** | `OllieWP/ollie` FSE + `bbpress/bbPress` + `buddypress/BuddyPress-build` | `1,047` | `:8097` / `:8098` |
 | **`commerce`** | `elementor/hello-theme` + `elementor/elementor` + WooCommerce 11 + `woocommerce-gateway-stripe` | `6,216` | `:8099` / `:8100` |
 
-### Boot & Compare Side-by-Side
+### Boot, Compare & Tear Down (with `make`)
 
-```powershell
-# 1. List available site templates
-.\bin\gopress-site.exe list
+```bash
+# Boot GoPress only (zero Docker, SQLite) — pick commerce | community | realestate
+make example-up SITE=commerce
 
-# 2. Boot GoPress only (zero Docker required, uses SQLite under .cache/sites/<id>/)
-.\bin\gopress-site.exe up commerce
+# OR boot GoPress + Stock PHP 8.4 WordPress Oracle side-by-side (Docker)
+make example-oracle SITE=commerce     # :8099 vs :8100 (or SITE=community / SITE=realestate)
 
-# 3. OR boot GoPress + Stock PHP 8.4 WordPress Oracle side-by-side (requires Docker)
-docker compose -f env\docker-compose.yml up -d db valkey mailpit
-.\bin\gopress-site.exe up commerce --oracle     # GoPress :8099  vs  PHP 8.4 WP :8100
-# (or: .\bin\gopress-site.exe up community --oracle   ->  :8097  vs  :8098)
-# (or: .\bin\gopress-site.exe up realestate --oracle  ->  :8095  vs  :8096)
+# In a second terminal, run the automated side-by-side parity check
+make example-compare SITE=commerce
 
-# 4. In a second terminal, run the automated side-by-side HTTP / latency / CSS / parity check
-.\bin\gopress-site.exe compare commerce
+# Tear down ALL running example & Docker containers cleanly (press Ctrl+C on the server first)
+make example-down
+
+# (Optional) Tear down + wipe cached clones, SQLite DBs & .cas bundles
+make example-clean
 ```
 
-### Clean Teardown (Free Ports, Containers & Cache)
-
-```powershell
-# 1. Press Ctrl+C in the `gopress-site up` terminal to stop the GoPress server
-
-# 2. Stop & remove the Stock PHP 8.4 WordPress Oracle Docker container(s)
-.\bin\gopress-site.exe down commerce
-.\bin\gopress-site.exe down community
-.\bin\gopress-site.exe down realestate
-
-# 3. (Optional) Stop shared MariaDB / Valkey / Mailpit containers
-docker compose -f env\docker-compose.yml down
-
-# 4. (Optional) Remove cached GitHub clones, SQLite DBs & .cas bundles
-Remove-Item -Recurse -Force .\.cache\sites
-```
+*(Shortcuts: `make example-commerce`, `make example-community`, `make example-realestate`, `make example-list`, `make down`. Without `make`, run `go run ./cmd/gopress-site up|compare|down <id>`.)*
 
 ### Run the Automated E2E Migration Tests
 
