@@ -271,7 +271,10 @@ func (m *SandboxManager) handleHostRPC(w http.ResponseWriter, r *http.Request) {
 	isDBWrite := req.Op == "update_option" || req.Op == "add_option" || req.Op == "delete_option" ||
 		req.Op == "update_post_meta" || req.Op == "add_post_meta" || req.Op == "delete_post_meta" ||
 		req.Op == "wpdb_insert" || req.Op == "wpdb_replace" || req.Op == "wpdb_update" || req.Op == "wpdb_delete" ||
-		req.Op == "db_delta" || req.Op == "write_upload_file" || req.Op == "delete_upload_file"
+		req.Op == "db_delta" || req.Op == "write_upload_file" || req.Op == "delete_upload_file" ||
+		req.Op == "zip_extract" ||
+		(req.Op == "zip_create" && fmt.Sprint(req.Params["path"]) != "" && fmt.Sprint(req.Params["path"]) != "<nil>") ||
+		(req.Op == "gd_transform" && fmt.Sprint(req.Params["out_path"]) != "" && fmt.Sprint(req.Params["out_path"]) != "<nil>")
 	if !isDBWrite && req.Op == "wpdb_query" && fmt.Sprint(req.Params["mode"]) == "exec" {
 		up := strings.ToUpper(strings.TrimSpace(fmt.Sprint(req.Params["sql"])))
 		if !strings.HasPrefix(up, "SELECT ") && !strings.HasPrefix(up, "SHOW ") && !strings.HasPrefix(up, "DESCRIBE ") && !strings.HasPrefix(up, "DESC ") && !strings.HasPrefix(up, "EXPLAIN ") {
@@ -465,17 +468,60 @@ func (m *SandboxManager) applyRemoteFilters(ctx context.Context, tag string, val
 	routes := m.hooksByTag[tag]
 	m.mu.RUnlock()
 	cur := val
-	for _, hr := range routes {
+	for i := 0; i < len(routes); {
 		if ctx.Err() != nil {
 			break
 		}
+		hr := routes[i]
 		if hr.moduleSlug == excludeSlug || rc.IsSandboxActive(hr.moduleSlug) {
+			i++
 			continue
 		}
-		res, err := m.invokeHook(ctx, tag, hr.callbackID, false, cur, args)
-		if err == nil && res != nil {
-			cur = res
+		// Coalesce consecutive routes in the same sandbox into one invoke_hook_batch RPC
+		// while preserving exact WordPress priority ordering across sandboxes.
+		j := i + 1
+		for j < len(routes) && routes[j].moduleSlug == hr.moduleSlug {
+			j++
 		}
+		if j-i == 1 {
+			res, err := m.invokeHook(ctx, tag, hr.callbackID, false, cur, args)
+			if err == nil && res != nil {
+				cur = res
+			}
+		} else {
+			cbIDs := make([]string, 0, j-i)
+			for k := i; k < j; k++ {
+				cbIDs = append(cbIDs, routes[k].callbackID)
+			}
+			m.mu.RLock()
+			inst := m.hookByCB[hr.callbackID]
+			m.mu.RUnlock()
+			if inst != nil {
+				inst = m.resolveReplica(ctx, inst)
+				payload := m.basePayloadFor(inst, "invoke_hook_batch")
+				cleanup := m.attachRequestContext(ctx, payload)
+				payload["hook"] = tag
+				payload["callback_ids"] = cbIDs
+				payload["is_action"] = false
+				payload["value"] = cur
+				payload["args"] = args
+				var out struct {
+					OK     bool   `json:"ok"`
+					Value  any    `json:"value"`
+					Output string `json:"output"`
+					sandboxResponseMeta
+				}
+				if err := inst.call(ctx, payload, &out); err == nil {
+					markOptionsSynced(inst, payload)
+					if out.OK && out.Value != nil {
+						cur = out.Value
+					}
+				}
+				cleanup()
+				applySandboxResponseMeta(ctx, out.sandboxResponseMeta, out.Output)
+			}
+		}
+		i = j
 	}
 	return cur
 }
@@ -640,24 +686,45 @@ func (m *SandboxManager) doRemoteAction(ctx context.Context, tag string, args []
 	routes := m.hooksByTag[tag]
 	m.mu.RUnlock()
 	var buf strings.Builder
-	for _, hr := range routes {
+	for i := 0; i < len(routes); {
 		if ctx.Err() != nil {
 			break
 		}
+		hr := routes[i]
 		if hr.moduleSlug == excludeSlug || rc.IsSandboxActive(hr.moduleSlug) {
+			i++
 			continue
+		}
+		// Coalesce consecutive callbacks targeting the same sandbox into 1 invoke_hook_batch RPC
+		// (cuts wp_head / wp_footer / WooCommerce template hook roundtrips by 5x-10x with exact WP priority order).
+		j := i + 1
+		for j < len(routes) && routes[j].moduleSlug == hr.moduleSlug {
+			j++
 		}
 		m.mu.RLock()
 		inst := m.hookByCB[hr.callbackID]
 		m.mu.RUnlock()
 		if inst == nil {
+			i = j
 			continue
 		}
 		inst = m.resolveReplica(ctx, inst)
-		payload := m.basePayloadFor(inst, "invoke_hook")
+		op := "invoke_hook"
+		if j-i > 1 {
+			op = "invoke_hook_batch"
+		}
+		payload := m.basePayloadFor(inst, op)
 		cleanup := m.attachRequestContext(ctx, payload)
 		payload["hook"] = tag
-		payload["callback_id"] = hr.callbackID
+		if j-i > 1 {
+			cbIDs := make([]string, 0, j-i)
+			for k := i; k < j; k++ {
+				cbIDs = append(cbIDs, routes[k].callbackID)
+			}
+			payload["callback_ids"] = cbIDs
+		} else {
+			payload["callback_id"] = hr.callbackID
+		}
 		payload["is_action"] = true
 		payload["value"] = nil
 		payload["args"] = args
@@ -676,6 +743,7 @@ func (m *SandboxManager) doRemoteAction(ctx context.Context, tag string, args []
 		if out.OK && out.Output != "" {
 			buf.WriteString(out.Output)
 		}
+		i = j
 	}
 	return buf.String()
 }

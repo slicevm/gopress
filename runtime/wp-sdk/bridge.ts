@@ -49,6 +49,9 @@ const PURE_L0_HOST_OPS = new Set<string>([
   "get_nav_menu_items",
   "get_nav_menus",
   "get_comments",
+  "zip_inspect",
+  "zip_read_entry",
+  "gd_inspect",
 ]);
 
 function fnv1aHex(s: string): string {

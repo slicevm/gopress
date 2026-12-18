@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -64,7 +65,7 @@ func ResolveReplicaConfig(man *ModuleManifest) ReplicaConfig {
 	if maxR < minR {
 		maxR = minR
 	}
-	idleTTL := 2 * time.Minute
+	idleTTL := 45 * time.Second
 	if raw := strings.TrimSpace(os.Getenv("GOPRESS_SANDBOX_IDLE_TTL")); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d >= 10*time.Second {
 			idleTTL = d
@@ -84,6 +85,7 @@ type SandboxPool struct {
 
 	mu           sync.Mutex
 	waitCond     *sync.Cond
+	waiterCount  atomic.Int32
 	replicas     []*SliceInstance
 	affinity     map[string]*SliceInstance // req_id -> pinned replica for request lifetime
 	scalingCount int
@@ -221,7 +223,9 @@ func (p *SandboxPool) PickCtx(ctx context.Context, reqID string) *SliceInstance 
 						p.mu.Unlock()
 					})
 				}
+				p.waiterCount.Add(1)
 				p.waitCond.Wait()
+				p.waiterCount.Add(-1)
 				if p.closed || (ctx != nil && ctx.Err() != nil) || time.Now().After(waitDeadline) {
 					break
 				}
@@ -269,6 +273,10 @@ func (p *SandboxPool) ReleaseRequest(reqID string) {
 		}
 	}
 	p.mu.Unlock()
+}
+
+func (p *SandboxPool) hasWaiters() bool {
+	return p != nil && p.waiterCount.Load() > 0
 }
 
 func (p *SandboxPool) notifyIdleSlot() {
@@ -346,8 +354,12 @@ func (p *SandboxPool) reapOnce(now time.Time) {
 	kept = append(kept, p.replicas[:p.cfg.MinReplicas]...)
 	for _, rep := range p.replicas[p.cfg.MinReplicas:] {
 		lastNs := rep.lastUsedNs.Load()
-		idleDur := now.Sub(time.Unix(0, lastNs))
-		if lastNs > 0 && idleDur >= p.cfg.IdleTTL && rep.pendingLoad() == 0 && !p.isPinnedLocked(rep) {
+		idleSince := rep.bootedAt
+		if lastNs > 0 {
+			idleSince = time.Unix(0, lastNs)
+		}
+		idleDur := now.Sub(idleSince)
+		if !idleSince.IsZero() && idleDur >= p.cfg.IdleTTL && rep.pendingLoad() == 0 && !p.isPinnedLocked(rep) {
 			toClose = append(toClose, rep)
 		} else {
 			kept = append(kept, rep)

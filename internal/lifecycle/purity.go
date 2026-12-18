@@ -403,6 +403,7 @@ func ClassifyHostOp(op string, params map[string]any) (ImpureReason, bool) {
 		"get_pre_rendered_content", "get_post_type_object", "get_taxonomies",
 		"get_rewrite_rules", "do_blocks", "load_textdomain",
 		"read_upload_file", "read_module_file", "render_theme_part", "locate_block_template",
+		"zip_inspect", "zip_read_entry", "gd_inspect",
 		"enqueue_style", "enqueue_script", "register_style", "register_script",
 		"add_inline_style", "add_inline_script", "localize_script",
 		"wp_enqueue_style", "wp_enqueue_script", "wp_register_style", "wp_register_script",
@@ -453,8 +454,18 @@ func ClassifyHostOp(op string, params map[string]any) (ImpureReason, bool) {
 		return ImpureNonceCreated, true
 
 	// Filesystem / upload writes
-	case "write_upload_file", "delete_upload_file":
+	case "write_upload_file", "delete_upload_file", "zip_extract":
 		return ImpureFSWrite, false
+	case "zip_create":
+		if path, _ := params["path"].(string); path != "" {
+			return ImpureFSWrite, false
+		}
+		return ImpureNone, false
+	case "gd_transform":
+		if outPath, _ := params["out_path"].(string); outPath != "" {
+			return ImpureFSWrite, false
+		}
+		return ImpureNone, false
 
 	// Redirect / header / dynamic rewrite side effects
 	case "wp_redirect", "set_header", "set_status",

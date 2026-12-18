@@ -14,6 +14,7 @@ import { installRewriteAPI } from "./rewrite.ts";
 import { installSettingsAndMetaAPI } from "./settings_meta.ts";
 import { installTemplatesAndAssetsAPI } from "./templates_assets.ts";
 import { installUsersAndMediaAPI } from "./users_media.ts";
+import { installZipAndGDExtensions } from "../php-rt/ext_zip_gd.ts";
 import { RequestState, WP_Error, WP_Post, WP_Post_Type, WP_Taxonomy, escapeSqlString, formatWpdbPrepare, unwrapPrepared } from "./types.ts";
 
 export { WP_Error, WP_Post, wrapPost, type RequestState } from "./types.ts";
@@ -664,12 +665,27 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     // Live PHP class instance (e.g. WC_Order, WP_Post, stdClass): serialize with PHP class metadata
     return { __gp_phpser: phpSerialize(d) };
   };
+  const toPhpValue = (v: any): any => {
+    if (v === null || v === undefined || typeof v !== "object") return v;
+    if (v instanceof PhpArray) return v;
+    if (Array.isArray(v)) {
+      const a = new PhpArray();
+      for (let i = 0; i < v.length; i++) a.set(i, toPhpValue(v[i]));
+      return a;
+    }
+    const a = new PhpArray();
+    for (const [k, val] of Object.entries(v)) a.set(k, toPhpValue(val));
+    return a;
+  };
   const decodeCacheVal = (v: any): any => {
     if (v && typeof v === "object" && typeof v.__gp_phpser === "string") {
       return ctx.callFn("unserialize", [v.__gp_phpser]);
     }
+    if (typeof v === "string") {
+      return ctx.callFn("maybe_unserialize", [v]);
+    }
     if (v && typeof v === "object") {
-      return jsToPhp(v);
+      return toPhpValue(v);
     }
     return v;
   };
@@ -1874,6 +1890,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   installUsersAndMediaAPI(ctx, bridge, state);
   installSettingsAndMetaAPI(ctx, bridge, state);
   installBlocksAPI(ctx, bridge, state);
+  installZipAndGDExtensions(ctx, bridge);
 }
 
 function parseShortcodeAtts(text: string): PhpArray {

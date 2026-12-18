@@ -249,12 +249,15 @@ func (pc *PageCache) Middleware(next http.Handler) http.Handler {
 
 		pc.misses.Add(1)
 		// Only cache clean 200 responses that didn't emit Set-Cookie, explicit no-store,
-		// impure markers, or mutate site state mid-render (verBefore == verAfter).
+		// side-effecting/stateful impure markers, or mutate site state mid-render (verBefore == verAfter).
+		// Note: `IMPURE:non_deterministic` (e.g. a form hash or copyright year on a pure anonymous public page)
+		// is excluded from forever-cached MemoCache but safe for a short-TTL public HTTP edge PageCache.
 		verAfter := pc.currentVersion()
 		memoHdr := rec.Header().Get("X-GoPress-Memo")
+		impureBlocked := strings.HasPrefix(memoHdr, "IMPURE:") && memoHdr != "IMPURE:non_deterministic"
 		if rec.status == http.StatusOK &&
 			verBefore == verAfter &&
-			!strings.HasPrefix(memoHdr, "IMPURE:") &&
+			!impureBlocked &&
 			rec.Header().Get("Set-Cookie") == "" &&
 			!strings.Contains(strings.ToLower(rec.Header().Get("Cache-Control")), "no-store") &&
 			rec.buf.Len() > 0 && rec.buf.Len() <= 2<<20 {

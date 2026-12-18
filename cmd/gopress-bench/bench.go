@@ -185,14 +185,26 @@ func runHTTPBench(ctx context.Context, baseURL string, n, concurrency int, uncac
 		return fmt.Sprintf("%s%snocache=1&bench_seq=%d_%d", baseURL, sep, time.Now().UnixNano(), seq)
 	}
 
-	// 1 warm-up call (populates L1 cache for cached suite & warms TCP pool; recorded as warmup_ms)
+	// Warm-up pass (populates L1 cache for cached suite & settles one-time plugin init transients; recorded as warmup_ms)
 	w0 := time.Now()
 	var warmupMs float64
-	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildURL(0), nil); err == nil {
-		if resp, err := client.Do(req); err == nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildURL(0), nil)
+		if err != nil {
+			break
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			break
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		cacheHdr := resp.Header.Get("X-GoPress-Cache")
+		resp.Body.Close()
+		if attempt == 0 {
 			warmupMs = round2(float64(time.Since(w0).Microseconds()) / 1000.0)
+		}
+		if cacheHdr == "HIT" || cacheHdr == "BYPASS" || cacheHdr == "" {
+			break
 		}
 	}
 

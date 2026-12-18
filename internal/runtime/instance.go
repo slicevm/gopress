@@ -120,18 +120,9 @@ func (inst *SliceInstance) acquireSlot(ctx context.Context, reqID string) func()
 	if inst.slotCond == nil {
 		return func() {}
 	}
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			inst.slotMu.Lock()
-			inst.slotCond.Broadcast()
-			inst.slotMu.Unlock()
-		case <-done:
-		}
-	}()
-
+	// Zero-allocation uncontended fast path (avoids spawning a watcher goroutine + channel on 99% of RPCs)
 	inst.slotMu.Lock()
+	var stopWatch func() bool
 	waited := false
 	for inst.slotDepth > 0 && (reqID == "" || inst.slotOwner != reqID) {
 		if ctx.Err() != nil {
@@ -139,12 +130,21 @@ func (inst *SliceInstance) acquireSlot(ctx context.Context, reqID string) func()
 				inst.waiters.Add(-1)
 			}
 			inst.slotMu.Unlock()
-			close(done)
+			if stopWatch != nil {
+				stopWatch()
+			}
 			return nil
 		}
 		if !waited {
 			inst.waiters.Add(1)
 			waited = true
+			if ctx.Done() != nil {
+				stopWatch = context.AfterFunc(ctx, func() {
+					inst.slotMu.Lock()
+					inst.slotCond.Broadcast()
+					inst.slotMu.Unlock()
+				})
+			}
 		}
 		inst.slotCond.Wait()
 	}
@@ -157,21 +157,27 @@ func (inst *SliceInstance) acquireSlot(ctx context.Context, reqID string) func()
 	inst.slotDepth++
 	inst.lastUsedNs.Store(time.Now().UnixNano())
 	inst.slotMu.Unlock()
-	close(done)
+	if stopWatch != nil {
+		stopWatch()
+	}
 
 	return func() {
 		inst.slotMu.Lock()
 		inst.slotDepth--
+		notifyPool := false
 		if inst.slotDepth <= 0 {
 			inst.slotDepth = 0
 			inst.slotOwner = ""
 			inst.slotCond.Broadcast()
-			if inst.pool != nil {
-				go inst.pool.notifyIdleSlot()
+			if inst.pool != nil && inst.pool.hasWaiters() {
+				notifyPool = true
 			}
 		}
 		inst.lastUsedNs.Store(time.Now().UnixNano())
 		inst.slotMu.Unlock()
+		if notifyPool {
+			inst.pool.notifyIdleSlot()
+		}
 	}
 }
 

@@ -8,6 +8,7 @@ import { PhpArray, PhpGenerator, Ref, SlotRef, VarRef, deref, dirtyTrackerBox, i
 import { arrGetStr, arrIssetStr, arrSetStr, arrSetStrFresh, phpAdd, phpArrayIsset, phpArrayUnset, phpBool, phpCastObject, phpConcat, phpCount, phpEmpty, phpEq, phpFloat, phpGet, phpInt, phpIsArray, phpIsBool, phpIsInt, phpIsNull, phpIsObject, phpIsString, phpIsset, phpKeyExists, phpNum, phpPropEnsureArr, phpPropGet, phpPropIsset, phpPropSet, phpPropUnset, phpSet, phpSet2, phpSet3, phpSetPath, phpSetPropOwn, phpSetPropScalar, phpStr, phpStrictEq, phpVal } from "./coercion.ts";
 import { buildPhpStdlib, formatPhpDate, phpUnserialize } from "./stdlib.ts";
 import { installReflectionClasses } from "./reflection.ts";
+import { installIntlExtension } from "./intl.ts";
 import { jsProfOn, profCount } from "./prof.ts";
 
 // SliceVM's SES Lockdown verifies after every request that no JS built-in intrinsic constructor
@@ -529,7 +530,8 @@ export class PhpContext {
       phpIniValues.set(k, phpStr(value));
       return prev;
     });
-    this.defineFn("extension_loaded", (ext: string) => ["json", "pcre", "mbstring", "ctype", "filter", "hash", "spl", "date"].includes(phpStr(ext).toLowerCase()));
+    this.defineFn("extension_loaded", (ext: string) => ["json", "pcre", "mbstring", "ctype", "filter", "hash", "spl", "date", "gd", "zip", "intl"].includes(phpStr(ext).toLowerCase()));
+    this.defineFn("get_loaded_extensions", () => PhpArray.from(["Core", "standard", "json", "pcre", "mbstring", "ctype", "filter", "hash", "SPL", "date", "gd", "zip", "intl"]));
     this.defineFn("error_log", (msg: any) => {
       if (typeof console !== "undefined" && typeof console.error === "function") {
         console.error("[php]", phpStr(msg));
@@ -875,6 +877,8 @@ export class PhpContext {
 
     // Install PHP Reflection API (ReflectionClass, ReflectionMethod, ReflectionParameter, etc.)
     installReflectionClasses(this);
+    // Install zero-IPC PHP intl extension (NumberFormatter, IntlDateFormatter, Collator, Normalizer, Locale, IDNA)
+    installIntlExtension(this);
     this.defineFn("method_exists", (obj: any, method: string) => {
       obj = deref(obj);
       if (obj === null || obj === undefined) return false;
@@ -1647,6 +1651,17 @@ export class PhpContext {
       if (typeof cb.__invoke === "function") return cb.__invoke(...args);
     }
     return null;
+  }
+
+  readVirtualFile(rawPath: string): string | null {
+    const v = this.vfsFiles.get(this.normalizeVfsPath(rawPath));
+    return v === undefined ? null : v;
+  }
+
+  writeVirtualFile(rawPath: string, data: string): void {
+    const norm = this.normalizeVfsPath(rawPath);
+    this.vfsFiles.set(norm, data);
+    this.indexVfsDir(norm);
   }
 
   private indexVfsDir(normPath: string): void {

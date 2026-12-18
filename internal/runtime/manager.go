@@ -302,6 +302,9 @@ func StartSandboxManager(ctx context.Context, eng *lifecycle.Engine, bundleDir, 
 					manifest.Kind, manifest.Slug, inst.bootMs, reps, maxReps, manifest.CASBytes/1024,
 					len(inst.bootManifest.ExportedFunctions), inst.bootManifest.Shortcodes,
 					manifest.OCap.FuelLimit/1_000_000, manifest.OCap.MemoryMB)
+				for _, be := range inst.bootManifest.BootErrors {
+					log.Printf("[gopress:sandbox] BOOT ERROR %s:%s -> %s", manifest.Kind, manifest.Slug, be)
+				}
 				startMu.Unlock()
 			}()
 		}
@@ -484,6 +487,10 @@ func (m *SandboxManager) spawnAndBoot(ctx context.Context, man *ModuleManifest) 
 			inst.bootManifest = out.Manifest
 			inst.bootMs = time.Since(t0).Milliseconds()
 			inst.warmReady = true
+			if workers == 1 {
+				// Single-worker sandboxes already consumed inline_mods during boot; release Go heap immediately.
+				inst.bootInlineMods = nil
+			}
 			inst.mu.Unlock()
 			return inst, nil
 		}

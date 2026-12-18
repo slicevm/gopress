@@ -53,6 +53,7 @@ type BootManifest struct {
 	ModuleKind        string   `json:"module_kind,omitempty"`
 	ExportedFunctions []string `json:"exported_functions,omitempty"`
 	ExportedClasses   []string `json:"exported_classes,omitempty"`
+	BootErrors        []string `json:"boot_errors,omitempty"`
 }
 
 // SliceBridge manages a capability-sandboxed SliceVM MicroVM process serving a packed .cas bundle,

@@ -135,6 +135,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
   let frontActiveSnap: string = "boot";
   const isFrontPostInitActive = () => frontActiveSnap.startsWith("post_init:");
   let bootRestHooks: Array<{ tag: string; rec: any }> = [];
+  let bootErrors: string[] = [];
   let cachedBootHooks: Array<{ id: string; tag: string; priority: number; accepted_args: number; source: string }> | null = null;
   let heapDirty = false;
 
@@ -498,6 +499,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       module_kind: bundle.moduleKind || "site",
       exported_functions: Array.from(localDefinedFns),
       exported_classes: Array.from(localDefinedClasses),
+      boot_errors: bootErrors,
     };
   }
 
@@ -536,7 +538,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           ctx.requireFile(p.entry, true, true);
         } catch (e) {
           if (!(e instanceof PhpExitSignal)) {
-            // Non-fatal plugin boot isolation
+            bootErrors.push(`plugin:${p.slug}: ${String((e as any)?.stack || e)}`);
           }
         }
       }

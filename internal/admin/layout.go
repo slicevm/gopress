@@ -441,7 +441,8 @@ func renderPluginAssetsHead(res *lifecycle.AdminPageResult, restNonce string) st
 func renderPluginAssetsHeadTracked(res *lifecycle.AdminPageResult, restNonce string) (string, map[string]bool) {
 	var b strings.Builder
 	// Expose standard WordPress admin JS globals (ajaxurl, wpApiSettings, wp.i18n) for interactive plugin UIs
-	fmt.Fprintf(&b, `<script>window.ajaxurl="/wp-admin/admin-ajax.php";window.wpApiSettings={root:"/wp-json/",nonce:%q,versionString:"wp/v2/"};window.wp=window.wp||{};window.wp.i18n=window.wp.i18n||{__:function(t){return t;},_x:function(t){return t;},_n:function(s,p,n){return n===1?s:p;},_nx:function(s,p,n){return n===1?s:p;},sprintf:function(f){var a=Array.prototype.slice.call(arguments,1),i=0;return String(f).replace(/%%[sd]/g,function(){return i<a.length?a[i++]:"";});},setLocaleData:function(){}};</script>`+"\n", restNonce)
+	// and ensure window "load" listeners always run after jQuery.ready completes even on sub-millisecond localhost loads.
+	fmt.Fprintf(&b, `<script>window.ajaxurl="/wp-admin/admin-ajax.php";window.wpApiSettings={root:"/wp-json/",nonce:%q,versionString:"wp/v2/"};window.wp=window.wp||{};window.wp.i18n=window.wp.i18n||{__:function(t){return t;},_x:function(t){return t;},_n:function(s,p,n){return n===1?s:p;},_nx:function(s,p,n){return n===1?s:p;},sprintf:function(f){var a=Array.prototype.slice.call(arguments,1),i=0;return String(f).replace(/%%[sd]/g,function(){return i<a.length?a[i++]:"";});},setLocaleData:function(){}};(function(){var orig=window.addEventListener;window.addEventListener=function(t,fn,o){if(t==="load"&&typeof fn==="function"){return orig.call(this,t,function(ev){if(window.jQuery){var s=this;window.jQuery(function(){fn.call(s,ev);});return;}return fn.call(this,ev);},o);}return orig.apply(this,arguments);};})();</script>`+"\n", restNonce)
 	if res == nil {
 		emitCoreStyleDeps(&b, nil, nil)
 		return b.String(), nil

@@ -361,6 +361,15 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
     const formatted = idx === 0 ? String(Math.round(val)) : val.toFixed(dec);
     return `${formatted} ${units[idx]}`;
   });
+  ctx.defineFn("wp_convert_hr_to_bytes", (value: any) => {
+    const s = phpStr(value).trim().toLowerCase();
+    let bytes = parseInt(s, 10);
+    if (!Number.isFinite(bytes)) bytes = 0;
+    if (s.includes("g")) bytes *= 1073741824;
+    else if (s.includes("m")) bytes *= 1048576;
+    else if (s.includes("k")) bytes *= 1024;
+    return Math.min(bytes, Number.MAX_SAFE_INTEGER);
+  });
   ctx.defineFn("current_time", (type: string, gmt = 0) => {
     const t = phpStr(type);
     if (t === "timestamp" || t === "U") return Math.floor(Date.now() / 1000);

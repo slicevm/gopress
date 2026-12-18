@@ -22,26 +22,26 @@ Keep the WordPress ecosystem you already rely on — FSE block themes, Gutenberg
 ## Live Benchmarks & Safety Scorecard
 
 <!-- GOPRESS-BENCH:START -->
-> **Measured Live Benchmarks** (auto-updated `2026-12-17` via `gopress-bench --update-docs` with **7 active plugins including WooCommerce 11.3.1** on shared MariaDB 11.4 — see full [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)). Built-in L1 RAM + Valkey edge cache vs stock PHP 8.4 WordPress, plus pure uncached dynamic execution below:
+> **Measured Live Benchmarks** (auto-updated `2026-12-18` via `gopress-bench --update-docs` with **7 active plugins including WooCommerce 11.3.1** on shared MariaDB 11.4 — see full [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)). Built-in L1 RAM + Valkey edge cache vs stock PHP 8.4 WordPress, plus pure uncached dynamic execution below:
 
 | Route (`c=8, n=100` Built-In Edge Cache) | GoPress (`:8080`) | PHP 8.4 WordPress (`:8081`) | Speedup |
 | :--- | :---: | :---: | :---: |
-| **`/`** (Homepage (Full Stack)) | **8149 RPS** (`p50 0.56 ms`) | 5.0 RPS (`p50 607 ms`) | **1630× faster** |
-| **`/about/`** (About Page (ACF + TSF SEO)) | **10042 RPS** (`p50 0.53 ms`) | 4.6 RPS (`p50 540 ms`) | **2178× faster** |
-| **`/contact/`** (Contact Page (CF7 Shortcode)) | **5957 RPS** (`p50 0.54 ms`) | 5.5 RPS (`p50 370 ms`) | **1093× faster** |
-| **`/shop/`** (WooCommerce Shop Catalog) | **9562 RPS** (`p50 0.55 ms`) | 5.0 RPS (`p50 554 ms`) | **1912× faster** |
-| **`/wp-json/wp/v2/posts`** (WP Core REST API (/posts)) | **9285 RPS** (`p50 0.57 ms`) | 6.5 RPS (`p50 441 ms`) | **1424× faster** |
-| **`/wp-json/wc/store/v1/products`** (WooCommerce Store API (/products)) | **9527 RPS** (`p50 0.53 ms`) | 10.6 RPS (`p50 261 ms`) | **897× faster** |
+| **`/`** (Homepage (Full Stack)) | **9043 RPS** (`p50 0.54 ms`) | 6.7 RPS (`p50 329 ms`) | **1354× faster** |
+| **`/about/`** (About Page (ACF + TSF SEO)) | **10627 RPS** (`p50 0.53 ms`) | 5.2 RPS (`p50 557 ms`) | **2048× faster** |
+| **`/contact/`** (Contact Page (CF7 Shortcode)) | **8527 RPS** (`p50 0.58 ms`) | 5.3 RPS (`p50 480 ms`) | **1603× faster** |
+| **`/shop/`** (WooCommerce Shop Catalog) | **9414 RPS** (`p50 0.53 ms`) | 6.5 RPS (`p50 479 ms`) | **1460× faster** |
+| **`/wp-json/wp/v2/posts`** (WP Core REST API (/posts)) | **9916 RPS** (`p50 0.60 ms`) | 5.4 RPS (`p50 515 ms`) | **1843× faster** |
+| **`/wp-json/wc/store/v1/products`** (WooCommerce Store API (/products)) | **5934 RPS** (`p50 0.59 ms`) | 11.4 RPS (`p50 286 ms`) | **521× faster** |
 
 | Pure Uncached Dynamic Route (`nocache=1`) | GoPress P50 | PHP 8.4 WordPress P50 | Dynamic Latency |
 | :--- | :---: | :---: | :---: |
-| **`/`** (Homepage (Uncached SSR)) | **213.5 ms** | 2018.5 ms | **9.46× faster** |
-| **`/shop/`** (WooCommerce Shop (Uncached SSR)) | **478.4 ms** | 2285.0 ms | **4.78× faster** |
-| **`/wp-json/wc/store/v1/cart`** (WC Store API Cart (Uncached)) | **67.9 ms** | 390.0 ms | **5.74× faster** |
+| **`/`** (Homepage (Uncached SSR)) | **157.2 ms** | 648.4 ms | **4.12× faster** |
+| **`/shop/`** (WooCommerce Shop (Uncached SSR)) | **199.5 ms** | 647.2 ms | **3.24× faster** |
+| **`/wp-json/wc/store/v1/cart`** (WC Store API Cart (Uncached)) | **85.8 ms** | 345.8 ms | **4.03× faster** |
 
-- **Memory & Bundle Footprint:** Go Core **`84.4 MB RSS`**, SliceVM Warm Pool (`11` isolated sandboxes) **`1877.8 MB RSS`** (**`1962.2 MB`** total stack, **`3.21 MB`** shared `gopress-runtime.cas` bundle deduplicated across all sandboxes + SHA-256 on-demand lazy cold modules).
+- **Memory & Bundle Footprint:** Go Core **`76.2 MB RSS`**, SliceVM Warm Pool (`10` isolated sandboxes) **`1691.8 MB RSS`** (**`1768.0 MB`** total stack, **`3.6 MB`** `.cas` bundles with SHA-256 on-demand lazy cold modules).
 - **Security & Safety Audit:** **9 / 9 PASS** — Per-plugin OCap MicroVMs, Zero POP-Chain `unserialize`, Parameterized SQL, SSRF Guard, Egress DLP, and XML-RPC disabled.
-- **Real-World PHP Transpilation:** **4665 / 4667 clean PHP files (99.96%)** including unmodified **WooCommerce 11.3.1** (3,660 files), **ACF**, **Contact Form 7**, **Redirection**, **The SEO Framework**, and **Akismet**.
+- **Real-World PHP Transpilation:** **4667 / 4667 clean PHP files (100.00%)** including unmodified **WooCommerce 11.3.1** (3,660 files), **ACF**, **Contact Form 7**, **Redirection**, **The SEO Framework**, and **Akismet**.
 <!-- GOPRESS-BENCH:END -->
 
 > Re-run the benchmark & safety audit anytime with `.\bin\gopress-bench.exe --update-docs`.

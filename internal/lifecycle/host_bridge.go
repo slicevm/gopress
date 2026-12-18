@@ -1289,6 +1289,19 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		_ = os.Remove(dst)
 		return wrapResp(true, nil)
 
+	case "zip_inspect":
+		return e.handleZipInspect(p)
+	case "zip_read_entry":
+		return e.handleZipReadEntry(p)
+	case "zip_create":
+		return e.handleZipCreate(p)
+	case "zip_extract":
+		return e.handleZipExtract(p)
+	case "gd_inspect":
+		return e.handleGDInspect(p)
+	case "gd_transform":
+		return e.handleGDTransform(p)
+
 	case "locate_block_template":
 		var candidates []string
 		if rawList, ok := p["templates"].([]any); ok {
