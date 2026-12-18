@@ -117,7 +117,7 @@ export function AppearanceView({
                     src={th.screenshot}
                     alt={`${th.name} screenshot`}
                     onError={() => setMissingShots((prev) => ({ ...prev, [th.slug]: true }))}
-                    style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                    style={{ width: '100%', height: '100%', objectFit: 'contain', objectPosition: 'center', background: 'var(--gp-surface-subtle)', display: 'block' }}
                   />
                 ) : (
                   <Palette size={34} />

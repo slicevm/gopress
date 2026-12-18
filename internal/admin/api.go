@@ -1058,10 +1058,23 @@ func buildWordPressAdminNav(
 			continue
 		}
 
-		// Skip duplicate child slug under the same parent
+		// Skip non-clickable placeholder/section-header submenus that register no callback and aren't
+		// direct WP core files, external URLs, or query-routed SPA subpages (e.g. `elementor-templates` divider)
+		isRoutableSubmenu := it.HasCallback ||
+			strings.HasPrefix(it.Slug, "edit.php") ||
+			strings.HasPrefix(it.Slug, "post-new.php") ||
+			strings.HasPrefix(it.Slug, "http://") ||
+			strings.HasPrefix(it.Slug, "https://") ||
+			strings.Contains(it.Slug, "&path=")
+		if !isRoutableSubmenu {
+			continue
+		}
+
+		// Skip duplicate child slug or duplicate destination URL under the same parent
+		childURL := menuURLFor(it)
 		dup := false
 		for _, c := range parent.Children {
-			if c.Slug == it.Slug {
+			if c.Slug == it.Slug || (childURL != "" && c.URL == childURL) {
 				dup = true
 				break
 			}
@@ -1082,9 +1095,9 @@ func buildWordPressAdminNav(
 			ModuleSlug: it.ModuleSlug,
 			ModuleName: it.ModuleName,
 			ParentFile: it.ParentSlug,
-			URL:        menuURLFor(it),
+			URL:        childURL,
 			BadgeCount: badgeByKey[it.ParentSlug+"\x00"+it.Slug],
-			HasPage:    it.HasCallback || strings.HasPrefix(it.Slug, "edit.php"),
+			HasPage:    true,
 		})
 	}
 

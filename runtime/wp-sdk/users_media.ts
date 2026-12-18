@@ -97,6 +97,17 @@ export function installUsersAndMediaAPI(ctx: PhpContext, bridge: HostBridge, sta
   ctx.defineFn("add_role", (role: string, displayName: string, caps?: any) => wpRolesInst.add_role(role, displayName, caps));
   ctx.defineFn("remove_role", (role: string) => wpRolesInst.remove_role(role));
   ctx.defineFn("get_role", (role: string) => wpRolesInst.get_role(role));
+  ctx.defineFn("get_editable_roles", () => {
+    const rolesObj = ctx.callFn("wp_roles", []);
+    const allRoles = rolesObj && rolesObj.roles instanceof PhpArray ? rolesObj.roles : wpRolesInst.roles;
+    return ctx.callFn("apply_filters", ["editable_roles", allRoles]);
+  });
+  ctx.defineFn("translate_user_role", (name: any) => {
+    // Strip WP core role context suffix ("Editor|User role" -> "Editor")
+    const s = phpStr(name);
+    const bar = s.indexOf("|");
+    return bar >= 0 ? s.slice(0, bar) : s;
+  });
 
   const hydrateUserRoleCaps = (u: WP_User): WP_User => {
     for (const rName of u.roles.values()) {

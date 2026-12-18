@@ -67,6 +67,7 @@ export function PluginScreenView({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [iframeHeight, setIframeHeight] = useState(680);
   const [liveUrl, setLiveUrl] = useState('');
+  const [loading, setLoading] = useState(true);
 
   // Locate owning group & exact menu item
   const { group, item } = useMemo(() => {
@@ -96,7 +97,8 @@ export function PluginScreenView({
   useEffect(() => {
     setLiveUrl(fullTabUrl);
     setIframeHeight(680);
-  }, [fullTabUrl]);
+    setLoading(true);
+  }, [fullTabUrl, reloadNonce]);
 
   useEffect(() => {
     function onMsg(ev: MessageEvent) {
@@ -194,6 +196,7 @@ export function PluginScreenView({
 
       <div
         style={{
+          position: 'relative',
           border: '1px solid var(--gp-border)',
           borderRadius: 12,
           overflow: 'hidden',
@@ -201,10 +204,32 @@ export function PluginScreenView({
           boxShadow: '0 1px 3px rgba(0,0,0,0.06)',
         }}
       >
+        {loading && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              zIndex: 2,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 10,
+              background: 'var(--gp-surface)',
+              color: 'var(--gp-text-muted)',
+              fontSize: 13,
+              fontWeight: 500,
+              pointerEvents: 'none',
+            }}
+          >
+            <RefreshCw size={14} style={{ animation: 'spin 1s linear infinite' }} />
+            Loading {title}…
+          </div>
+        )}
         <iframe
           key={iframeSrc}
           src={iframeSrc}
           title={title}
+          onLoad={() => setLoading(false)}
           style={{
             width: '100%',
             height: iframeHeight,

@@ -2669,8 +2669,12 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
               // Discard stray output from boot/init hooks before rendering the admin screen
               aCtx.resetOutput();
               aCtx.callFn("do_action", ["admin_enqueue_scripts", hookSuffix]);
-              aCtx.callFn("do_action", ["admin_head"]);
+              aCtx.callFn("do_action", [`admin_print_styles-${hookSuffix}`]);
+              aCtx.callFn("do_action", ["admin_print_styles"]);
+              aCtx.callFn("do_action", [`admin_print_scripts-${hookSuffix}`]);
+              aCtx.callFn("do_action", ["admin_print_scripts"]);
               aCtx.callFn("do_action", [`admin_head-${hookSuffix}`]);
+              aCtx.callFn("do_action", ["admin_head"]);
               headHtml = aCtx.flushRootOutput();
 
               aCtx.callFn("do_action", ["admin_notices"]);
@@ -2686,6 +2690,8 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
               bodyHtml = aCtx.flushRootOutput();
 
               aCtx.callFn("do_action", ["admin_footer", ""]);
+              aCtx.callFn("do_action", [`admin_footer-${hookSuffix}`]);
+              aCtx.callFn("do_action", [`admin_print_footer_scripts-${hookSuffix}`]);
               aCtx.callFn("do_action", ["admin_print_footer_scripts"]);
               footerHtml = aCtx.flushRootOutput();
             } catch (e) {

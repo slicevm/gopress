@@ -29,6 +29,8 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   ctx.constants.set("WP_CONTENT_URL", `${bridge.cfg.siteUrl}/wp-content`);
   ctx.constants.set("WP_PLUGIN_URL", `${bridge.cfg.siteUrl}/wp-content/plugins`);
   ctx.constants.set("WP_DEBUG", true);
+  ctx.constants.set("WP_MEMORY_LIMIT", "256M");
+  ctx.constants.set("WP_MAX_MEMORY_LIMIT", "512M");
   ctx.constants.set("MINUTE_IN_SECONDS", 60);
   ctx.constants.set("HOUR_IN_SECONDS", 3600);
   ctx.constants.set("DAY_IN_SECONDS", 86400);

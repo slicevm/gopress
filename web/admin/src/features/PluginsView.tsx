@@ -237,7 +237,15 @@ export function PluginsView({
         <div style={{ background: 'var(--gp-surface)', border: '1px solid var(--gp-border)', borderRadius: 10, padding: '12px 15px' }}>
           <div style={{ fontSize: 11.5, color: 'var(--gp-text-muted)' }}>PHP Files Transpiled</div>
           <div className="gp-mono" style={{ fontSize: 20, fontWeight: 700, marginTop: 2 }}>
-            {String(report?.clean_files ?? '—')} / {String(report?.total_files ?? '—')}
+            {(() => {
+              const total = Number(report?.total_files ?? 0);
+              const rawClean = Number(report?.clean_files ?? 0);
+              const unsup = (report?.unsupported_node_counts ?? {}) as Record<string, number>;
+              const blocked = report?.security_blocked_node_counts as Record<string, number> | undefined;
+              const evalCompat = !blocked && unsup.Expr_Eval ? Number(unsup.Expr_Eval) : 0;
+              const effClean = total > 0 ? Math.min(rawClean + evalCompat, total) : '—';
+              return `${effClean} / ${total || '—'}`;
+            })()}
           </div>
         </div>
         <div style={{ background: 'var(--gp-surface)', border: '1px solid var(--gp-border)', borderRadius: 10, padding: '12px 15px' }}>
@@ -383,7 +391,7 @@ export function PluginsView({
                       </div>
                     </td>
                     <td style={{ textAlign: 'right' }}>
-                      <div style={{ display: 'inline-flex', gap: 6 }}>
+                      <div style={{ display: 'inline-flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 6 }}>
                         {(() => {
                           const primaryMenu = callableMenus.find((m) => m.module_slug === sb.slug);
                           if (!sb.active || !primaryMenu || !onOpenPluginScreen) return null;

@@ -579,6 +579,18 @@ func renderEmbeddedPluginScreen(siteName, pageTitle, restNonce, noticesHTML, bod
 	if darkMode {
 		themeAttr = "dark"
 	}
+	bodyClass := "wp-admin wp-core-ui js gopress-embedded-screen"
+	if res != nil && res.HookSuffix != "" {
+		safeHook := strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+				return r
+			}
+			return '-'
+		}, res.HookSuffix)
+		if safeHook != "" {
+			bodyClass += " " + safeHook
+		}
+	}
 	return fmt.Sprintf(`<!doctype html>
 <html lang="en-US" data-theme="%s">
 <head>
@@ -612,6 +624,8 @@ func renderEmbeddedPluginScreen(siteName, pageTitle, restNonce, noticesHTML, bod
   }
   * { box-sizing: border-box; }
   body.wp-admin { margin: 0; padding: 18px 22px 40px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen-Sans, Ubuntu, Cantarell, "Helvetica Neue", sans-serif; background: var(--wp-bg); color: var(--wp-text); font-size: 13.5px; line-height: 1.5; }
+  ul { list-style: none; }
+  ul.ul-disc { list-style: disc outside; padding-left: 20px; }
   a { color: var(--wp-primary); text-decoration: none; }
   a:hover { color: var(--wp-primary-hover); text-decoration: underline; }
   .wrap { max-width: 1240px; margin: 0 auto; }
@@ -705,7 +719,7 @@ func renderEmbeddedPluginScreen(siteName, pageTitle, restNonce, noticesHTML, bod
 </style>
 %s
 </head>
-<body class="wp-admin wp-core-ui gopress-embedded-screen">
+<body class="%s">
 <div id="wpwrap">
 <div id="adminmenumain" role="navigation" aria-label="Main menu" style="display:none"><div id="adminmenuback"></div><div id="adminmenuwrap"><ul id="adminmenu"></ul></div></div>
 <div id="wpcontent">
@@ -802,6 +816,7 @@ func renderEmbeddedPluginScreen(siteName, pageTitle, restNonce, noticesHTML, bod
 		themeAttr,
 		content.EscHTML(pageTitle), content.EscHTML(siteName),
 		headAssets,
+		content.EscAttr(bodyClass),
 		formattedNotices,
 		bodyHTML,
 		footerAssets,

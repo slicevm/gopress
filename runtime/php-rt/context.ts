@@ -510,7 +510,25 @@ export class PhpContext {
     this.defineFn("setrawcookie", (name: string, value = "", expOrOpts: any = 0, path = "", domain = "", secure = false, httponly = false) =>
       emitSetCookie(true, name, value, expOrOpts, path, domain, secure, httponly)
     );
-    this.defineFn("ini_get", () => "");
+    const phpIniValues = new Map<string, string>([
+      ["memory_limit", "256M"],
+      ["post_max_size", "64M"],
+      ["upload_max_filesize", "64M"],
+      ["max_input_vars", "3000"],
+      ["max_execution_time", "300"],
+      ["max_input_time", "300"],
+      ["default_charset", "UTF-8"],
+      ["date.timezone", "UTC"],
+      ["display_errors", "0"],
+      ["file_uploads", "1"],
+    ]);
+    this.defineFn("ini_get", (option: any) => phpIniValues.get(phpStr(option).toLowerCase()) ?? "");
+    this.defineFn("ini_set", (option: any, value: any) => {
+      const k = phpStr(option).toLowerCase();
+      const prev = phpIniValues.get(k) ?? "";
+      phpIniValues.set(k, phpStr(value));
+      return prev;
+    });
     this.defineFn("extension_loaded", (ext: string) => ["json", "pcre", "mbstring", "ctype", "filter", "hash", "spl", "date"].includes(phpStr(ext).toLowerCase()));
     this.defineFn("error_log", (msg: any) => {
       if (typeof console !== "undefined" && typeof console.error === "function") {
@@ -563,6 +581,109 @@ export class PhpContext {
       getName() { return this.name; }
       getOffset() { return 0; }
     }
+    class PhpDateInterval {
+      y = 0; m = 0; d = 0; h = 0; i = 0; s = 0; f = 0; invert = 0; days: number | false = false;
+      constructor(spec = "P0D") { this.parseSpec(phpStr(spec)); }
+      __m___construct(spec = "P0D") { this.parseSpec(phpStr(spec)); }
+      private parseSpec(spec: string) {
+        const m = /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i.exec(spec.trim());
+        if (m) {
+          this.y = Number(m[1] || 0);
+          this.m = Number(m[2] || 0);
+          this.d = Number(m[3] || 0) * 7 + Number(m[4] || 0);
+          this.h = Number(m[5] || 0);
+          this.i = Number(m[6] || 0);
+          this.s = Number(m[7] || 0);
+        }
+      }
+      format(fmt: string): string {
+        return phpStr(fmt)
+          .replace(/%Y/g, String(this.y).padStart(2, "0")).replace(/%y/g, String(this.y))
+          .replace(/%M/g, String(this.m).padStart(2, "0")).replace(/%m/g, String(this.m))
+          .replace(/%D/g, String(this.d).padStart(2, "0")).replace(/%d/g, String(this.d))
+          .replace(/%H/g, String(this.h).padStart(2, "0")).replace(/%h/g, String(this.h))
+          .replace(/%I/g, String(this.i).padStart(2, "0")).replace(/%i/g, String(this.i))
+          .replace(/%S/g, String(this.s).padStart(2, "0")).replace(/%s/g, String(this.s))
+          .replace(/%a/g, String(this.days === false ? this.d : this.days))
+          .replace(/%R/g, this.invert ? "-" : "+").replace(/%r/g, this.invert ? "-" : "")
+          .replace(/%%/g, "%");
+      }
+      static createFromDateString(str: string) {
+        const iv = new PhpDateInterval("P0D");
+        const m = /([+-]?\d+)\s*(year|month|week|day|hour|minute|second)s?/i.exec(phpStr(str));
+        if (m) {
+          let n = Number(m[1]) || 0;
+          if (n < 0) { iv.invert = 1; n = -n; }
+          const u = m[2].toLowerCase();
+          if (u === "year") iv.y = n;
+          else if (u === "month") iv.m = n;
+          else if (u === "week") iv.d = n * 7;
+          else if (u === "day") iv.d = n;
+          else if (u === "hour") iv.h = n;
+          else if (u === "minute") iv.i = n;
+          else if (u === "second") iv.s = n;
+        }
+        return iv;
+      }
+    }
+    const applyDateInterval = (base: Date, iv: any, sign: 1 | -1): Date => {
+      const d = new Date(base.getTime());
+      if (!iv || typeof iv !== "object") return d;
+      const eff = iv.invert ? -sign : sign;
+      const y = Number(iv.y || 0) * eff;
+      const m = Number(iv.m || 0) * eff;
+      const day = Number(iv.d || 0) * eff;
+      const h = Number(iv.h || 0) * eff;
+      const min = Number(iv.i || 0) * eff;
+      const sec = Number(iv.s || 0) * eff;
+      if (y) d.setUTCFullYear(d.getUTCFullYear() + y);
+      if (m) d.setUTCMonth(d.getUTCMonth() + m);
+      if (day) d.setUTCDate(d.getUTCDate() + day);
+      if (h) d.setUTCHours(d.getUTCHours() + h);
+      if (min) d.setUTCMinutes(d.getUTCMinutes() + min);
+      if (sec) d.setUTCSeconds(d.getUTCSeconds() + sec);
+      return d;
+    };
+    const applyPhpModify = (base: Date, spec: string): Date => {
+      const d = new Date(base.getTime());
+      const raw = spec.trim().toLowerCase();
+      if (!raw) return d;
+      const rel = /^([+-]?\d+)\s*(second|minute|hour|day|week|month|year)s?/i.exec(raw);
+      if (rel) {
+        const n = Number(rel[1]) || 0;
+        const unit = rel[2].toLowerCase();
+        if (unit === "second") d.setUTCSeconds(d.getUTCSeconds() + n);
+        else if (unit === "minute") d.setUTCMinutes(d.getUTCMinutes() + n);
+        else if (unit === "hour") d.setUTCHours(d.getUTCHours() + n);
+        else if (unit === "day") d.setUTCDate(d.getUTCDate() + n);
+        else if (unit === "week") d.setUTCDate(d.getUTCDate() + n * 7);
+        else if (unit === "month") d.setUTCMonth(d.getUTCMonth() + n);
+        else if (unit === "year") d.setUTCFullYear(d.getUTCFullYear() + n);
+        return d;
+      }
+      if (raw === "first day of this month") { d.setUTCDate(1); return d; }
+      if (raw === "last day of this month") { d.setUTCMonth(d.getUTCMonth() + 1, 0); return d; }
+      if (raw === "first day of previous month" || raw === "first day of last month") { d.setUTCMonth(d.getUTCMonth() - 1, 1); return d; }
+      if (raw === "last day of previous month" || raw === "last day of last month") { d.setUTCDate(0); return d; }
+      if (raw === "first day of next month") { d.setUTCMonth(d.getUTCMonth() + 1, 1); return d; }
+      if (raw === "last day of next month") { d.setUTCMonth(d.getUTCMonth() + 2, 0); return d; }
+      if (raw === "midnight") { d.setUTCHours(0, 0, 0, 0); return d; }
+      if (raw === "tomorrow") { d.setUTCDate(d.getUTCDate() + 1); d.setUTCHours(0, 0, 0, 0); return d; }
+      if (raw === "yesterday") { d.setUTCDate(d.getUTCDate() - 1); d.setUTCHours(0, 0, 0, 0); return d; }
+      const dayNames = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+      const wk = /^(this|next|last|previous)\s+(?:week\s+)?(sunday|monday|tuesday|wednesday|thursday|friday|saturday)$/.exec(raw);
+      if (wk) {
+        const targetDow = dayNames.indexOf(wk[2]);
+        const curDow = d.getUTCDay();
+        let delta = targetDow - curDow;
+        if (wk[1] === "last" || wk[1] === "previous") { if (delta >= 0) delta -= 7; }
+        else if (wk[1] === "next") { if (delta <= 0) delta += 7; }
+        else if (wk[1] === "this" && targetDow === 0 && curDow !== 0) { delta += 7; }
+        d.setUTCDate(d.getUTCDate() + delta);
+        return d;
+      }
+      return d;
+    };
     class PhpDateTime {
       static ATOM = "Y-m-d\\TH:i:sP";
       static ISO8601 = "Y-m-d\\TH:i:sO";
@@ -571,40 +692,67 @@ export class PhpContext {
       date: Date;
       tz: PhpDateTimeZone;
       constructor(time = "now", tz?: any) {
-        this.date = parsePhpDateArg(time);
+        this.date = time instanceof Date ? new Date(time.getTime()) : parsePhpDateArg(time);
         this.tz = tz instanceof PhpDateTimeZone ? tz : new PhpDateTimeZone("UTC");
       }
       __m___construct(time = "now", tz?: any) {
-        this.date = parsePhpDateArg(time);
+        this.date = time instanceof Date ? new Date(time.getTime()) : parsePhpDateArg(time);
         this.tz = tz instanceof PhpDateTimeZone ? tz : new PhpDateTimeZone("UTC");
       }
+      __m___clone() { this.date = new Date(this.date.getTime()); }
+      valueOf() { return this.date.getTime(); }
       getTimestamp() { return Math.floor(this.date.getTime() / 1000); }
       setTimestamp(ts: any) { this.date = new Date((Number(ts) || 0) * 1000); return this; }
       format(fmt: string) { return formatPhpDate(phpStr(fmt), this.date, true); }
       getOffset() { return 0; }
       getTimezone() { return this.tz; }
       setTimezone(tz: any) { if (tz instanceof PhpDateTimeZone) this.tz = tz; return this; }
-      modify(spec: string) {
-        const m = /^([+-]?\d+)\s*(second|minute|hour|day|week|month|year)s?/i.exec(phpStr(spec).trim());
-        if (m) {
-          const n = Number(m[1]) || 0;
-          const unit = m[2].toLowerCase();
-          const d = new Date(this.date.getTime());
-          if (unit === "second") d.setUTCSeconds(d.getUTCSeconds() + n);
-          else if (unit === "minute") d.setUTCMinutes(d.getUTCMinutes() + n);
-          else if (unit === "hour") d.setUTCHours(d.getUTCHours() + n);
-          else if (unit === "day") d.setUTCDate(d.getUTCDate() + n);
-          else if (unit === "week") d.setUTCDate(d.getUTCDate() + n * 7);
-          else if (unit === "month") d.setUTCMonth(d.getUTCMonth() + n);
-          else if (unit === "year") d.setUTCFullYear(d.getUTCFullYear() + n);
-          this.date = d;
-        }
-        return this;
+      add(interval: any) { this.date = applyDateInterval(this.date, interval, 1); return this; }
+      sub(interval: any) { this.date = applyDateInterval(this.date, interval, -1); return this; }
+      modify(spec: string) { this.date = applyPhpModify(this.date, phpStr(spec)); return this; }
+      diff(other: any, absolute = false) {
+        const iv = new PhpDateInterval("P0D");
+        const otherMs = other && other.date instanceof Date ? other.date.getTime() : this.date.getTime();
+        let diffSec = Math.floor((otherMs - this.date.getTime()) / 1000);
+        if (diffSec < 0) { iv.invert = absolute ? 0 : 1; diffSec = -diffSec; }
+        iv.days = Math.floor(diffSec / 86400);
+        iv.d = iv.days;
+        const rem = diffSec % 86400;
+        iv.h = Math.floor(rem / 3600);
+        iv.i = Math.floor((rem % 3600) / 60);
+        iv.s = rem % 60;
+        return iv;
       }
       setDate(y: any, m: any, d: any) { this.date.setUTCFullYear(Number(y), Number(m) - 1, Number(d)); return this; }
       setTime(h: any, i: any, s: any = 0) { this.date.setUTCHours(Number(h), Number(i), Number(s), 0); return this; }
-      static createFromFormat(_fmt: string, time: string, tz?: any) {
-        return new PhpDateTime(time, tz);
+      static createFromFormat(fmt: string, time: any, tz?: any) {
+        const f = phpStr(fmt).trim();
+        const t = phpStr(time).trim();
+        if (f === "U" || f === "!U") {
+          const ts = Number(t);
+          return new PhpDateTime(new Date((Number.isFinite(ts) ? ts : 0) * 1000), tz);
+        }
+        return new PhpDateTime(t, tz);
+      }
+      static createFromImmutable(imm: any) {
+        return new PhpDateTime(imm?.date instanceof Date ? imm.date : "now", imm?.tz);
+      }
+    }
+    class PhpDateTimeImmutable extends PhpDateTime {
+      private _cloneWith(d: Date, tz?: PhpDateTimeZone) { return new PhpDateTimeImmutable(d, tz ?? this.tz); }
+      setTimestamp(ts: any) { return this._cloneWith(new Date((Number(ts) || 0) * 1000)); }
+      setTimezone(tz: any) { return this._cloneWith(new Date(this.date.getTime()), tz instanceof PhpDateTimeZone ? tz : this.tz); }
+      add(interval: any) { return this._cloneWith(applyDateInterval(this.date, interval, 1)); }
+      sub(interval: any) { return this._cloneWith(applyDateInterval(this.date, interval, -1)); }
+      modify(spec: string) { return this._cloneWith(applyPhpModify(this.date, phpStr(spec))); }
+      setDate(y: any, m: any, d: any) { const nd = new Date(this.date.getTime()); nd.setUTCFullYear(Number(y), Number(m) - 1, Number(d)); return this._cloneWith(nd); }
+      setTime(h: any, i: any, s: any = 0) { const nd = new Date(this.date.getTime()); nd.setUTCHours(Number(h), Number(i), Number(s), 0); return this._cloneWith(nd); }
+      static createFromFormat(fmt: string, time: any, tz?: any) {
+        const dt = PhpDateTime.createFromFormat(fmt, time, tz);
+        return new PhpDateTimeImmutable(dt.date, dt.tz);
+      }
+      static createFromMutable(mut: any) {
+        return new PhpDateTimeImmutable(mut?.date instanceof Date ? mut.date : "now", mut?.tz);
       }
     }
     this.defineClass("stdClass", PhpStdClass);
@@ -632,9 +780,10 @@ export class PhpContext {
     this.defineClass("ParseError", PhpException);
     this.defineClass("CompileError", PhpException);
     this.defineClass("Throwable", PhpException);
+    this.defineClass("DateInterval", PhpDateInterval);
     this.defineClass("DateTimeZone", PhpDateTimeZone);
     this.defineClass("DateTime", PhpDateTime);
-    this.defineClass("DateTimeImmutable", PhpDateTime);
+    this.defineClass("DateTimeImmutable", PhpDateTimeImmutable);
 
     // Core PHP Standard Interfaces (registered so interface_exists / instanceof / ReflectionClass work)
     const defineStdInterface = (name: string, parents: string[] = []) => {
@@ -1035,6 +1184,8 @@ export class PhpContext {
     this.constants.set("DIRECTORY_SEPARATOR", "/");
     this.constants.set("PHP_VERSION", "8.4.11");
     this.constants.set("PHP_VERSION_ID", 80411);
+    this.constants.set("PHP_OS", "Linux");
+    this.constants.set("PHP_OS_FAMILY", "Linux");
     this.constants.set("PHP_SAPI", "fpm-fcgi");
     this.constants.set("PHP_INT_MAX", Number.MAX_SAFE_INTEGER);
     this.constants.set("PHP_INT_MIN", Number.MIN_SAFE_INTEGER);
@@ -1242,6 +1393,23 @@ export class PhpContext {
         try {
           Object.defineProperty(cls, "__gp_init_statics", { value: initList, enumerable: false, configurable: true });
         } catch {}
+        // Ensure built-in PHP / WordPress SDK classes expose `__m_<method>` aliases on their prototype so
+        // transpiled PHP subclasses invoking `parent::method()` (`super["__m_method"]?.(...)`) always resolve.
+        const proto = cls.prototype;
+        if (proto && typeof proto === "object" && !Object.prototype.hasOwnProperty.call(proto, "__gp_m_aliased")) {
+          try {
+            for (const m of Object.getOwnPropertyNames(proto)) {
+              if (m === "constructor" || m.startsWith("__") || m.startsWith("_call")) continue;
+              const mKey = "__m_" + m;
+              if (Object.prototype.hasOwnProperty.call(proto, mKey)) continue;
+              const mDesc = Object.getOwnPropertyDescriptor(proto, m);
+              if (mDesc && typeof mDesc.value === "function") {
+                Object.defineProperty(proto, mKey, { value: mDesc.value, writable: true, configurable: true, enumerable: false });
+              }
+            }
+            Object.defineProperty(proto, "__gp_m_aliased", { value: true, enumerable: false, configurable: true });
+          } catch {}
+        }
       }
     }
     this.classes.set(name.replace(/^\\+/, "").toLowerCase(), cls);

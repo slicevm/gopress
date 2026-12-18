@@ -111,6 +111,10 @@ export function phpNum(v: any): number {
     const n = Number(v.trim());
     return Number.isNaN(n) ? phpFloat(v) : n;
   }
+  if (v && typeof v === "object" && typeof v.valueOf === "function") {
+    const pv = v.valueOf();
+    if (typeof pv === "number") return pv;
+  }
   return 0;
 }
 
