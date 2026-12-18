@@ -1,6 +1,6 @@
 # GoPress Documentation
 
-Welcome to **GoPress** — a WordPress-compatible Go `1.27` core paired with a PHP-to-TypeScript-to-SliceVM (`.cas`) transpiler that isolates every plugin and theme inside its own least-privilege, capability-sandboxed MicroVM.
+Welcome to **GoPress** — a WordPress-compatible Go core paired with a PHP-to-TypeScript-to-SliceVM (`.cas`) transpiler that isolates every plugin and theme inside its own least-privilege, capability-sandboxed MicroVM.
 
 ---
 
@@ -22,4 +22,5 @@ Welcome to **GoPress** — a WordPress-compatible Go `1.27` core paired with a P
 
 - **[AI Agent Harness & Native MCP Server](AGENT_HARNESS.md)** — Architecture of GoPress's 4-Mode AI Agent (`Import AI`, `Editor AI`, `Admin AI`, `Dev AI`) and connecting external coding agents (Claude Code, Cursor, Codex CLI, Antigravity) via `POST /wp-json/gopress/v1/mcp`.
 - **[Benchmarks, Memory & Security Report](BENCHMARK_REPORT.md)** — Auto-generated GoPress vs. Stock PHP 8.4 WordPress throughput, P50/P99 latency, RSS footprint, and 9-vector zero-trust safety audit (`gopress-bench --update-docs`).
-- **[Release Notes (`v1.0.0-rc1`)](RELEASE_NOTES_v1.0.0-rc1.md)** — Platform milestones and release highlights.
+- **[Changelog (`CHANGELOG.md`)](../CHANGELOG.md)** — Versioned release history synced from the single-source `VERSION` file.
+- **[Releasing & Versioning Guide](releasing.md)** — How to bump versions (`gopress-release`), tag SemVer GitHub Releases, and track GitHub Milestones.

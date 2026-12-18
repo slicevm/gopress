@@ -1,4 +1,4 @@
-# GoPress AI Agent Harness (v2 — ACP + Full-Scope MCP + Staging Sandbox)
+# GoPress AI Agent Harness (ACP + Full-Scope MCP + Staging Sandbox)
 
 GoPress ships a production-grade **Dual-Engine AI Agent Harness** designed for real plugin/theme engineering, Gutenberg/FSE content authoring, and zero-trust WordPress site operations.
 

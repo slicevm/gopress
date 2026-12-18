@@ -16,6 +16,7 @@ import (
 
 	"github.com/gopress/gopress/internal/auth"
 	"github.com/gopress/gopress/internal/security"
+	"github.com/gopress/gopress/internal/version"
 )
 
 // HarnessInfo describes an available agent execution engine (Built-In Native Go or external ACP harness).
@@ -444,7 +445,7 @@ func (o *Orchestrator) RunACPTurn(
 		},
 		"clientInfo": map[string]any{
 			"name":    "gopress-admin-host",
-			"version": "1.0.0",
+			"version": version.Version,
 		},
 	}); err != nil {
 		return nil, fmt.Errorf("acp initialize: %w", err)

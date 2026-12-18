@@ -8,6 +8,7 @@ import (
 
 	"github.com/gopress/gopress/internal/auth"
 	"github.com/gopress/gopress/internal/rest"
+	"github.com/gopress/gopress/internal/version"
 )
 
 // mcpAllowedModes returns the agent modes an authenticated WordPress user is permitted to invoke over MCP,
@@ -149,7 +150,7 @@ func (o *Orchestrator) handleMCPHTTP(ctx context.Context, req *rest.Request) (*r
 			},
 			"serverInfo": map[string]any{
 				"name":    "gopress-mcp",
-				"version": "2.0.0",
+				"version": version.Version,
 			},
 		})
 

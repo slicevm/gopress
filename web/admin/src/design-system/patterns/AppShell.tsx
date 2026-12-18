@@ -9,6 +9,7 @@ import {
   FileText,
   FolderKanban,
   Image,
+  Info,
   LayoutDashboard,
   Mail,
   MessageSquare,
@@ -139,6 +140,7 @@ export function AppShell({
   agentMode,
   onSelectAgentMode,
   onOpenPalette,
+  onOpenAbout,
   children,
   copilotPane,
 }: {
@@ -152,6 +154,7 @@ export function AppShell({
   agentMode: AgentMode;
   onSelectAgentMode: (m: AgentMode) => void;
   onOpenPalette: () => void;
+  onOpenAbout: () => void;
   children: ReactNode;
   copilotPane?: ReactNode;
 }) {
@@ -269,9 +272,16 @@ export function AppShell({
     <div className="gp-shell">
       {/* Rail 1: Global Workspace Icon Rail */}
       <nav className="gp-rail" aria-label="Workspace Rail">
-        <div className="gp-rail-logo" title="GoPress 2026">
+        <button
+          type="button"
+          className="gp-rail-logo"
+          title={`About GoPress (${boot.version?.tag || 'v0.1.0'})`}
+          aria-label={`About GoPress ${boot.version?.tag || 'v0.1.0'}`}
+          onClick={onOpenAbout}
+          style={{ border: 'none', cursor: 'pointer' }}
+        >
           GP
-        </div>
+        </button>
 
         <button
           className={`gp-rail-btn ${railActive === 'home' ? 'active' : ''}`}
@@ -356,6 +366,40 @@ export function AppShell({
 
           <div className="gp-sidebar-section">Administration</div>
           {renderNavGroup(sysNodes)}
+        </div>
+
+        <div
+          style={{
+            padding: '6px 12px',
+            borderTop: '1px solid rgba(255,255,255,0.06)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <button
+            type="button"
+            onClick={onOpenAbout}
+            aria-label={`About GoPress ${boot.version?.tag || 'v0.1.0'}`}
+            title="View GoPress version & runtime info"
+            style={{
+              background: 'rgba(255,255,255,0.06)',
+              border: '1px solid rgba(255,255,255,0.1)',
+              borderRadius: 999,
+              padding: '3px 9px',
+              color: '#cbd5e1',
+              fontSize: 11,
+              fontWeight: 600,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+            }}
+          >
+            <Info size={11} color="#818cf8" />
+            <span className="gp-mono">GoPress {boot.version?.tag || 'v0.1.0'}</span>
+          </button>
+          <span style={{ fontSize: 10.5, color: 'var(--gp-sidebar-muted)' }}>About</span>
         </div>
 
         <div className="gp-sidebar-footer">

@@ -1,6 +1,6 @@
 # GoPress
 
-**WordPress reimagined in Go `1.27` + Zero-Trust SliceVM MicroVMs.**
+**WordPress reimagined in Go + Zero-Trust SliceVM MicroVMs.**
 
 Keep the WordPress ecosystem you already rely on — FSE block themes, Gutenberg blocks, Elementor, WooCommerce, Stripe Payment Gateway, BuddyPress, bbPress, ACF, Contact Form 7, Redirection, The SEO Framework — while replacing PHP-FPM bottlenecks, shared-process plugin RCEs, and legacy admin reloads with a single Go binary, per-plugin capability sandboxes, a React 19 Admin SPA, and native AI/MCP tooling.
 
@@ -63,15 +63,15 @@ docker compose up -d --build
 docker compose down -v
 ```
 
-### Option 2: Build From Source (Go 1.27)
+### Option 2: Build From Source
 
 ```powershell
-# Build GoPress + site-template CLI
+# Build GoPress + site-template CLI (see go.mod for required Go toolchain)
 go build -o .\bin\gopress.exe ./cmd/gopress
 go build -o .\bin\gopress-site.exe ./cmd/gopress-site
 ```
 
-See **[docs/getting-started.md](docs/getting-started.md)** for full SQLite, MariaDB, Valkey/Redis, and Admin SPA build instructions.
+See **[docs/getting-started.md](docs/getting-started.md)** for full SQLite, MariaDB, Valkey/Redis, and Admin SPA build instructions, or **[CHANGELOG.md](CHANGELOG.md)** & **[docs/releasing.md](docs/releasing.md)** for versioned releases.
 
 ---
 

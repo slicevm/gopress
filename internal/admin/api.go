@@ -20,6 +20,7 @@ import (
 	"github.com/gopress/gopress/internal/media"
 	"github.com/gopress/gopress/internal/query"
 	"github.com/gopress/gopress/internal/rest"
+	"github.com/gopress/gopress/internal/version"
 )
 
 // API registers authenticated, CSRF-protected /wp-json/gopress/v1/* Admin REST endpoints
@@ -37,6 +38,7 @@ func NewAPI(eng *lifecycle.Engine, mediaSvc *media.Service) *API {
 // RegisterREST mounts all /wp-json/gopress/v1/* endpoints on the WordPress REST server.
 func (a *API) RegisterREST(srv *rest.Server) {
 	_ = srv.RegisterRoute("gopress/v1", "/bootstrap", []string{"GET"}, a.requireAuth("read", a.handleBootstrap))
+	_ = srv.RegisterRoute("gopress/v1", "/version", []string{"GET"}, a.requireAuth("read", a.handleVersion))
 	_ = srv.RegisterRoute("gopress/v1", "/posts", []string{"GET"}, a.requireAuth("edit_posts", a.handleListPosts))
 	_ = srv.RegisterRoute("gopress/v1", "/posts", []string{"POST"}, a.requireWrite("edit_posts", a.handleCreatePost))
 	_ = srv.RegisterRoute("gopress/v1", `/posts/(?P<id>\d+)`, []string{"GET"}, a.requireAuth("edit_posts", a.handleGetPost))
@@ -176,8 +178,16 @@ func (a *API) handleBootstrap(ctx context.Context, req *rest.Request) (*rest.Res
 			"custom_post_types": customPostTypes,
 			"admin_nav":         adminNav,
 			"counts":            countsMap,
+			"version":           version.Current(),
 			"ai_configured":     os.Getenv("OPENAI_API_KEY") != "" || os.Getenv("ANTHROPIC_API_KEY") != "" || os.Getenv("GEMINI_API_KEY") != "" || os.Getenv("GOOGLE_API_KEY") != "" || a.engine.Options.GetString(ctx, "gopress_ai_api_key", "") != "",
 		},
+	}, nil
+}
+
+func (a *API) handleVersion(_ context.Context, _ *rest.Request) (*rest.Response, error) {
+	return &rest.Response{
+		Status: 200,
+		Data:   version.Current(),
 	}, nil
 }
 

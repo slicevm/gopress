@@ -1,0 +1,31 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot
+  categories:
+    - title: Breaking Changes
+      labels:
+        - breaking
+    - title: New Features & Enhancements
+      labels:
+        - enhancement
+        - feature
+    - title: Performance & SliceVM Runtime
+      labels:
+        - performance
+        - runtime
+    - title: Security & Zero-Trust OCap
+      labels:
+        - security
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Documentation & Tooling
+      labels:
+        - documentation
+        - chore
+    - title: Other Changes
+      labels:
+        - "*"

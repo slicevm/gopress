@@ -12,6 +12,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/gopress/gopress/internal/version"
 )
 
 // gopress-mcp is a lightweight stdio-to-HTTP MCP JSON-RPC 2.0 bridge so external battle-tested
@@ -24,7 +26,12 @@ func main() {
 	tokenFlag := flag.String("token", os.Getenv("GOPRESS_MCP_TOKEN"), "Optional short-lived GoPress ACP/MCP bearer token")
 	sessionFlag := flag.String("session", os.Getenv("GOPRESS_SESSION_ID"), "Optional GoPress agent session ID for staging workspace overlay")
 	modesFlag := flag.String("modes", os.Getenv("GOPRESS_MCP_MODES"), "Optional comma-separated modes filter (developer,editor,admin,importer)")
+	verFlag := flag.Bool("version", false, "Print gopress-mcp version and exit")
 	flag.Parse()
+	if *verFlag {
+		fmt.Printf("gopress-mcp %s\n", version.Tag())
+		return
+	}
 
 	endpoint := strings.TrimSpace(*urlFlag)
 	if *modesFlag != "" && !strings.Contains(endpoint, "modes=") {

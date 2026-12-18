@@ -4,6 +4,7 @@ import type { AgentMode, BootstrapData, PostItem } from './api/types';
 import { AppShell, type NavSection } from './design-system/patterns/AppShell';
 import { CommandPalette, type CommandAction } from './design-system/patterns/CommandPalette';
 import { ToastStack, type ToastMsg } from './design-system/primitives/Toast';
+import { AboutModal } from './features/AboutModal';
 import { AgentDrawer } from './features/AgentDrawer';
 import { AppearanceView } from './features/AppearanceView';
 import { CommentsView } from './features/CommentsView';
@@ -23,6 +24,7 @@ export function App() {
   const [copilotOpen, setCopilotOpen] = useState(true);
   const [agentMode, setAgentMode] = useState<AgentMode>('admin');
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [activePost, setActivePost] = useState<PostItem | null>(null);
   const [toasts, setToasts] = useState<ToastMsg[]>([]);
 
@@ -116,6 +118,13 @@ export function App() {
       group: 'Appearance',
       onSelect: () => setDarkMode((d) => !d),
     },
+    {
+      id: 'about',
+      label: `About GoPress (${boot?.version?.tag || 'v0.1.0'})`,
+      group: 'System',
+      keywords: 'version release build runtime info',
+      onSelect: () => setAboutOpen(true),
+    },
     ...(() => {
       const seenIds = new Set<string>();
       const out: CommandAction[] = [];
@@ -166,7 +175,7 @@ export function App() {
           fontWeight: 600,
         }}
       >
-        Booting GoPress 2026 Workspace...
+        Booting GoPress Workspace...
       </div>
     );
   }
@@ -184,6 +193,7 @@ export function App() {
         agentMode={agentMode}
         onSelectAgentMode={setAgentMode}
         onOpenPalette={() => setPaletteOpen(true)}
+        onOpenAbout={() => setAboutOpen(true)}
         copilotPane={
           <AgentDrawer
             mode={agentMode}
@@ -272,6 +282,7 @@ export function App() {
       </AppShell>
 
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} actions={commands} />
+      {aboutOpen && <AboutModal boot={boot} onClose={() => setAboutOpen(false)} onToast={pushToast} />}
       <ToastStack toasts={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
     </>
   );

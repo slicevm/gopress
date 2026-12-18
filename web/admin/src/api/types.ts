@@ -74,6 +74,15 @@ export interface AdminNavNode {
   children?: AdminNavNode[];
 }
 
+export interface VersionInfo {
+  version: string;
+  tag: string;
+  commit: string;
+  build_date: string;
+  go_version: string;
+  platform: string;
+}
+
 export interface BootstrapData {
   nonce: string;
   user: UserInfo;
@@ -113,6 +122,7 @@ export interface BootstrapData {
     comments: number;
     media: number;
   };
+  version?: VersionInfo;
   ai_configured: boolean;
 }
 

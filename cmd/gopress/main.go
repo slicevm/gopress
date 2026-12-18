@@ -22,13 +22,20 @@ import (
 	gpruntime "github.com/gopress/gopress/internal/runtime"
 	"github.com/gopress/gopress/internal/security"
 	"github.com/gopress/gopress/internal/showcase"
+	"github.com/gopress/gopress/internal/version"
 	"github.com/gopress/gopress/web"
 )
 
 func main() {
 	casFlag := flag.String("cas", "", "Path to packed SliceVM .cas bundle (defaults to <bundleDir>/site.cas if present)")
 	addrFlag := flag.String("addr", "", "HTTP listen address (overrides GOPRESS_ADDR)")
+	verFlag := flag.Bool("version", false, "Print GoPress version and exit")
 	flag.Parse()
+
+	if *verFlag {
+		fmt.Println(version.String())
+		return
+	}
 
 	cfg := config.FromEnv()
 	if *addrFlag != "" {
@@ -137,6 +144,7 @@ func main() {
 
 	themeSlug, _ := engine.ActiveTheme()
 	fmt.Printf("============================================================\n")
+	fmt.Printf("  %s\n", version.String())
 	fmt.Printf("  GoPress Server Ready:  http://localhost%s\n", cfg.ListenAddr)
 	fmt.Printf("  Showcase & Inspector:  http://localhost%s/_gopress/\n", cfg.ListenAddr)
 	fmt.Printf("  Oracle (PHP WP):       %s\n", cfg.OracleURL)

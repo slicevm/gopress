@@ -1,10 +1,19 @@
-# GoPress Build, Transpile, Site Templates, Benchmark & Test Tasks
+# GoPress Build, Release, Transpile, Site Templates, Benchmark & Test Tasks
 
-.PHONY: help fetch oracle-up oracle-down transpile admin-build build docker-build run test test-e2e test-parity bench site-list security-check clean
+VERSION    ?= $(shell cat VERSION 2>/dev/null || echo 0.0.0-dev)
+COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo dev)
+LDFLAGS    := -s -w -X github.com/gopress/gopress/internal/version.Version=$(VERSION) -X github.com/gopress/gopress/internal/version.Commit=$(COMMIT) -X github.com/gopress/gopress/internal/version.BuildDate=$(BUILD_DATE)
+
+.PHONY: help version version-check bump-patch bump-minor bump-major fetch oracle-up oracle-down transpile admin-build build docker-build run test test-e2e test-parity bench site-list security-check clean
 
 help:
-	@echo "GoPress Tasks:"
-	@echo "  make build          - Build React 19 Admin SPA + all 5 GoPress CLIs into bin/"
+	@echo "GoPress Tasks (current version: v$(VERSION)):"
+	@echo "  make version        - Show current GoPress version, commit, tag & sync status"
+	@echo "  make bump-patch     - Bump patch version (X.Y.Z -> X.Y.Z+1)"
+	@echo "  make bump-minor     - Bump minor version (X.Y.Z -> X.Y+1.0)"
+	@echo "  make bump-major     - Bump major version (X.Y.Z -> X+1.0.0)"
+	@echo "  make build          - Build React 19 Admin SPA + all GoPress CLIs stamped with v$(VERSION)"
 	@echo "  make admin-build    - Build embedded React 19 Admin SPA (web/admin/dist)"
 	@echo "  make run            - Run GoPress server (:8080)"
 	@echo "  make test           - Run go vet + all Go core, transpiler & bench unit tests"
@@ -36,12 +45,28 @@ transpile:
 admin-build:
 	cd web/admin && npm ci && npm run build
 
+version:
+	go run ./cmd/gopress-release show
+
+version-check:
+	go run ./cmd/gopress-release check
+
+bump-patch:
+	go run ./cmd/gopress-release bump patch
+
+bump-minor:
+	go run ./cmd/gopress-release bump minor
+
+bump-major:
+	go run ./cmd/gopress-release bump major
+
 build: admin-build
-	go build -o bin/gopress ./cmd/gopress
-	go build -o bin/gopress-transpile ./cmd/gopress-transpile
-	go build -o bin/gopress-migrate ./cmd/gopress-migrate
-	go build -o bin/gopress-bench ./cmd/gopress-bench
-	go build -o bin/gopress-site ./cmd/gopress-site
+	go build -ldflags "$(LDFLAGS)" -o bin/gopress ./cmd/gopress
+	go build -ldflags "$(LDFLAGS)" -o bin/gopress-mcp ./cmd/gopress-mcp
+	go build -ldflags "$(LDFLAGS)" -o bin/gopress-transpile ./cmd/gopress-transpile
+	go build -ldflags "$(LDFLAGS)" -o bin/gopress-migrate ./cmd/gopress-migrate
+	go build -ldflags "$(LDFLAGS)" -o bin/gopress-bench ./cmd/gopress-bench
+	go build -ldflags "$(LDFLAGS)" -o bin/gopress-site ./cmd/gopress-site
 
 docker-build:
 	docker build -t gopress:latest .

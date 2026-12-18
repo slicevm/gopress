@@ -6,16 +6,22 @@ RUN npm ci
 COPY web/admin/ ./
 RUN npm run build
 
-# Stage 2: Build GoPress binaries (gopress, gopress-transpile, gopress-migrate)
+# Stage 2: Build GoPress binaries (gopress, gopress-mcp, gopress-transpile, gopress-migrate)
 FROM golang:1.27-alpine AS go-builder
+ARG GOPRESS_VERSION=""
+ARG GOPRESS_COMMIT="docker"
+ARG GOPRESS_BUILD_DATE="docker"
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=admin-ui /src/web/admin/dist ./web/admin/dist
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/gopress ./cmd/gopress \
- && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/gopress-transpile ./cmd/gopress-transpile \
- && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/gopress-migrate ./cmd/gopress-migrate
+RUN VER="${GOPRESS_VERSION:-$(tr -d ' \r\n' < VERSION)}" \
+ && LDFLAGS="-s -w -X github.com/gopress/gopress/internal/version.Version=${VER} -X github.com/gopress/gopress/internal/version.Commit=${GOPRESS_COMMIT} -X github.com/gopress/gopress/internal/version.BuildDate=${GOPRESS_BUILD_DATE}" \
+ && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/gopress ./cmd/gopress \
+ && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/gopress-mcp ./cmd/gopress-mcp \
+ && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/gopress-transpile ./cmd/gopress-transpile \
+ && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/gopress-migrate ./cmd/gopress-migrate
 
 # Stage 3: Minimal hardened non-root runtime image
 FROM alpine:3.21

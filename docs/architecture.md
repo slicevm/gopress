@@ -10,13 +10,15 @@ GoPress is organized into small, single-purpose layers so Go core, PHP transpila
 
 ```text
 gopress/
-├── cmd/                       # 5 focused CLI entrypoints
+├── cmd/                       # Focused CLI entrypoints
 │   ├── gopress/               # Main GoPress HTTP/REST/Admin/MCP server
 │   ├── gopress-transpile/     # PHP -> TypeScript -> SliceVM (.cas + lazy_mods.bin) compiler
 │   ├── gopress-migrate/       # WordPress backup importer + phpser-safe URL rewriter
-│   ├── gopress-site/          # Full GitHub site-template runner & PHP 8.4 Oracle comparator
-│   └── gopress-bench/         # Live throughput, memory & 9-vector zero-trust safety harness
-├── internal/                  # Go 1.27 Core packages (strictly private to GoPress)
+│   ├── gopress-site/          # Full GitHub site-template runner & PHP Oracle comparator
+│   ├── gopress-bench/         # Live throughput, memory & 9-vector zero-trust safety harness
+│   ├── gopress-mcp/           # Stdio-to-HTTP MCP bridge for external coding harnesses
+│   └── gopress-release/       # Central SemVer version bumper & sync checker
+├── internal/                  # Go Core packages (strictly private to GoPress)
 ├── transpiler/                # PHP AST bridge, ES2022 codegen, .cas packer & reports
 ├── runtime/                   # TypeScript runtime bundled inside each SliceVM .cas sandbox
 │   ├── php-rt/                # PHP stdlib, PhpArray, Ref, SPL, serialization, VFS
@@ -55,6 +57,7 @@ gopress/
 | `phpser` | Passive safe PHP `serialize()` / `unserialize()` (zero gadget instantiation) & URL rewriter |
 | `importer` | WordPress backup extraction, SQL import, URL rewriting & OCap readiness reporting |
 | `sitetemplates` | Registry & runner for full GitHub WordPress site templates (`realestate`, `community`, `commerce`) |
+| `version` | Single-source release version, commit & build metadata (`VERSION` + `-ldflags`) |
 | `assets`, `content`, `cron`, `httpapi`, `i18n`, `media`, `observability`, `options`, `rewrite`, `showcase`, `config` | Focused WordPress subsystems (enqueued CSS/JS, `wpautop`/shortcodes, Go WP-Cron, safe `wp_remote_*`, GNU gettext `.mo`/`.l10n.php`, uploads, X-Ray traces, options, permalinks, `/_gopress/` UI) |
 
 ---
