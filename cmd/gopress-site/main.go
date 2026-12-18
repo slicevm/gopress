@@ -131,6 +131,10 @@ func main() {
 		}
 		fmt.Printf("====================================================================\n\n")
 
+		oracleEnvURL := ""
+		if *withOracle {
+			oracleEnvURL = spec.OracleURL()
+		}
 		srv := exec.CommandContext(ctx, gpBin)
 		srv.Stdout = os.Stdout
 		srv.Stderr = os.Stderr
@@ -138,7 +142,7 @@ func main() {
 			fmt.Sprintf("GOPRESS_ADDR=:%d", spec.GoPressPort),
 			"GOPRESS_SITE_URL="+spec.GoPressURL(),
 			"GOPRESS_HOME_URL="+spec.GoPressURL(),
-			"GOPRESS_ORACLE_URL="+spec.OracleURL(),
+			"GOPRESS_ORACLE_URL="+oracleEnvURL,
 			"GOPRESS_DB_DRIVER=sqlite",
 			"GOPRESS_DB_DSN="+paths.SQLitePath,
 			"GOPRESS_CONTENT_DIR="+paths.WPContentDir,

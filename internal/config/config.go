@@ -64,7 +64,7 @@ func (c *Config) SecretList() []string {
 func FromEnv() *Config {
 	return &Config{
 		ListenAddr:  envOr("GOPRESS_ADDR", ":8080"),
-		OracleURL:   envOr("GOPRESS_ORACLE_URL", "http://localhost:8081"),
+		OracleURL:   strings.TrimRight(envOrExplicit("GOPRESS_ORACLE_URL", "http://localhost:8081"), "/"),
 		DBDriver:    strings.ToLower(envOr("GOPRESS_DB_DRIVER", "mysql")),
 		DBDSN:       envOr("GOPRESS_DB_DSN", "wordpress:wordpress_dev_pass@tcp(127.0.0.1:3307)/wordpress?parseTime=true&charset=utf8mb4"),
 		TablePrefix: envOr("GOPRESS_TABLE_PREFIX", "wp_"),
@@ -101,6 +101,14 @@ func FromEnv() *Config {
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return fallback
+}
+
+// envOrExplicit distinguishes an unset env var (uses fallback) from an explicitly empty env var (returns "").
+func envOrExplicit(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return strings.TrimSpace(v)
 	}
 	return fallback
 }

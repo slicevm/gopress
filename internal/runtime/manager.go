@@ -922,7 +922,7 @@ func (m *SandboxManager) Stats() map[string]any {
 		}
 	}
 	return map[string]any{
-		"runtime":         "SliceVM v0.15.5 (Per-Module Warm .cas Pool)",
+		"runtime":         detectedSliceVersionLabel("Per-Module Warm .cas Pool"),
 		"mode":            "per-module-warm-pool",
 		"warm_sandboxes":  warmCount,
 		"total_modules":   len(sandboxes),

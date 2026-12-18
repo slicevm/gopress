@@ -104,7 +104,7 @@ example-realestate:
 	go run ./cmd/gopress-site up realestate
 
 example-oracle:
-	docker compose -f env/docker-compose.yml up -d db valkey mailpit
+	docker compose -f env/docker-compose.yml up -d --wait db valkey mailpit
 	go run ./cmd/gopress-site up $(SITE) --oracle
 
 example-compare:

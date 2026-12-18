@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gopress/gopress/internal/lifecycle"
+	"github.com/gopress/gopress/internal/version"
 )
 
 // Handler serves the /_gopress/ diagnostics, lifecycle waterfall, transpiler inspector, and live benchmark UI.
@@ -41,8 +42,9 @@ func (h *Handler) serveStatus(w http.ResponseWriter, _ *http.Request) {
 		rtStats = h.engine.Runtime.Stats()
 	}
 	writeJSON(w, map[string]any{
-		"engine":         "GoPress POC",
-		"db_driver":      h.engine.WPDB.Driver(),
+		"engine":          "GoPress " + version.Tag(),
+		"version":         version.Current(),
+		"db_driver":       h.engine.WPDB.Driver(),
 		"oracle_url":     h.engine.Cfg.OracleURL,
 		"site_url":       h.engine.Cfg.SiteURL,
 		"active_theme":   themeSlug,
@@ -94,7 +96,12 @@ func (h *Handler) serveBench(w http.ResponseWriter, r *http.Request) {
 		conc = rawC
 	}
 	gpRes := runSimpleBench(h.engine.Cfg.SiteURL+path, n, conc)
-	orRes := runSimpleBench(h.engine.Cfg.OracleURL+path, minBench(n, 20), minBench(conc, 4))
+	var orRes any
+	if h.engine.Cfg.OracleURL != "" {
+		orRes = runSimpleBench(h.engine.Cfg.OracleURL+path, minBench(n, 20), minBench(conc, 4))
+	} else {
+		orRes = map[string]any{"status": "offline", "hint": "Start with --oracle or `make example-oracle SITE=<id>` to benchmark against PHP 8.4 WordPress."}
+	}
 	writeJSON(w, map[string]any{
 		"path":        path,
 		"samples":     n,
@@ -249,7 +256,8 @@ const dashboardHTML = `<!doctype html>
   <div>
     <h1>GoPress <span class="pill">Go Core</span><span class="pill green">SliceVM .cas Sandbox</span></h1>
   </div>
-  <div>
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <a href="/wp-admin/" style="text-decoration:none"><button type="button">Open Admin SPA (/wp-admin/)</button></a>
     <button onclick="refreshAll()">Refresh Telemetry</button>
     <button class="primary" onclick="runBench()">Run Live Benchmark (GoPress vs PHP WP)</button>
   </div>
@@ -277,8 +285,19 @@ const dashboardHTML = `<!doctype html>
       <button onclick="goRoute('/feed/')">RSS Feed</button>
     </div>
     <div class="split">
-      <div><div style="margin-bottom:6px;font-size:13px;color:var(--green)">GoPress + SliceVM (<code>:8080</code>)</div><iframe id="gpFrame" src="/"></iframe></div>
-      <div><div style="margin-bottom:6px;font-size:13px;color:var(--amber)">Official PHP WordPress Oracle (<code>:8081</code>)</div><iframe id="orFrame" src="http://localhost:8081/"></iframe></div>
+      <div>
+        <div style="margin-bottom:6px;font-size:13px;color:var(--green)">GoPress + SliceVM (<code id="gpHostLabel"></code>)</div>
+        <iframe id="gpFrame" src="/"></iframe>
+      </div>
+      <div>
+        <div style="margin-bottom:6px;font-size:13px;color:var(--amber)">Official PHP WordPress Oracle (<code id="orHostLabel">checking...</code>)</div>
+        <iframe id="orFrame" src="about:blank"></iframe>
+        <div id="orOfflineBox" style="display:none;height:520px;border:1px dashed var(--border);border-radius:10px;background:#0b1120;color:var(--muted);padding:32px;box-sizing:border-box;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:10px">
+          <div style="font-size:16px;font-weight:700;color:var(--text)">PHP WordPress Oracle Not Started</div>
+          <div style="max-width:420px;font-size:13px;line-height:1.5">You booted GoPress in standalone SQLite mode. To compare side-by-side against Stock PHP 8.4 WordPress in Docker, run:</div>
+          <code style="background:#1e293b;color:#38bdf8;padding:8px 14px;border-radius:8px;font-size:12.5px">make example-oracle SITE=commerce</code>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -294,12 +313,34 @@ const dashboardHTML = `<!doctype html>
   </div>
 </main>
 <script>
-let oracleOrigin = "http://localhost:8081";
+let oracleOrigin = "";
+let oracleLoadedOnce = false;
+document.getElementById('gpHostLabel').textContent = window.location.host;
 function kv(k, v) { return '<div class="kv"><span>' + k + '</span><strong>' + v + '</strong></div>'; }
+
+function syncOracleFrame(routePath) {
+  const frame = document.getElementById('orFrame');
+  const offline = document.getElementById('orOfflineBox');
+  const lbl = document.getElementById('orHostLabel');
+  if (!oracleOrigin) {
+    lbl.textContent = 'offline';
+    frame.style.display = 'none';
+    offline.style.display = 'flex';
+    return;
+  }
+  try { lbl.textContent = new URL(oracleOrigin).host; } catch { lbl.textContent = oracleOrigin; }
+  offline.style.display = 'none';
+  frame.style.display = 'block';
+  frame.src = oracleOrigin.replace(/\/+$/, '') + (routePath || '/');
+}
 
 async function refreshAll() {
   const st = await (await fetch('/_gopress/api/status')).json();
-  oracleOrigin = st.oracle_url || oracleOrigin;
+  oracleOrigin = (st.oracle_url || '').replace(/\/+$/, '');
+  if (!oracleLoadedOnce) {
+    oracleLoadedOnce = true;
+    syncOracleFrame(document.getElementById('routeInput').value || '/');
+  }
   const sl = st.slicevm || {};
   const mc = st.memo_cache || {};
   document.getElementById('statusBox').innerHTML =
@@ -356,12 +397,12 @@ function goRoute(p) {
 function loadFrames() {
   const p = document.getElementById('routeInput').value || '/';
   document.getElementById('gpFrame').src = p;
-  document.getElementById('orFrame').src = oracleOrigin + p;
+  syncOracleFrame(p);
   setTimeout(refreshAll, 500);
 }
 async function runBench() {
   const box = document.getElementById('benchBox');
-  box.textContent = 'Running 25 requests against GoPress (:8080) and PHP WordPress (:8081)...';
+  box.textContent = 'Running benchmark against ' + window.location.host + (oracleOrigin ? ' and ' + oracleOrigin : ' (GoPress only)') + '...';
   const p = document.getElementById('routeInput').value || '/wp-json/wp/v2/posts';
   const res = await (await fetch('/_gopress/api/bench?path=' + encodeURIComponent(p))).json();
   box.textContent = JSON.stringify(res, null, 2);

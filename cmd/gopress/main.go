@@ -143,11 +143,20 @@ func main() {
 	}()
 
 	themeSlug, _ := engine.ActiveTheme()
+	baseURL := fmt.Sprintf("http://localhost%s", cfg.ListenAddr)
+	if cfg.SiteURL != "" {
+		baseURL = cfg.SiteURL
+	}
 	fmt.Printf("============================================================\n")
 	fmt.Printf("  %s\n", version.String())
-	fmt.Printf("  GoPress Server Ready:  http://localhost%s\n", cfg.ListenAddr)
-	fmt.Printf("  Showcase & Inspector:  http://localhost%s/_gopress/\n", cfg.ListenAddr)
-	fmt.Printf("  Oracle (PHP WP):       %s\n", cfg.OracleURL)
+	fmt.Printf("  GoPress Site:          %s/\n", baseURL)
+	fmt.Printf("  Admin SPA:             %s/wp-admin/  (admin / gopress_admin_pass)\n", baseURL)
+	fmt.Printf("  Showcase & Inspector:  %s/_gopress/\n", baseURL)
+	if cfg.OracleURL != "" {
+		fmt.Printf("  Oracle (PHP WP):       %s/\n", cfg.OracleURL)
+	} else {
+		fmt.Printf("  Oracle (PHP WP):       (not running — use --oracle or `make example-oracle`)\n")
+	}
 	fmt.Printf("  Active Theme:          %s | Plugins: %d\n", themeSlug, len(engine.ActivePlugins()))
 	fmt.Printf("============================================================\n")
 

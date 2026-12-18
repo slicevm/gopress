@@ -192,12 +192,32 @@ func (b *SliceBridge) Close() error {
 	return nil
 }
 
+var (
+	sliceRuntimeVerOnce sync.Once
+	sliceRuntimeVerStr  string
+)
+
+func detectedSliceVersionLabel(suffix string) string {
+	sliceRuntimeVerOnce.Do(func() {
+		_, ver := SliceVersion("")
+		ver = strings.TrimSpace(ver)
+		if ver == "" || ver == "unknown" {
+			sliceRuntimeVerStr = "SliceVM"
+		} else if strings.HasPrefix(strings.ToLower(ver), "slice") {
+			sliceRuntimeVerStr = ver
+		} else {
+			sliceRuntimeVerStr = "SliceVM v" + strings.TrimPrefix(ver, "v")
+		}
+	})
+	return sliceRuntimeVerStr + " (" + suffix + ")"
+}
+
 // Stats returns live SliceVM execution telemetry for the /_gopress/ dashboard.
 func (b *SliceBridge) Stats() map[string]any {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return map[string]any{
-		"runtime":         "SliceVM v0.15.5 (Zero-Stat BLAKE3 .cas)",
+		"runtime":         detectedSliceVersionLabel("Zero-Stat BLAKE3 .cas"),
 		"cas_bundle":      filepath.Base(b.casPath),
 		"fuel_limit":      b.policy.FuelLimit,
 		"memory_limit_mb": b.policy.MemoryBytes / (1024 * 1024),
