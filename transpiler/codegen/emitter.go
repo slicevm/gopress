@@ -283,6 +283,7 @@ type Emitter struct {
 	fileRep         report.FileReport
 	seenCalls       map[string]bool
 	seenUnsup       map[string]bool
+	seenBlocked     map[string]bool
 	tmpCounter      int
 	byRefKnown      bool
 	byRefFns        map[string]bool
@@ -432,6 +433,7 @@ func EmitModuleBodyJSWithIndex(file astbridge.FileAST, vfsPath string, byRefFns,
 		vfsPath:      vfsPath,
 		seenCalls:    make(map[string]bool),
 		seenUnsup:    make(map[string]bool),
+		seenBlocked:  make(map[string]bool),
 		byRefKnown:   byRefFns != nil && byRefMethods != nil,
 		byRefFns:     byRefFns,
 		byRefMethods: byRefMethods,
@@ -728,6 +730,13 @@ func (e *Emitter) recordUnsupported(nodeType string) {
 	if !e.seenUnsup[nodeType] {
 		e.seenUnsup[nodeType] = true
 		e.fileRep.UnsupportedNodes = append(e.fileRep.UnsupportedNodes, nodeType)
+	}
+}
+
+func (e *Emitter) recordSecurityBlocked(nodeType string) {
+	if !e.seenBlocked[nodeType] {
+		e.seenBlocked[nodeType] = true
+		e.fileRep.SecurityBlockedNodes = append(e.fileRep.SecurityBlockedNodes, nodeType)
 	}
 }
 

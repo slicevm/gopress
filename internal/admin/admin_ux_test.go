@@ -169,4 +169,34 @@ func TestMenuURLForPreservesQueryCarryingSlugs(t *testing.T) {
 	if gotSimple != "/wp-admin/admin.php?page=wpcf7-integration" {
 		t.Fatalf("menuURLFor(simple) = %q", gotSimple)
 	}
+
+	gotFull := menuURLFor(lifecycle.AdminMenuItem{
+		Slug:       "http://127.0.0.1:8099/wp-admin/admin.php?page=elementor-app&ver=4.0.0#/kit-library",
+		ParentSlug: "elementor",
+	})
+	if gotFull != "/wp-admin/admin.php?page=elementor-app&ver=4.0.0#/kit-library" {
+		t.Fatalf("menuURLFor(full-url) = %q", gotFull)
+	}
+}
+
+func TestEmbeddedNavigateBridgeAndLodashInit(t *testing.T) {
+	if !isNonPluginAdminURL("/wp-admin/edit.php?post_type=shop_coupon") {
+		t.Fatalf("expected edit.php?post_type=shop_coupon to be classified as non-plugin core SPA route")
+	}
+	if isNonPluginAdminURL("/wp-admin/admin.php?page=wc-settings") {
+		t.Fatalf("expected admin.php?page=wc-settings to be classified as plugin route")
+	}
+	if got := navTargetIDForMenuSlug("edit.php?post_type=elementor_library"); got != "cpt:elementor_library" {
+		t.Fatalf("navTargetIDForMenuSlug(cpt) = %q, want cpt:elementor_library", got)
+	}
+
+	var b strings.Builder
+	emitCoreScriptDeps(&b, []lifecycle.EnqueuedAsset{{Handle: "wc-admin-app", Src: "/app.js", Deps: []string{"lodash", "wp-date"}}}, "nonce123")
+	out := b.String()
+	if !strings.Contains(out, "window.lodash = _.noConflict();") {
+		t.Fatalf("expected lodash noConflict init script after lodash.min.js, got:\n%s", out)
+	}
+	if !strings.Contains(out, "wp.date.setSettings") {
+		t.Fatalf("expected wp-date settings init script, got:\n%s", out)
+	}
 }

@@ -578,7 +578,21 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       bridge.beginBatchRegistrations();
       try { ctx.callFn("do_action", ["init"]); } catch {}
       const preRestCbIds = new Set<string>(bridge.callbacksById.keys());
-      try { ctx.callFn("do_action", ["rest_api_init"]); } catch {}
+      const srvArr = ctx.getGlobal("_SERVER");
+      const prevReqUri = srvArr instanceof PhpArray ? srvArr.get("REQUEST_URI") : undefined;
+      if (srvArr instanceof PhpArray) srvArr.set("REQUEST_URI", "/wp-json/");
+      const wpGlob = ctx.getGlobal("wp");
+      const prevRestRoute = wpGlob && wpGlob.query_vars instanceof PhpArray ? wpGlob.query_vars.get("rest_route") : undefined;
+      if (wpGlob && wpGlob.query_vars instanceof PhpArray) wpGlob.query_vars.set("rest_route", "/");
+      try { ctx.callFn("do_action", ["rest_api_init", ctx.callFn("rest_get_server")]); } catch {}
+      if (wpGlob && wpGlob.query_vars instanceof PhpArray) {
+        if (prevRestRoute !== undefined) wpGlob.query_vars.set("rest_route", prevRestRoute);
+        else wpGlob.query_vars.unset("rest_route");
+      }
+      if (srvArr instanceof PhpArray) {
+        if (prevReqUri !== undefined) srvArr.set("REQUEST_URI", prevReqUri);
+        else srvArr.unset("REQUEST_URI");
+      }
       bridge.flushBatchRegistrations();
       // Record hooks added specifically by rest_api_init (e.g. rest_post_dispatch / Cart-Token / Nonce headers)
       // so live invoke_rest requests can re-attach them in O(1) without re-instantiating all REST controllers!
@@ -1498,7 +1512,21 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       }
       try { rCtx.callFn("do_action", ["init"]); } catch {}
       try { rCtx.callFn("do_action", ["wp_loaded"]); } catch {}
+      const rSrv = rCtx.getGlobal("_SERVER");
+      const rPrevUri = rSrv instanceof PhpArray ? rSrv.get("REQUEST_URI") : undefined;
+      if (rSrv instanceof PhpArray) rSrv.set("REQUEST_URI", "/wp-json/");
+      const rWpGlob = rCtx.getGlobal("wp");
+      const rPrevRR = rWpGlob && rWpGlob.query_vars instanceof PhpArray ? rWpGlob.query_vars.get("rest_route") : undefined;
+      if (rWpGlob && rWpGlob.query_vars instanceof PhpArray) rWpGlob.query_vars.set("rest_route", "/");
       try { rCtx.callFn("do_action", ["rest_api_init", rCtx.callFn("rest_get_server")]); } catch {}
+      if (rWpGlob && rWpGlob.query_vars instanceof PhpArray) {
+        if (rPrevRR !== undefined) rWpGlob.query_vars.set("rest_route", rPrevRR);
+        else rWpGlob.query_vars.unset("rest_route");
+      }
+      if (rSrv instanceof PhpArray) {
+        if (rPrevUri !== undefined) rSrv.set("REQUEST_URI", rPrevUri);
+        else rSrv.unset("REQUEST_URI");
+      }
       const rBootRestHooks: Array<{ tag: string; rec: any }> = [];
       for (const [tag, list] of rBridge.hooks.entries()) {
         for (const rec of list) {
@@ -1568,7 +1596,21 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       env.state.user = payload.user ?? null;
       try { env.ctx.callFn("do_action", ["init"]); } catch {}
       try { env.ctx.callFn("do_action", ["wp_loaded"]); } catch {}
+      const eSrv = env.ctx.getGlobal("_SERVER");
+      const ePrevUri = eSrv instanceof PhpArray ? eSrv.get("REQUEST_URI") : undefined;
+      if (eSrv instanceof PhpArray) eSrv.set("REQUEST_URI", "/wp-json/");
+      const eWpGlob = env.ctx.getGlobal("wp");
+      const ePrevRR = eWpGlob && eWpGlob.query_vars instanceof PhpArray ? eWpGlob.query_vars.get("rest_route") : undefined;
+      if (eWpGlob && eWpGlob.query_vars instanceof PhpArray) eWpGlob.query_vars.set("rest_route", "/");
       try { env.ctx.callFn("do_action", ["rest_api_init", env.ctx.callFn("rest_get_server")]); } catch {}
+      if (eWpGlob && eWpGlob.query_vars instanceof PhpArray) {
+        if (ePrevRR !== undefined) eWpGlob.query_vars.set("rest_route", ePrevRR);
+        else eWpGlob.query_vars.unset("rest_route");
+      }
+      if (eSrv instanceof PhpArray) {
+        if (ePrevUri !== undefined) eSrv.set("REQUEST_URI", ePrevUri);
+        else eSrv.unset("REQUEST_URI");
+      }
       env.ctx.resetOutput();
       env.ctx.resetPurityFlags();
       env.bridge.pendingRedirect = null;
@@ -2589,15 +2631,19 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
                 aBridge.adminMenus.find((m) => pred(m) && Boolean(m.cb)) ||
                 aBridge.adminMenus.find((m) => pred(m)) ||
                 null;
+              const baseMenu = findMenu((m) => m.slug === slug);
               menu =
                 (slugWithPath ? findMenu((m) => m.slug === slugWithPath) : null) ||
-                findMenu((m) => m.slug === slug) ||
+                baseMenu ||
                 findMenu((m) => m.slug.startsWith(`${slug}&`)) ||
                 null;
               if (!menu) {
                 return jsonResponse(serializeAdminResult());
               }
-              hookSuffix = menu.hookSuffix || `toplevel_page_${slug}`;
+              // Canonical WordPress wp-admin/admin.php: $page_hook & get_current_screen()->id always
+              // resolve from the base `$_GET['page']` slug (e.g. `woocommerce_page_wc-admin`), never
+              // from query-carrying submenu aliases like `wc-admin&path=/analytics/overview`.
+              hookSuffix = (baseMenu && baseMenu.hookSuffix) || menu.hookSuffix || `toplevel_page_${slug}`;
               const hasHookCbs = (aBridge.hooks.get(hookSuffix)?.length ?? 0) > 0;
               if (!menu.cb && !hasHookCbs) {
                 return jsonResponse(serializeAdminResult());

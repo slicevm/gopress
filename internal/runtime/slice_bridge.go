@@ -384,7 +384,7 @@ func (b *SliceBridge) InvokeREST(ctx context.Context, callbackID string, req *re
 		Data   any    `json:"data"`
 		Error  string `json:"error"`
 	}
-	err := b.callSlice(ctx, map[string]any{
+	rpcPayload := map[string]any{
 		"op":          "invoke_rest",
 		"rpc_url":     b.hostRPCURL,
 		"site_url":    b.engine.Cfg.SiteURL,
@@ -392,7 +392,11 @@ func (b *SliceBridge) InvokeREST(ctx context.Context, callbackID string, req *re
 		"callback_id": callbackID,
 		"request":     req,
 		"options":     b.engine.Options.Snapshot(),
-	}, &out)
+	}
+	if req != nil && req.User != nil {
+		rpcPayload["user"] = req.User
+	}
+	err := b.callSlice(ctx, rpcPayload, &out)
 	if err != nil {
 		return nil, err
 	}

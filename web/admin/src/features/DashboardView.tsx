@@ -69,7 +69,8 @@ export function DashboardView({
         <div>
           <h1 className="gp-page-title">Good to see you, {boot.user?.display_name || boot.user?.login}</h1>
           <p className="gp-page-subtitle">
-            GoPress Core + SliceVM v0.15.5 zero-trust sandbox running <strong>{boot.active_theme}</strong> with{' '}
+            GoPress Core + {String(boot.slicevm?.runtime || 'SliceVM')} zero-trust sandbox running{' '}
+            <strong>{boot.active_theme}</strong> with{' '}
             <strong>{boot.active_plugins.length} active plugins</strong>.
           </p>
         </div>

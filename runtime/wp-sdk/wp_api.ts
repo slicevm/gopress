@@ -433,6 +433,16 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     const list = PhpArray.from(deref(args)).values();
     return ctx.callFn("do_action", [tag, ...list]);
   });
+  ctx.defineFn("apply_filters_deprecated", (tag: string, args: any, _version = "", _replacement = "", _message = "") => {
+    const list = PhpArray.from(deref(args)).values();
+    if (!ctx.callFn("has_filter", [tag])) return list.length > 0 ? list[0] : null;
+    return ctx.callFn("apply_filters", [tag, ...list]);
+  });
+  ctx.defineFn("do_action_deprecated", (tag: string, args: any, _version = "", _replacement = "", _message = "") => {
+    if (!ctx.callFn("has_action", [tag])) return;
+    const list = PhpArray.from(deref(args)).values();
+    ctx.callFn("do_action", [tag, ...list]);
+  });
 
   // Only values that survive JSON IPC without losing PHP class prototypes/methods
   // (primitives, PhpArray, Array, plain objects) may cross sandbox boundaries via
@@ -1097,6 +1107,18 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
     });
     return obj;
   });
+  const deepWrapRestVal = (val: any): any => {
+    if (val === null || val === undefined || typeof val !== "object") return val;
+    if (val instanceof PhpArray) return val;
+    if (Array.isArray(val)) {
+      const out = new PhpArray();
+      for (const item of val) out.push(deepWrapRestVal(item));
+      return out;
+    }
+    const out = new PhpArray();
+    for (const [k, item] of Object.entries(val)) out.set(k, deepWrapRestVal(item));
+    return out;
+  };
   class WP_REST_Server_RT {
     static __php_meta = { n: "WP_REST_Server", p: "", i: [], f: 0, file: "", m: {}, pr: {} };
     static READABLE = "GET";
@@ -1110,6 +1132,131 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
         out.set(`/${r.namespace.replace(/^\/+|\/+$/g, "")}/${r.route.replace(/^\/+/, "")}`, new PhpArray());
       }
       return out;
+    }
+    dispatch(rawReq: any) {
+      let wpReq: WP_REST_Request_RT;
+      if (rawReq instanceof WP_REST_Request_RT) {
+        wpReq = rawReq;
+      } else {
+        const rawStr = phpStr(rawReq);
+        const qIdx = rawStr.indexOf("?");
+        const routePart = qIdx >= 0 ? rawStr.slice(0, qIdx) : rawStr;
+        const qsPart = qIdx >= 0 ? rawStr.slice(qIdx + 1) : "";
+        wpReq = new WP_REST_Request_RT("GET", routePart);
+        if (qsPart) {
+          const qp = new PhpArray();
+          for (const pair of qsPart.split("&")) {
+            if (!pair) continue;
+            const eq = pair.indexOf("=");
+            const k = decodeURIComponent((eq >= 0 ? pair.slice(0, eq) : pair).replace(/\+/g, " "));
+            const v = eq >= 0 ? decodeURIComponent(pair.slice(eq + 1).replace(/\+/g, " ")) : "";
+            qp.set(k, v);
+          }
+          wpReq.set_query_params(qp);
+        }
+      }
+      const method = phpStr(wpReq.get_method() || "GET").toUpperCase();
+      const route = "/" + phpStr(wpReq.get_route()).replace(/^\/+/, "");
+      // 1. Check in-sandbox registered REST routes first (zero RPC, avoids re-entrant deadlock)
+      if (method === "OPTIONS") {
+        let matchedNs = "";
+        const matchedMethods: string[] = [];
+        let schemaVal: any = null;
+        for (const r of bridge.restRoutes.values()) {
+          const fullPat = `/${r.namespace.replace(/^\/+|\/+$/g, "")}/${r.route.replace(/^\/+/, "")}`.replace(/\/+$/, "");
+          try {
+            const re = new RegExp(`^${fullPat.replace(/\(\?P<([A-Za-z_][A-Za-z0-9_]*)>/g, "(?<$1>")}/?$`);
+            if (!re.test(route)) continue;
+            matchedNs = r.namespace;
+            for (const m of r.methods) {
+              if (!matchedMethods.includes(m)) matchedMethods.push(m);
+            }
+            if (!schemaVal && r.schemaCb) {
+              schemaVal = ctx.callCallable(r.schemaCb, []);
+            }
+          } catch {}
+        }
+        if (matchedNs) {
+          const out = new PhpArray();
+          out.set("namespace", matchedNs);
+          out.set("methods", PhpArray.from(matchedMethods));
+          if (schemaVal !== null && schemaVal !== undefined) out.set("schema", schemaVal);
+          return new WP_REST_Response_RT(out, 200);
+        }
+      }
+      for (const r of bridge.restRoutes.values()) {
+        if (!r.methods.some((m) => m.toUpperCase() === method)) continue;
+        const fullPat = `/${r.namespace.replace(/^\/+|\/+$/g, "")}/${r.route.replace(/^\/+/, "")}`.replace(/\/+$/, "");
+        try {
+          const re = new RegExp(`^${fullPat.replace(/\(\?P<([A-Za-z_][A-Za-z0-9_]*)>/g, "(?<$1>")}/?$`);
+          const m = re.exec(route);
+          if (!m) continue;
+          if (m.groups) {
+            const up = new PhpArray();
+            for (const [gk, gv] of Object.entries(m.groups)) up.set(gk, gv ?? "");
+            wpReq.set_url_params(up);
+          }
+          if (r.args && typeof wpReq.set_default_params === "function") {
+            const defs = new PhpArray();
+            for (const [ak, av] of PhpArray.from(r.args).entries()) {
+              const spec = av instanceof PhpArray ? av : null;
+              if (spec && spec.has("default")) defs.set(ak, spec.get("default"));
+            }
+            if (defs.length > 0) wpReq.set_default_params(defs);
+          }
+          if (r.permissionCb) {
+            const perm = ctx.callCallable(r.permissionCb, [wpReq]);
+            if (perm instanceof WP_Error) {
+              return new WP_REST_Response_RT(PhpArray.from({ code: perm.get_error_code(), message: perm.get_error_message() }), 403);
+            }
+            if (perm === false || perm === null || perm === 0 || perm === "") {
+              const st = phpInt(ctx.callFn("rest_authorization_required_code")) || 403;
+              return new WP_REST_Response_RT(PhpArray.from({ code: "rest_forbidden", message: "Sorry, you are not allowed to do that." }), st);
+            }
+          }
+          const raw = ctx.callCallable(r.cb, [wpReq]);
+          if (raw instanceof WP_REST_Response_RT) return raw;
+          if (raw instanceof WP_Error) {
+            return new WP_REST_Response_RT(PhpArray.from({ code: raw.get_error_code(), message: raw.get_error_message() }), 400);
+          }
+          return new WP_REST_Response_RT(raw, 200);
+        } catch {}
+      }
+      // 2. Delegate to GoPress Core REST server (e.g. /wp/v2/users/me, /wp/v2/types, /wp/v2/posts, ...)
+      const qPlain = wpReq.get_query_params().toPlain();
+      const bPlain = wpReq.get_body_params().toPlain();
+      const hostRes = bridge.callHost("rest_do_request", {
+        method,
+        route,
+        query: qPlain && typeof qPlain === "object" ? qPlain : {},
+        body: bPlain && typeof bPlain === "object" ? bPlain : {},
+      });
+      const st = Number(hostRes?.status ?? 404) || 404;
+      const wrappedData = deepWrapRestVal(hostRes?.data ?? null);
+      if (route === "/wp/v2/users/me" && st === 200 && wrappedData instanceof PhpArray) {
+        try {
+          const curUser = ctx.callFn("wp_get_current_user");
+          if (curUser && curUser.allcaps instanceof PhpArray) {
+            const capsArr = wrappedData.get("capabilities") instanceof PhpArray ? wrappedData.get("capabilities") : new PhpArray();
+            for (const [ck, cv] of curUser.allcaps.entries()) {
+              if (cv) capsArr.set(ck, true);
+            }
+            wrappedData.set("capabilities", capsArr);
+          }
+        } catch {}
+      }
+      const hdrs = deepWrapRestVal(hostRes?.headers ?? {});
+      const resp = new WP_REST_Response_RT(wrappedData, st, hdrs);
+      try {
+        const filtered = ctx.callFn("apply_filters", ["rest_post_dispatch", resp, this, wpReq]);
+        if (filtered instanceof WP_REST_Response_RT) return filtered;
+      } catch {}
+      return resp;
+    }
+    response_to_data(response: any, _embed: any = false) {
+      if (response instanceof WP_REST_Response_RT) return response.get_data();
+      if (response && typeof response.get_data === "function") return response.get_data();
+      return response;
     }
   }
   class WP_REST_Response_RT {
@@ -1316,13 +1463,167 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
       this.rest_base = this.taxonomy;
     }
   }
+  class WP_REST_Users_Controller_RT extends WP_REST_Controller_RT {
+    static __php_meta = { n: "WP_REST_Users_Controller", p: "WP_REST_Controller", i: [], f: 0, file: "", m: {}, pr: {} };
+    constructor() {
+      super();
+      this.namespace = "wp/v2";
+      this.rest_base = "users";
+    }
+    prepare_item_for_response(user: any, request: any) {
+      const uid = Number(user?.ID ?? user?.id ?? 0) || 0;
+      const rolesArr = user?.roles instanceof PhpArray ? user.roles : PhpArray.from(user?.roles ?? []);
+      const capsArr = new PhpArray();
+      if (user?.allcaps instanceof PhpArray) {
+        for (const [ck, cv] of user.allcaps.entries()) {
+          if (cv) capsArr.set(ck, true);
+        }
+      }
+      if (user?.caps instanceof PhpArray) {
+        for (const [ck, cv] of user.caps.entries()) {
+          if (cv) capsArr.set(ck, true);
+        }
+      }
+      const isSuperAdmin = Boolean(
+        capsArr.get("manage_options") ||
+          rolesArr.values().includes("administrator"),
+      );
+      const data = new PhpArray();
+      data.set("id", uid);
+      data.set("username", phpStr(user?.user_login ?? user?.login ?? ""));
+      data.set("name", phpStr(user?.display_name ?? user?.user_login ?? ""));
+      data.set("first_name", phpStr(ctx.callFn("get_user_meta", [uid, "first_name", true]) || ""));
+      data.set("last_name", phpStr(ctx.callFn("get_user_meta", [uid, "last_name", true]) || ""));
+      data.set("email", phpStr(user?.user_email ?? user?.email ?? ""));
+      data.set("url", phpStr(user?.user_url ?? user?.url ?? ""));
+      data.set("slug", phpStr(user?.user_nicename ?? user?.nicename ?? user?.user_login ?? ""));
+      data.set("roles", rolesArr);
+      data.set("capabilities", capsArr);
+      data.set("extra_capabilities", user?.caps instanceof PhpArray ? user.caps : capsArr);
+      data.set("is_super_admin", isSuperAdmin);
+      data.set("meta", new PhpArray());
+      data.set("avatar_urls", PhpArray.from({ "24": "", "48": "", "96": "" }));
+      const resp = new WP_REST_Response_RT(data, 200);
+      try {
+        const filtered = ctx.callFn("apply_filters", ["rest_prepare_user", resp, user, request]);
+        if (filtered instanceof WP_REST_Response_RT) return filtered;
+      } catch {}
+      return resp;
+    }
+    get_current_item(request: any) {
+      const cur = ctx.callFn("wp_get_current_user");
+      if (!cur || !cur.exists || !cur.exists()) {
+        return new WP_Error("rest_not_logged_in", "You are not currently logged in.", PhpArray.from({ status: 401 }));
+      }
+      return this.prepare_item_for_response(cur, request);
+    }
+    get_item(request: any) {
+      const id = phpInt(request?.get_param ? request.get_param("id") : 0);
+      const u = id > 0 ? ctx.callFn("get_userdata", [id]) : false;
+      if (!u) {
+        return new WP_Error("rest_user_invalid_id", "Invalid user ID.", PhpArray.from({ status: 404 }));
+      }
+      return this.prepare_item_for_response(u, request);
+    }
+    get_items(request: any) {
+      const cur = ctx.callFn("wp_get_current_user");
+      const out = new PhpArray();
+      if (cur && cur.exists && cur.exists()) {
+        out.push(this.prepare_item_for_response(cur, request).get_data());
+      }
+      return new WP_REST_Response_RT(out, 200);
+    }
+  }
   ctx.defineClass("WP_REST_Server", WP_REST_Server_RT);
   ctx.defineClass("WP_REST_Response", WP_REST_Response_RT);
   ctx.defineClass("WP_REST_Request", WP_REST_Request_RT);
   ctx.defineClass("WP_REST_Controller", WP_REST_Controller_RT);
   ctx.defineClass("WP_REST_Posts_Controller", WP_REST_Posts_Controller_RT);
   ctx.defineClass("WP_REST_Terms_Controller", WP_REST_Terms_Controller_RT);
-  ctx.defineFn("rest_get_server", () => new WP_REST_Server_RT());
+  ctx.defineClass("WP_REST_Users_Controller", WP_REST_Users_Controller_RT);
+
+  // WordPress Core global $wp singleton (wp-includes/class-wp.php)
+  class WP_Core_RT {
+    static __php_meta = { n: "WP", p: "", i: [], f: 0, file: "", m: {}, pr: {} };
+    public_query_vars: PhpArray = new PhpArray();
+    private_query_vars: PhpArray = new PhpArray();
+    extra_query_vars: PhpArray = new PhpArray();
+    query_vars: PhpArray = new PhpArray();
+    query_string = "";
+    request = "";
+    matched_rule = "";
+    matched_query = "";
+    did_permalink = true;
+    add_query_var(qv: string) {
+      const k = phpStr(qv);
+      if (k && !this.public_query_vars.values().includes(k)) this.public_query_vars.push(k);
+    }
+    remove_query_var(qv: string) {
+      const k = phpStr(qv);
+      const next = new PhpArray();
+      for (const v of this.public_query_vars.values()) {
+        if (phpStr(v) !== k) next.push(v);
+      }
+      this.public_query_vars = next;
+    }
+    set_query_var(key: string, value: any) { this.query_vars.set(phpStr(key), value); }
+  }
+  ctx.defineClass("WP", WP_Core_RT);
+  ctx.setGlobal("wp", new WP_Core_RT());
+  ctx.defineFn("rest_get_server", () => {
+    let srv = ctx.getGlobal("wp_rest_server");
+    if (!srv || !(srv instanceof WP_REST_Server_RT)) {
+      srv = new WP_REST_Server_RT();
+      ctx.setGlobal("wp_rest_server", srv);
+    }
+    if ((bridge.didActionCounts.get("rest_api_init") ?? 0) === 0) {
+      const wpGlob = ctx.getGlobal("wp");
+      const prevRR = wpGlob && wpGlob.query_vars instanceof PhpArray ? wpGlob.query_vars.get("rest_route") : undefined;
+      if (wpGlob && wpGlob.query_vars instanceof PhpArray) wpGlob.query_vars.set("rest_route", "/");
+      try {
+        ctx.callFn("do_action", ["rest_api_init", srv]);
+      } finally {
+        if (wpGlob && wpGlob.query_vars instanceof PhpArray) {
+          if (prevRR !== undefined) wpGlob.query_vars.set("rest_route", prevRR);
+          else wpGlob.query_vars.unset("rest_route");
+        }
+      }
+    }
+    return srv;
+  });
+  ctx.defineFn("rest_do_request", (req: any) => ctx.callFn("rest_get_server").dispatch(req));
+  ctx.defineFn("rest_preload_api_request", (memo: any, pathSpec: any) => {
+    const out = memo instanceof PhpArray ? memo : PhpArray.from(deref(memo));
+    let method = "GET";
+    let pathStr = "";
+    if (pathSpec instanceof PhpArray) {
+      pathStr = phpStr(pathSpec.get(0) ?? "");
+      method = phpStr(pathSpec.get(1) ?? "GET").toUpperCase();
+    } else {
+      pathStr = phpStr(pathSpec);
+    }
+    if (!pathStr) return out;
+    const srv = ctx.callFn("rest_get_server");
+    const qIdx = pathStr.indexOf("?");
+    const reqObj = new WP_REST_Request_RT(method, qIdx >= 0 ? pathStr.slice(0, qIdx) : pathStr);
+    if (qIdx >= 0) {
+      const qp = new PhpArray();
+      for (const pair of pathStr.slice(qIdx + 1).split("&")) {
+        if (!pair) continue;
+        const eq = pair.indexOf("=");
+        const k = decodeURIComponent((eq >= 0 ? pair.slice(0, eq) : pair).replace(/\+/g, " "));
+        const v = eq >= 0 ? decodeURIComponent(pair.slice(eq + 1).replace(/\+/g, " ")) : "";
+        qp.set(k, v);
+      }
+      reqObj.set_query_params(qp);
+    }
+    const resp = srv.dispatch(reqObj);
+    const entry = new PhpArray();
+    entry.set("body", srv.response_to_data(resp, false));
+    entry.set("headers", resp.get_headers());
+    out.set(pathStr, entry);
+    return out;
+  });
   ctx.defineFn("rest_get_url_prefix", () => phpStr(ctx.callFn("apply_filters", ["rest_url_prefix", "wp-json"])) || "wp-json");
   ctx.defineFn("rest_authorization_required_code", () => (ctx.callFn("is_user_logged_in") ? 403 : 401));
   ctx.defineFn("rest_validate_request_arg", () => true);
@@ -1348,6 +1649,7 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
   );
   ctx.defineFn("register_rest_route", (ns: string, route: string, args: any) => {
     const a = PhpArray.from(deref(args));
+    const schemaCb = a.has("schema") ? a.get("schema") : null;
     const configs: PhpArray[] = a.has("callback") ? [a] : a.values().map((v) => PhpArray.from(deref(v))).filter((c) => c.has("callback"));
     for (const cfg of configs) {
       const rawMethods = cfg.get("methods") ?? "GET";
@@ -1356,7 +1658,8 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
         : phpStr(rawMethods).split(",").map((m) => m.trim()).filter(Boolean);
       const permCb = cfg.has("permission_callback") ? cfg.get("permission_callback") : null;
       const routeArgs = cfg.has("args") ? cfg.get("args") : null;
-      const cbId = bridge.registerRestRoute(phpStr(ns), phpStr(route), methods, cfg.get("callback"), permCb, routeArgs);
+      const effSchema = cfg.has("schema") ? cfg.get("schema") : schemaCb;
+      const cbId = bridge.registerRestRoute(phpStr(ns), phpStr(route), methods, cfg.get("callback"), permCb, routeArgs, effSchema);
       bridge.callHostOnce(`rest:${phpStr(ns)}:${phpStr(route)}:${methods.join(",")}`, "register_rest_route", { namespace: phpStr(ns), route: phpStr(route), methods, callback_id: cbId });
     }
     return true;

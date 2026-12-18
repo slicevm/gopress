@@ -21,7 +21,9 @@ export function App() {
   const [error, setError] = useState('');
   const [activeNav, setActiveNav] = useState<NavSection>('dashboard');
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem('gp_theme') === 'dark');
-  const [copilotOpen, setCopilotOpen] = useState(true);
+  const [copilotOpen, setCopilotOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1440 : false
+  );
   const [agentMode, setAgentMode] = useState<AgentMode>('admin');
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -53,6 +55,76 @@ export function App() {
     document.documentElement.setAttribute('data-theme', darkMode ? 'dark' : 'light');
     localStorage.setItem('gp_theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
+
+  const navigateFromWpAdminUrl = useCallback((rawUrl: string) => {
+    try {
+      const u = new URL(rawUrl, window.location.origin);
+      const rel = u.pathname.replace(/^\/wp-admin\/?/, '');
+      const page = u.searchParams.get('page');
+      if (page) {
+        const extra = new URLSearchParams(u.searchParams);
+        extra.delete('page');
+        extra.delete('embedded');
+        extra.delete('theme');
+        extra.delete('_r');
+        const rest = extra.toString();
+        const slug = rest ? `${page}&${rest}` : page;
+        setActiveNav(`plugin:${slug}${u.hash || ''}` as NavSection);
+        return;
+      }
+      switch (rel) {
+        case '':
+        case 'index.php':
+          setActiveNav('dashboard');
+          return;
+        case 'upload.php':
+          setActiveNav('media');
+          return;
+        case 'edit-comments.php':
+          setActiveNav('comments');
+          return;
+        case 'themes.php':
+          setActiveNav('themes');
+          return;
+        case 'plugins.php':
+          setActiveNav('plugins');
+          return;
+        case 'users.php':
+          setActiveNav('users');
+          return;
+        case 'tools.php':
+          setActiveNav('tools');
+          return;
+        case 'options-general.php':
+          setActiveNav('settings');
+          return;
+        case 'edit.php':
+        case 'post-new.php': {
+          const pt = u.searchParams.get('post_type') || 'post';
+          if (pt === 'post') setActiveNav('posts');
+          else if (pt === 'page') setActiveNav('pages');
+          else setActiveNav(`cpt:${pt}` as NavSection);
+          return;
+        }
+        default:
+          setActiveNav('dashboard');
+      }
+    } catch {
+      setActiveNav('dashboard');
+    }
+  }, []);
+
+  useEffect(() => {
+    function onMsg(ev: MessageEvent) {
+      if (ev.origin !== window.location.origin) return;
+      const d = ev.data;
+      if (d && d.type === 'gopress-admin-navigate' && typeof d.url === 'string' && d.url) {
+        navigateFromWpAdminUrl(d.url);
+      }
+    }
+    window.addEventListener('message', onMsg);
+    return () => window.removeEventListener('message', onMsg);
+  }, [navigateFromWpAdminUrl]);
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -250,7 +322,13 @@ export function App() {
         {activeNav === 'plugins' && (
           <PluginsView
             adminMenus={boot.admin_menus || []}
-            onOpenPluginScreen={(slug) => setActiveNav(`plugin:${slug}`)}
+            onOpenPluginScreen={(slug) => {
+              if (/^(edit|post-new|upload|edit-comments|themes|plugins|users|tools|options-general|index)\.php/i.test(slug)) {
+                navigateFromWpAdminUrl(`/wp-admin/${slug}`);
+              } else {
+                setActiveNav(`plugin:${slug}`);
+              }
+            }}
             onToast={pushToast}
             onRefreshBoot={loadBootstrap}
           />
@@ -261,7 +339,13 @@ export function App() {
             menuGroups={boot.menu_groups || []}
             adminMenus={boot.admin_menus || []}
             darkMode={darkMode}
-            onSelectScreen={(slug) => setActiveNav(`plugin:${slug}`)}
+            onSelectScreen={(slug) => {
+              if (/^(edit|post-new|upload|edit-comments|themes|plugins|users|tools|options-general|index)\.php/i.test(slug)) {
+                navigateFromWpAdminUrl(`/wp-admin/${slug}`);
+              } else {
+                setActiveNav(`plugin:${slug}`);
+              }
+            }}
             onBackToPlugins={() => setActiveNav('plugins')}
           />
         )}

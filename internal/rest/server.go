@@ -240,6 +240,63 @@ func (s *Server) ServeREST(ctx context.Context, restRoute string, w http.Respons
 	})
 }
 
+// DispatchInternal executes a registered REST route directly inside Go without an HTTP loopback
+// (powers WordPress's rest_do_request() and WP_REST_Server::dispatch() inside SliceVM).
+func (s *Server) DispatchInternal(ctx context.Context, req *Request) (*Response, error) {
+	if req == nil {
+		return &Response{Status: 400, Data: map[string]any{"code": "rest_invalid_request", "message": "Empty REST request."}}, nil
+	}
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	route := "/" + strings.TrimLeft(strings.TrimSpace(req.Route), "/")
+	if req.Params == nil {
+		req.Params = map[string]string{}
+	}
+	if req.Query == nil {
+		req.Query = map[string]string{}
+	}
+	if req.Body == nil {
+		req.Body = map[string]any{}
+	}
+	if req.Headers == nil {
+		req.Headers = map[string]string{}
+	}
+
+	s.mu.RLock()
+	routes := make([]RouteEntry, len(s.routes))
+	copy(routes, s.routes)
+	s.mu.RUnlock()
+
+	for _, entry := range routes {
+		if !methodAllowed(method, entry.Methods) {
+			continue
+		}
+		m := entry.Regex.FindStringSubmatch(route)
+		if m == nil {
+			continue
+		}
+		names := entry.Regex.SubexpNames()
+		for i, name := range names {
+			if i > 0 && name != "" && i < len(m) {
+				req.Params[name] = m[i]
+			}
+		}
+		if entry.Handler != nil {
+			return entry.Handler(ctx, req)
+		}
+	}
+	return &Response{
+		Status: http.StatusNotFound,
+		Data: map[string]any{
+			"code":    "rest_no_route",
+			"message": "No route was found matching the URL and request method.",
+			"data":    map[string]any{"status": 404},
+		},
+	}, nil
+}
+
 func (s *Server) buildDiscoveryIndex(ctx context.Context) map[string]any {
 	s.mu.RLock()
 	routesMap := make(map[string]any, len(s.routes))
@@ -383,6 +440,46 @@ func (s *Server) registerCoreV2Routes() {
 			}
 		}
 		return &Response{Status: 200, Data: out}, nil
+	})
+	// GET / POST / PUT / PATCH /wp/v2/users/me (standard WP Core REST endpoint used by @wordpress/core-data, Gutenberg, WooCommerce Admin, Elementor)
+	serializeUser := func(u *auth.User) map[string]any {
+		caps := u.Capabilities
+		if caps == nil {
+			caps = map[string]bool{}
+		}
+		roles := u.Roles
+		if roles == nil {
+			roles = []string{}
+		}
+		return map[string]any{
+			"id":             u.ID,
+			"name":           u.DisplayName,
+			"username":       u.Login,
+			"slug":           u.Nicename,
+			"url":            u.URL,
+			"email":          u.Email,
+			"roles":          roles,
+			"capabilities":   caps,
+			"is_super_admin": u.Can("manage_options"),
+			"meta":           map[string]any{},
+			"avatar_urls": map[string]string{
+				"24": "",
+				"48": "",
+				"96": "",
+			},
+		}
+	}
+	_ = s.RegisterRoute("wp/v2", "/users/me", []string{"GET", "POST", "PUT", "PATCH"}, func(_ context.Context, req *Request) (*Response, error) {
+		if req.User == nil || req.User.ID == 0 {
+			return &Response{Status: 401, Data: map[string]any{"code": "rest_not_logged_in", "message": "You are not currently logged in."}}, nil
+		}
+		return &Response{Status: 200, Data: serializeUser(req.User)}, nil
+	})
+	_ = s.RegisterRoute("wp/v2", "/users", []string{"GET"}, func(_ context.Context, req *Request) (*Response, error) {
+		if req.User != nil && req.User.ID > 0 {
+			return &Response{Status: 200, Data: []map[string]any{serializeUser(req.User)}}, nil
+		}
+		return &Response{Status: 200, Data: []map[string]any{}}, nil
 	})
 }
 

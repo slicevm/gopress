@@ -547,6 +547,43 @@ export function installFormattingAPI(ctx: PhpContext, bridge: HostBridge, state:
   ctx.defineFn("_x", (text: any, context: any, domain = "default") => translateWithCtx(text, context, domain));
   ctx.defineFn("_n", (single: any, plural: any, num: any, domain = "default") => translatePlural(single, plural, num, domain));
   ctx.defineFn("_nx", (single: any, plural: any, num: any, context: any, domain = "default") => translatePlural(single, plural, num, domain, context));
+  ctx.defineFn("_n_noop", (singular: any, plural: any, domain: any = null) => {
+    const s = phpStr(singular);
+    const p = phpStr(plural);
+    const d = domain == null ? null : phpStr(domain);
+    const out = new PhpArray();
+    out.set(0, s);
+    out.set(1, p);
+    out.set("singular", s);
+    out.set("plural", p);
+    out.set("context", null);
+    out.set("domain", d);
+    return out;
+  });
+  ctx.defineFn("_nx_noop", (singular: any, plural: any, context: any, domain: any = null) => {
+    const s = phpStr(singular);
+    const p = phpStr(plural);
+    const c = context == null ? null : phpStr(context);
+    const d = domain == null ? null : phpStr(domain);
+    const out = new PhpArray();
+    out.set(0, s);
+    out.set(1, p);
+    out.set("singular", s);
+    out.set("plural", p);
+    out.set("context", c);
+    out.set("domain", d);
+    return out;
+  });
+  ctx.defineFn("translate_nooped_plural", (noopedPlural: any, count: any, domain = "default") => {
+    if (!noopedPlural || typeof noopedPlural !== "object") return "";
+    const getField = (k: string | number) =>
+      noopedPlural instanceof PhpArray ? noopedPlural.get(k) : (noopedPlural as any)[k];
+    const singular = getField("singular") ?? getField(0) ?? "";
+    const plural = getField("plural") ?? getField(1) ?? singular;
+    const context = getField("context");
+    const dom = getField("domain") || domain || "default";
+    return translatePlural(singular, plural, count, dom, context != null && context !== "" ? phpStr(context) : undefined);
+  });
   ctx.defineFn("_e", (text: any, domain = "default") => ctx.echo(translate(text, domain)));
   ctx.defineFn("_ex", (text: any, context: any, domain = "default") => ctx.echo(translateWithCtx(text, context, domain)));
   ctx.defineFn("esc_html__", (text: any, domain = "default") => escHtml(translate(text, domain)));

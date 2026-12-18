@@ -347,8 +347,15 @@ func emitCoreScriptDeps(b *strings.Builder, scripts []lifecycle.EnqueuedAsset, r
 		if def.Src != "" {
 			fmt.Fprintf(b, `<script src="%s" id="%s-js"></script>`+"\n", content.EscAttr(def.Src), content.EscAttr(handle))
 		}
-		// Mirror WordPress core script-loader.php initialization for wp-api-fetch
-		if handle == "wp-api-fetch" {
+		// Mirror WordPress core script-loader.php inline initializations
+		switch handle {
+		case "lodash":
+			b.WriteString(`<script id="lodash-js-after">window.lodash = _.noConflict();</script>` + "\n")
+		case "wp-i18n":
+			b.WriteString(`<script id="wp-i18n-js-after">if(window.wp&&window.wp.i18n&&window.wp.i18n.setLocaleData){window.wp.i18n.setLocaleData({'text direction\u0004ltr':['ltr']});}</script>` + "\n")
+		case "wp-date":
+			b.WriteString(`<script id="wp-date-js-after">if(window.wp&&window.wp.date&&window.wp.date.setSettings){window.wp.date.setSettings({l10n:{locale:"en_US",months:["January","February","March","April","May","June","July","August","September","October","November","December"],monthsShort:["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"],weekdays:["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"],weekdaysShort:["Sun","Mon","Tue","Wed","Thu","Fri","Sat"],meridiem:{am:"am",pm:"pm",AM:"AM",PM:"PM"},relative:{future:"%s from now",past:"%s ago",s:"a second",ss:"%d seconds",m:"a minute",mm:"%d minutes",h:"an hour",hh:"%d hours",d:"a day",dd:"%d days",M:"a month",MM:"%d months",y:"a year",yy:"%d years"},startOfWeek:1},formats:{time:"g:i a",date:"F j, Y",datetime:"F j, Y g:i a",datetimeAbbreviated:"M j, Y g:i a"},timezone:{offset:0,offsetFormatted:"0",string:"UTC",abbr:"UTC"}});}</script>` + "\n")
+		case "wp-api-fetch":
 			fmt.Fprintf(b, `<script id="wp-api-fetch-js-after">if(window.wp&&window.wp.apiFetch){window.wp.apiFetch.use(window.wp.apiFetch.createRootURLMiddleware("/wp-json/"));window.wp.apiFetch.nonceMiddleware=window.wp.apiFetch.createNonceMiddleware(%q);window.wp.apiFetch.use(window.wp.apiFetch.nonceMiddleware);window.wp.apiFetch.nonceEndpoint="/wp-admin/admin-ajax.php?action=rest-nonce";}</script>`+"\n", restNonce)
 		}
 	}
@@ -638,7 +645,29 @@ func renderEmbeddedPluginScreen(siteName, pageTitle, restNonce, noticesHTML, bod
   .widefat thead th, .wp-list-table thead th, .widefat tfoot th, .wp-list-table tfoot th { background: var(--wp-surface-alt); font-weight: 600; color: var(--wp-text); }
   .striped > tbody > :nth-child(odd) { background: var(--wp-surface-alt); }
   .tablenav { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+  .tablenav .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+  .tablenav select { min-width: 120px; }
   .search-box { float: right; margin: 0 0 10px; display: flex; gap: 6px; }
+  /* WordPress core 2-column taxonomy/attribute admin forms (#col-container, .form-wrap, .form-field) */
+  #col-container { display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; margin-top: 12px; }
+  #col-left { flex: 0 0 360px; max-width: 100%%; order: 1; }
+  #col-right { flex: 1 1 480px; min-width: 0; order: 2; }
+  #col-left .col-wrap, #col-right .col-wrap { padding: 0; }
+  .form-wrap { background: var(--wp-surface); border: 1px solid var(--wp-border); border-radius: 8px; padding: 18px 20px; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+  .form-wrap h2 { margin: 0 0 10px; font-size: 16px; }
+  .form-wrap p { color: var(--wp-muted); font-size: 12.5px; margin: 4px 0 12px; }
+  .form-wrap .form-field { margin: 0 0 16px; }
+  .form-wrap .form-field label { display: block; font-weight: 600; font-size: 13px; color: var(--wp-text); margin-bottom: 5px; }
+  .form-wrap .form-field input[type="text"],
+  .form-wrap .form-field input[type="email"],
+  .form-wrap .form-field input[type="url"],
+  .form-wrap .form-field input[type="number"],
+  .form-wrap .form-field select,
+  .form-wrap .form-field textarea { width: 100%%; display: block; }
+  .form-wrap .form-field input[type="checkbox"] { width: auto; display: inline-block; margin-right: 6px; vertical-align: middle; }
+  .form-wrap .form-field label:has(input[type="checkbox"]) { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; cursor: pointer; }
+  .form-wrap .form-field .description, .form-wrap .form-field p { margin: 5px 0 0; font-size: 12px; color: var(--wp-muted); }
+  @media (max-width: 900px) { #col-left, #col-right { flex: 1 1 100%%; } }
   .row-actions { font-size: 12px; color: var(--wp-muted); margin-top: 4px; }
   .button, .button-secondary, .button-primary, input[type="submit"], button.button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer; border: 1px solid var(--wp-primary); line-height: 1.4; text-decoration: none; }
   .button, .button-secondary { background: var(--wp-surface); color: var(--wp-primary); }
@@ -677,8 +706,18 @@ func renderEmbeddedPluginScreen(siteName, pageTitle, restNonce, noticesHTML, bod
 %s
 </head>
 <body class="wp-admin wp-core-ui gopress-embedded-screen">
+<div id="wpwrap">
+<div id="adminmenumain" role="navigation" aria-label="Main menu" style="display:none"><div id="adminmenuback"></div><div id="adminmenuwrap"><ul id="adminmenu"></ul></div></div>
+<div id="wpcontent">
+<div id="wpadminbar" style="display:none"></div>
+<div id="wpbody" role="main">
+<div id="wpbody-content">
 <div class="wp-notices">%s</div>
 %s
+</div>
+</div>
+</div>
+</div>
 %s
 <script>
 (function(){
@@ -695,11 +734,31 @@ func renderEmbeddedPluginScreen(siteName, pageTitle, restNonce, noticesHTML, bod
       return u.pathname + u.search + u.hash;
     } catch (e) { return rawUrl; }
   }
+  function isCoreSpaAdminUrl(u) {
+    var rel = u.pathname.replace(/^\/wp-admin\/?/, "");
+    if (!rel) return true;
+    if (rel === "admin.php" || rel === "admin-post.php" || rel === "options.php") return false;
+    if (u.searchParams.get("page")) return false;
+    var act = (u.searchParams.get("action") || "").trim();
+    if ((rel === "post.php" || rel === "edit.php") && act && ["edit","post","editpost","trash","untrash","delete"].indexOf(act) === -1) return false;
+    return true;
+  }
   document.addEventListener("click", function(ev) {
     var a = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
     if (!a || a.target === "_blank") return;
-    var next = ensureEmbedded(a.getAttribute("href"));
-    if (next && next !== a.getAttribute("href")) a.setAttribute("href", next);
+    var raw = a.getAttribute("href");
+    if (raw && !raw.startsWith("#") && !raw.startsWith("javascript:")) {
+      try {
+        var u = new URL(raw, window.location.origin);
+        if (u.origin === window.location.origin && u.pathname.startsWith("/wp-admin/") && isCoreSpaAdminUrl(u) && window.parent && window.parent !== window) {
+          ev.preventDefault();
+          window.parent.postMessage({ type: "gopress-admin-navigate", url: u.pathname + u.search + u.hash }, window.location.origin);
+          return;
+        }
+      } catch (e) {}
+    }
+    var next = ensureEmbedded(raw);
+    if (next && next !== raw) a.setAttribute("href", next);
   }, true);
   document.addEventListener("submit", function(ev) {
     var form = ev.target;

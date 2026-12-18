@@ -742,14 +742,18 @@ func (h *Handler) handlePluginPage(ctx context.Context, w http.ResponseWriter, r
 				w.Header().Set(hdr.Name, hdr.Value)
 			}
 		}
-		// Handle plugin redirects (e.g. after POST form save)
+		// Handle plugin redirects (e.g. after POST form save, or legacy slug -> CPT redirect like coupons-moved -> edit.php?post_type=shop_coupon)
 		if res.Redirect != nil && res.Redirect.Location != "" {
+			h.engine.PurgePageCache()
+			if embedded && isNonPluginAdminURL(res.Redirect.Location) {
+				renderEmbeddedNavigateBridge(w, res.Redirect.Location)
+				return
+			}
 			status := res.Redirect.Status
 			if status < 300 || status >= 400 {
 				status = http.StatusFound
 			}
 			loc := preserveEmbeddedQuery(res.Redirect.Location, embedded, themeParam)
-			h.engine.PurgePageCache()
 			http.Redirect(w, r, loc, status)
 			return
 		}

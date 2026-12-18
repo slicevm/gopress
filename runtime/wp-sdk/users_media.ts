@@ -73,6 +73,14 @@ export function installUsersAndMediaAPI(ctx: PhpContext, bridge: HostBridge, sta
     get_role(role: string) { return this.role_objects.get(phpStr(role)) ?? null; }
     is_role(role: string) { return this.role_names.has(phpStr(role)); }
     get_names() { return this.role_names; }
+    add_cap(role: string, cap: string, grant = true) {
+      const r = this.get_role(role);
+      if (r) r.add_cap(cap, grant);
+    }
+    remove_cap(role: string, cap: string) {
+      const r = this.get_role(role);
+      if (r) r.remove_cap(cap);
+    }
   }
   ctx.defineClass("WP_Role", WP_Role_RT);
   ctx.defineClass("WP_Roles", WP_Roles_RT);
@@ -90,17 +98,29 @@ export function installUsersAndMediaAPI(ctx: PhpContext, bridge: HostBridge, sta
   ctx.defineFn("remove_role", (role: string) => wpRolesInst.remove_role(role));
   ctx.defineFn("get_role", (role: string) => wpRolesInst.get_role(role));
 
+  const hydrateUserRoleCaps = (u: WP_User): WP_User => {
+    for (const rName of u.roles.values()) {
+      const roleObj = wpRolesInst.get_role(phpStr(rName));
+      if (roleObj && roleObj.capabilities instanceof PhpArray) {
+        for (const [ck, cv] of roleObj.capabilities.entries()) {
+          if (cv && !u.allcaps.has(ck)) u.allcaps.set(ck, true);
+        }
+      }
+    }
+    return u;
+  };
+
   const loadUserById = (uid: number): WP_User | null => {
     if (uid <= 0) return null;
     if (state.user && Number(state.user.id ?? state.user.ID) === uid) {
-      return new WP_User(state.user);
+      return hydrateUserRoleCaps(new WP_User(state.user));
     }
     const raw = bridge.callHost("get_userdata", { user_id: uid });
-    return raw && typeof raw === "object" && (raw.id || raw.ID) ? new WP_User(raw) : null;
+    return raw && typeof raw === "object" && (raw.id || raw.ID) ? hydrateUserRoleCaps(new WP_User(raw)) : null;
   };
 
   // Users & Capabilities
-  ctx.defineFn("wp_get_current_user", () => new WP_User(state.user ?? {}));
+  ctx.defineFn("wp_get_current_user", () => hydrateUserRoleCaps(new WP_User(state.user ?? {})));
   ctx.defineFn("get_current_user_id", () => Number(state.user?.id ?? state.user?.ID ?? 0) || 0);
   ctx.defineFn("get_userdata", (uid: any) => loadUserById(phpInt(uid)) ?? false);
   ctx.defineFn("get_user_by", (field: string, val: any) => {

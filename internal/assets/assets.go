@@ -154,6 +154,7 @@ func (q *Queue) RegisterDefaultWordPressAssets(siteBase string) {
 	reg("wp-util", "/wp-includes/js/wp-util.min.js", "underscore", "jquery")
 	reg("wp-backbone", "/wp-includes/js/wp-backbone.min.js", "backbone", "wp-util")
 	reg("lodash", "/wp-includes/js/dist/vendor/lodash.min.js")
+	q.AddInlineScript("lodash", "window.lodash = _.noConflict();", "after")
 	reg("moment", "/wp-includes/js/dist/vendor/moment.min.js")
 	reg("regenerator-runtime", "/wp-includes/js/dist/vendor/regenerator-runtime.min.js")
 	reg("wp-polyfill", "/wp-includes/js/dist/vendor/wp-polyfill.min.js", "regenerator-runtime")

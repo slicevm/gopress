@@ -291,6 +291,12 @@ textarea {
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.gp-topbar::-webkit-scrollbar {
+  display: none;
 }
 
 .gp-search-trigger {
@@ -457,7 +463,9 @@ textarea {
 
 /* Docked Copilot Right Pane */
 .gp-copilot {
-  width: var(--gp-copilot-w);
+  width: min(var(--gp-copilot-w), 32vw);
+  min-width: 280px;
+  max-width: var(--gp-copilot-w);
   flex-shrink: 0;
   background: var(--gp-surface);
   border-left: 1px solid var(--gp-border);

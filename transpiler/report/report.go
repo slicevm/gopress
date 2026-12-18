@@ -6,24 +6,26 @@ import (
 
 // FileReport summarizes transpilation metrics and diagnostics for a single PHP file.
 type FileReport struct {
-	Path             string   `json:"path"`
-	ParseErrors      []string `json:"parse_errors,omitempty"`
-	UnsupportedNodes []string `json:"unsupported_nodes,omitempty"`
-	FunctionsDefined []string `json:"functions_defined,omitempty"`
-	ClassesDefined   []string `json:"classes_defined,omitempty"`
-	CallsObserved    []string `json:"calls_observed,omitempty"`
-	EmittedBytes     int      `json:"emitted_bytes"`
+	Path                 string   `json:"path"`
+	ParseErrors          []string `json:"parse_errors,omitempty"`
+	UnsupportedNodes     []string `json:"unsupported_nodes,omitempty"`
+	SecurityBlockedNodes []string `json:"security_blocked_nodes,omitempty"`
+	FunctionsDefined     []string `json:"functions_defined,omitempty"`
+	ClassesDefined       []string `json:"classes_defined,omitempty"`
+	CallsObserved        []string `json:"calls_observed,omitempty"`
+	EmittedBytes         int      `json:"emitted_bytes"`
 }
 
 // BundleReport aggregates transpilation coverage across an entire theme/plugin bundle.
 type BundleReport struct {
-	TotalFiles         int            `json:"total_files"`
-	CleanFiles         int            `json:"clean_files"`
-	FilesWithParseErr  int            `json:"files_with_parse_errors"`
-	TotalEmittedBytes  int            `json:"total_emitted_bytes"`
-	UnsupportedCounts  map[string]int `json:"unsupported_node_counts"`
-	TopExternalCalls   []CallCount    `json:"top_external_calls"`
-	Files              []FileReport   `json:"files"`
+	TotalFiles            int            `json:"total_files"`
+	CleanFiles            int            `json:"clean_files"`
+	FilesWithParseErr     int            `json:"files_with_parse_errors"`
+	TotalEmittedBytes     int            `json:"total_emitted_bytes"`
+	UnsupportedCounts     map[string]int `json:"unsupported_node_counts"`
+	SecurityBlockedCounts map[string]int `json:"security_blocked_node_counts,omitempty"`
+	TopExternalCalls      []CallCount    `json:"top_external_calls"`
+	Files                 []FileReport   `json:"files"`
 }
 
 // CallCount records how frequently an external PHP/WP function is invoked across the bundle.
@@ -35,9 +37,10 @@ type CallCount struct {
 // Build aggregates per-file reports into a BundleReport.
 func Build(files []FileReport) BundleReport {
 	r := BundleReport{
-		TotalFiles:        len(files),
-		UnsupportedCounts: make(map[string]int),
-		Files:             files,
+		TotalFiles:            len(files),
+		UnsupportedCounts:     make(map[string]int),
+		SecurityBlockedCounts: make(map[string]int),
+		Files:                 files,
 	}
 	callFreq := make(map[string]int)
 	defined := make(map[string]bool)
@@ -51,6 +54,9 @@ func Build(files []FileReport) BundleReport {
 		}
 		for _, u := range f.UnsupportedNodes {
 			r.UnsupportedCounts[u]++
+		}
+		for _, sb := range f.SecurityBlockedNodes {
+			r.SecurityBlockedCounts[sb]++
 		}
 		for _, fn := range f.FunctionsDefined {
 			defined[fn] = true

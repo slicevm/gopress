@@ -984,6 +984,9 @@ func (m *SandboxManager) InvokeREST(ctx context.Context, callbackID string, req 
 	payload := m.basePayloadFor(inst, "invoke_rest")
 	cleanup := m.attachRequestContext(ctx, payload)
 	defer cleanup()
+	if req != nil && req.User != nil {
+		payload["user"] = req.User
+	}
 	payload["callback_id"] = callbackID
 	payload["request"] = req
 

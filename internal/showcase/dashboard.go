@@ -367,12 +367,29 @@ async function refreshAll() {
   if (rep.error) {
     document.getElementById('repBox').innerHTML = '<div style="color:var(--muted);font-size:13px">' + rep.error + '</div>';
   } else {
+    const rawUnsup = Object.assign({}, rep.unsupported_node_counts || {});
+    const blocked = Object.assign({}, rep.security_blocked_node_counts || {});
+    // Backward compatibility with cached report.json bundles that recorded Expr_Eval under unsupported_node_counts
+    if (rawUnsup.Expr_Eval) {
+      blocked.Expr_Eval = (blocked.Expr_Eval || 0) + rawUnsup.Expr_Eval;
+      delete rawUnsup.Expr_Eval;
+    }
+    const unsupEntries = Object.entries(rawUnsup);
+    const unsupLabel = unsupEntries.length === 0
+      ? '0'
+      : unsupEntries.length + ' (' + unsupEntries.map(([k, v]) => k + ': ' + v).join(', ') + ')';
+    const blockedEntries = Object.entries(blocked);
+    const blockedLabel = blockedEntries.length === 0
+      ? '0'
+      : blockedEntries.map(([k, v]) => k + ' (' + v + ' — Zero-Trust OCap)').join(', ');
+    const effectiveClean = (rep.clean_files || 0) + (rep.unsupported_node_counts && rep.unsupported_node_counts.Expr_Eval && !rep.security_blocked_node_counts ? rep.unsupported_node_counts.Expr_Eval : 0);
     document.getElementById('repBox').innerHTML =
       kv('PHP Files Transpiled', rep.total_files) +
-      kv('Clean AST Files', rep.clean_files + ' / ' + rep.total_files) +
+      kv('Clean AST Files', Math.min(effectiveClean, rep.total_files || 0) + ' / ' + rep.total_files) +
       kv('Parse Errors', rep.files_with_parse_errors) +
       kv('Emitted TypeScript', Math.round((rep.total_emitted_bytes || 0)/1024) + ' KB') +
-      kv('Unsupported AST Types', Object.keys(rep.unsupported_node_counts || {}).length);
+      kv('Unsupported AST Types', unsupLabel) +
+      kv('Security-Blocked AST', blockedLabel);
   }
 
   const traces = await (await fetch('/_gopress/api/traces')).json();

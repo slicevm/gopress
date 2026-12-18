@@ -624,6 +624,16 @@ func cleanMenuTitle(s string) string {
 }
 
 func menuURLFor(item lifecycle.AdminMenuItem) string {
+	if strings.HasPrefix(item.Slug, "http://") || strings.HasPrefix(item.Slug, "https://") {
+		if u, err := url.Parse(item.Slug); err == nil && strings.HasPrefix(u.Path, "/wp-admin/") {
+			out := u.RequestURI()
+			if u.Fragment != "" {
+				out += "#" + u.Fragment
+			}
+			return out
+		}
+		return item.Slug
+	}
 	if strings.HasPrefix(item.Slug, "edit.php") || strings.HasPrefix(item.Slug, "post-new.php") {
 		return "/wp-admin/" + item.Slug
 	}
@@ -642,15 +652,35 @@ func menuURLFor(item lifecycle.AdminMenuItem) string {
 }
 
 func navTargetIDForMenuSlug(slug string) string {
-	if strings.HasPrefix(slug, "edit.php?post_type=") {
-		pt := strings.TrimPrefix(slug, "edit.php?post_type=")
-		if idx := strings.IndexByte(pt, '&'); idx >= 0 {
-			pt = pt[:idx]
-		}
-		if pt == "page" {
-			return "pages"
-		}
-		if pt != "" {
+	switch slug {
+	case "index.php":
+		return "dashboard"
+	case "edit.php":
+		return "posts"
+	case "upload.php":
+		return "media"
+	case "edit-comments.php":
+		return "comments"
+	case "themes.php":
+		return "themes"
+	case "plugins.php":
+		return "plugins"
+	case "users.php":
+		return "users"
+	case "tools.php":
+		return "tools"
+	case "options-general.php":
+		return "settings"
+	}
+	if strings.HasPrefix(slug, "edit.php?") || strings.HasPrefix(slug, "post-new.php?") {
+		if u, err := url.Parse("/wp-admin/" + slug); err == nil && u.Query().Get("page") == "" {
+			pt := u.Query().Get("post_type")
+			if pt == "" || pt == "post" {
+				return "posts"
+			}
+			if pt == "page" {
+				return "pages"
+			}
 			return "cpt:" + pt
 		}
 	}

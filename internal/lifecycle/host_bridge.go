@@ -84,6 +84,49 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		val, err := e.Options.Get(ctx, strArg(p, "name"), p["default"])
 		return wrapResp(val, err)
 
+	case "rest_do_request":
+		if e.REST == nil {
+			return wrapResp(map[string]any{"status": 404, "data": map[string]any{"code": "rest_no_route"}}, nil)
+		}
+		method := strings.ToUpper(strings.TrimSpace(strArg(p, "method")))
+		if method == "" {
+			method = "GET"
+		}
+		route := strArg(p, "route")
+		qMap := map[string]string{}
+		if rawQ, ok := p["query"].(map[string]any); ok {
+			for k, v := range rawQ {
+				qMap[k] = fmt.Sprint(v)
+			}
+		}
+		bodyMap := map[string]any{}
+		if rawB, ok := p["body"].(map[string]any); ok {
+			bodyMap = rawB
+		}
+		var u *auth.User
+		if rc := RequestContextFrom(ctx); rc != nil && rc.User != nil {
+			u = rc.User
+		}
+		resp, err := e.REST.DispatchInternal(ctx, &rest.Request{
+			Method: method,
+			Route:  route,
+			Query:  qMap,
+			Body:   bodyMap,
+			User:   u,
+		})
+		if err != nil {
+			return wrapResp(nil, err)
+		}
+		st := resp.Status
+		if st == 0 {
+			st = 200
+		}
+		return wrapResp(map[string]any{
+			"status":  st,
+			"headers": resp.Headers,
+			"data":    resp.Data,
+		}, nil)
+
 	case "update_option":
 		optName := strArg(p, "name")
 		changed, err := e.Options.UpdateChanged(ctx, optName, p["value"])

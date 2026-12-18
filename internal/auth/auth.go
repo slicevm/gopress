@@ -319,7 +319,92 @@ func (s *Service) hydrateUser(ctx context.Context, row map[string]any) (*User, e
 			}
 		}
 	}
+	// Expand role capabilities from wp_user_roles (canonical WP_User::get_role_caps)
+	s.expandRoleCapabilities(ctx, u)
 	return u, nil
+}
+
+var defaultAdminCaps = []string{
+	"switch_themes", "edit_themes", "activate_plugins", "edit_plugins", "edit_users",
+	"edit_files", "manage_options", "moderate_comments", "manage_categories", "manage_links",
+	"upload_files", "import", "unfiltered_html", "edit_posts", "edit_others_posts",
+	"edit_published_posts", "publish_posts", "edit_pages", "read", "edit_others_pages",
+	"edit_published_pages", "publish_pages", "delete_pages", "delete_others_pages",
+	"delete_published_pages", "delete_posts", "delete_others_posts", "delete_published_posts",
+	"delete_private_posts", "edit_private_posts", "read_private_posts", "delete_private_pages",
+	"edit_private_pages", "read_private_pages", "delete_users", "create_users",
+	"unfiltered_upload", "edit_dashboard", "update_plugins", "delete_plugins",
+	"install_plugins", "update_themes", "install_themes", "update_core", "list_users",
+	"remove_users", "promote_users", "edit_theme_options", "delete_themes", "export",
+}
+
+func (s *Service) expandRoleCapabilities(ctx context.Context, u *User) {
+	if u == nil || len(u.Roles) == 0 {
+		return
+	}
+	for _, r := range u.Roles {
+		if r == "administrator" {
+			for _, c := range defaultAdminCaps {
+				if _, exists := u.Capabilities[c]; !exists {
+					u.Capabilities[c] = true
+				}
+			}
+		}
+	}
+	if s.opts == nil {
+		return
+	}
+	rawRoles, err := s.opts.Get(ctx, s.wpdb.Prefix()+"user_roles", nil)
+	if err != nil || rawRoles == nil {
+		return
+	}
+	mergeCapsFromOM := func(om *phpser.OrderedMap) {
+		for _, e := range om.Entries {
+			k := fmt.Sprint(e.Key)
+			if b, ok := e.Value.(bool); ok && b {
+				u.Capabilities[k] = true
+			}
+		}
+	}
+	mergeCapsFromMap := func(m map[string]any) {
+		for k, v := range m {
+			if b, ok := v.(bool); ok && b {
+				u.Capabilities[k] = true
+			}
+		}
+	}
+	roleSet := make(map[string]bool, len(u.Roles))
+	for _, r := range u.Roles {
+		roleSet[r] = true
+	}
+	switch typed := rawRoles.(type) {
+	case *phpser.OrderedMap:
+		for _, e := range typed.Entries {
+			if !roleSet[fmt.Sprint(e.Key)] {
+				continue
+			}
+			if roleOM, ok := e.Value.(*phpser.OrderedMap); ok {
+				for _, re := range roleOM.Entries {
+					if fmt.Sprint(re.Key) == "capabilities" {
+						if capsOM, ok2 := re.Value.(*phpser.OrderedMap); ok2 {
+							mergeCapsFromOM(capsOM)
+						}
+					}
+				}
+			}
+		}
+	case map[string]any:
+		for rName, rv := range typed {
+			if !roleSet[rName] {
+				continue
+			}
+			if rm, ok := rv.(map[string]any); ok {
+				if cm, ok2 := rm["capabilities"].(map[string]any); ok2 {
+					mergeCapsFromMap(cm)
+				}
+			}
+		}
+	}
 }
 
 // GetUserBy mimics WordPress's get_user_by($field, $value) for fields id/ID, slug, email, login.

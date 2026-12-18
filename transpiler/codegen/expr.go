@@ -988,7 +988,7 @@ func (e *Emitter) emitExpr(n astbridge.Node) string {
 
 	case "Expr_Eval":
 		// Security: never execute dynamic eval() inside GoPress!
-		e.recordUnsupported("Expr_Eval")
+		e.recordSecurityBlocked("Expr_Eval")
 		return "null"
 
 	case "Expr_Throw":

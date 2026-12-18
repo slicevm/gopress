@@ -353,8 +353,12 @@ export function buildStringStdlib(): Record<string, (...args: any[]) => any> {
         .replace(/&gt;/g, ">")
         .replace(/&amp;/g, "&"),
     strip_tags: (s) => phpStr(s).replace(/<[^>]*>/g, ""),
-    urlencode: (s) => encodeURIComponent(phpStr(s)).replace(/%20/g, "+"),
-    rawurlencode: (s) => encodeURIComponent(phpStr(s)),
+    urlencode: (s) =>
+      encodeURIComponent(phpStr(s))
+        .replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase())
+        .replace(/%20/g, "+"),
+    rawurlencode: (s) =>
+      encodeURIComponent(phpStr(s)).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()),
     urldecode: (s) => decodeURIComponent(phpStr(s).replace(/\+/g, " ")),
     rawurldecode: (s) => decodeURIComponent(phpStr(s)),
     base64_encode: (s) => {

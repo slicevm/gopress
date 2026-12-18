@@ -113,6 +113,7 @@ export interface RegisteredRestRoute {
   cb: any;
   permissionCb?: any;
   args?: any;
+  schemaCb?: any;
 }
 
 export interface AdminMenuRecord {
@@ -535,9 +536,9 @@ export class HostBridge {
     this.shortcodes.set(tag, cb);
   }
 
-  registerRestRoute(namespace: string, route: string, methods: string[], cb: any, permissionCb?: any, args?: any): string {
+  registerRestRoute(namespace: string, route: string, methods: string[], cb: any, permissionCb?: any, args?: any, schemaCb?: any): string {
     const callbackId = `${this.moduleSlug}:rest:${namespace}:${route}:${methods.join(",")}`;
-    this.restRoutes.set(callbackId, { namespace, route, methods, callbackId, cb, permissionCb, args });
+    this.restRoutes.set(callbackId, { namespace, route, methods, callbackId, cb, permissionCb, args, schemaCb });
     return callbackId;
   }
 

@@ -5,6 +5,19 @@ import { Badge } from '../design-system/primitives/Badge';
 import { Button } from '../design-system/primitives/Button';
 
 function buildScreenUrl(slug: string, parentFile: string | undefined, embedded: boolean, darkMode: boolean): string {
+  // Handle full URLs registered as WordPress submenu slugs (e.g. Elementor's kit-library hash route)
+  if (/^https?:\/\//i.test(slug)) {
+    try {
+      const u = new URL(slug);
+      if (embedded) {
+        u.searchParams.set('embedded', '1');
+        u.searchParams.set('theme', darkMode ? 'dark' : 'light');
+      }
+      return u.pathname + u.search + u.hash;
+    } catch {
+      return slug;
+    }
+  }
   const isDirectPhp = slug.startsWith('edit.php') || slug.startsWith('post-new.php');
   let base: string;
   if (isDirectPhp) {
@@ -17,8 +30,11 @@ function buildScreenUrl(slug: string, parentFile: string | undefined, embedded: 
     base = `/wp-admin/${file}?page=${pageQuery}`;
   }
   if (!embedded) return base;
-  const sep = base.includes('?') ? '&' : '?';
-  return `${base}${sep}embedded=1&theme=${darkMode ? 'dark' : 'light'}`;
+  const hashIdx = base.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? base.slice(0, hashIdx) : base;
+  const hashPart = hashIdx >= 0 ? base.slice(hashIdx) : '';
+  const sep = beforeHash.includes('?') ? '&' : '?';
+  return `${beforeHash}${sep}embedded=1&theme=${darkMode ? 'dark' : 'light'}${hashPart}`;
 }
 
 function stripEmbeddedParams(rawUrl: string): string {
