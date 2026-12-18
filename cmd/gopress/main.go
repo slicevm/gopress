@@ -23,6 +23,7 @@ import (
 	"github.com/gopress/gopress/internal/security"
 	"github.com/gopress/gopress/internal/showcase"
 	"github.com/gopress/gopress/internal/version"
+	"github.com/gopress/gopress/transpiler/packer"
 	"github.com/gopress/gopress/web"
 )
 
@@ -75,6 +76,13 @@ func main() {
 	var sandboxMgr *gpruntime.SandboxManager
 	var sliceBridge *gpruntime.SliceBridge
 	if *casFlag == "" && gpruntime.HasModularBundles(cfg.BundleDir) {
+		if wd, wErr := os.Getwd(); wErr == nil {
+			if _, stErr := os.Stat(filepath.Join(wd, "runtime", "worker", "index.ts")); stErr == nil {
+				if _, _, _, rtErr := packer.EnsureSharedRuntimeCAS(ctx, wd, cfg.BundleDir, ""); rtErr != nil {
+					log.Printf("[gopress] WARNING: shared runtime CAS refresh failed: %v", rtErr)
+				}
+			}
+		}
 		log.Printf("[gopress] Starting Warm Per-Module SliceVM Sandbox Pool from %s ...", cfg.BundleDir)
 		mgr, err := gpruntime.StartSandboxManager(ctx, engine, cfg.BundleDir, "", cfg.SecretList())
 		if err != nil {

@@ -2009,3 +2009,74 @@ console.log(ctx.flushRootOutput());
 		t.Fatalf("got %s, want %s\nGenerated TS:\n%s", got, want, tsCode)
 	}
 }
+
+func TestConditionalGlobalParamRebind(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, _ := filepath.Abs("../..")
+	parser := astbridge.NewNikicParser(repoRoot)
+
+	phpCode := `<?php
+class ProductBox {
+	public $name;
+	public function __construct($n) { $this->name = $n; }
+}
+class StructuredHelper {
+	public function describe($product = null) {
+		if (!is_object($product)) {
+			global $product;
+		}
+		if (!is_a($product, 'ProductBox')) {
+			return 'none';
+		}
+		return $product->name;
+	}
+}
+$GLOBALS['product'] = new ProductBox('GlobalKit');
+$h = new StructuredHelper();
+$local = new ProductBox('LocalKit');
+echo json_encode([
+	$h->describe(),
+	$h->describe(null),
+	$h->describe($local),
+	$GLOBALS['product']->name,
+]);
+`
+	astFile, err := parser.ParseSource(ctx, "global_param.php", phpCode)
+	if err != nil {
+		t.Fatalf("parse php: %v", err)
+	}
+	tmpDir := t.TempDir()
+	srcDir := filepath.Join(repoRoot, "runtime", "php-rt")
+	entries, _ := os.ReadDir(srcDir)
+	_ = os.MkdirAll(filepath.Join(tmpDir, "php-rt"), 0o755)
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ts") {
+			data, _ := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+			_ = os.WriteFile(filepath.Join(tmpDir, "php-rt", ent.Name()), data, 0o644)
+		}
+	}
+	tsCode, _ := EmitFile(*astFile, "global_param.php", "./php-rt/context.ts")
+	_ = os.WriteFile(filepath.Join(tmpDir, "global_param.ts"), []byte(tsCode), 0o644)
+	runner := `import { PhpContext } from "./php-rt/context.ts";
+import { register } from "./global_param.ts";
+const ctx = new PhpContext();
+register(ctx);
+ctx.requireFile("global_param.php", true, false);
+console.log(ctx.flushRootOutput());
+`
+	runnerPath := filepath.Join(tmpDir, "run.ts")
+	_ = os.WriteFile(runnerPath, []byte(runner), 0o644)
+	sliceBin := filepath.Join(repoRoot, "bin", "slice")
+	if runtime.GOOS == "windows" {
+		sliceBin += ".exe"
+	}
+	outBytes, err := exec.CommandContext(ctx, sliceBin, "run", runnerPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("slice run failed: %v\noutput:\n%s\nGenerated TS:\n%s", err, string(outBytes), tsCode)
+	}
+	got := strings.TrimSpace(string(outBytes))
+	want := `["GlobalKit","GlobalKit","LocalKit","GlobalKit"]`
+	if got != want {
+		t.Fatalf("got %s, want %s\nGenerated TS:\n%s", got, want, tsCode)
+	}
+}

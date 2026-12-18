@@ -148,7 +148,6 @@ func main() {
 			"GOPRESS_CONTENT_DIR="+paths.WPContentDir,
 			"GOPRESS_BUNDLE_DIR="+paths.BundlesDir,
 			"GOPRESS_CACHE_URL=",
-			"GOPRESS_PAGE_CACHE_TTL=0",
 			"GOPRESS_MAIL_HOST=",
 		)
 		if err := srv.Run(); err != nil {

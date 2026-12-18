@@ -132,8 +132,13 @@ func (e *Emitter) emitStmt(n astbridge.Node) {
 		sc := e.curScope()
 		for _, v := range vars {
 			if name, ok := v["name"].(string); ok && name != "" {
-				// Hoisted once at scope top in writeHoistedVars to prevent duplicate const declarations
+				// Hoisted once at scope top in writeHoistedVars to prevent duplicate const declarations,
+				// EXCEPT when the variable is also a function parameter (e.g. `if (!$p) { global $p; }`),
+				// in which case PHP dynamically rebinds the local Ref slot to the global Ref at runtime.
 				sc.globals[name] = true
+				if sc.params[name] {
+					e.line("%s = $ctx.globalRef(%s);", phpVarIdent(name), jsStr(name))
+				}
 			}
 		}
 

@@ -260,3 +260,81 @@ func TestPageCacheSingleFlightAndEcommerceBypass(t *testing.T) {
 	}
 	wg2.Wait()
 }
+
+func TestPageCacheVersionInvalidationAndImpureGuard(t *testing.T) {
+	mem := NewMemoryCache(1024)
+	pc := NewPageCache(mem, 60)
+
+	var ver atomic.Int64
+	ver.Store(1)
+	pc.SetVersionFunc(func() string {
+		return fmt.Sprintf("v%d", ver.Load())
+	})
+
+	var renders atomic.Int32
+	var emitImpure atomic.Bool
+	var mutateMidRender atomic.Bool
+	origin := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := renders.Add(1)
+		if emitImpure.Load() {
+			w.Header().Set("X-GoPress-Memo", "IMPURE:db_write")
+		}
+		if mutateMidRender.Load() {
+			ver.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		_, _ = fmt.Fprintf(w, "<main>Render %d (v%d)</main>", n, ver.Load())
+	})
+	handler := pc.Middleware(origin)
+
+	// 1. Cold MISS -> warm HIT under v1
+	w1 := httptest.NewRecorder()
+	handler.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/product/kit/", nil))
+	if w1.Header().Get("X-GoPress-Cache") != "MISS" || renders.Load() != 1 {
+		t.Fatalf("expected MISS, got %q renders=%d", w1.Header().Get("X-GoPress-Cache"), renders.Load())
+	}
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/product/kit/", nil))
+	if w2.Header().Get("X-GoPress-Cache") != "HIT" || renders.Load() != 1 {
+		t.Fatalf("expected HIT, got %q renders=%d", w2.Header().Get("X-GoPress-Cache"), renders.Load())
+	}
+
+	// 2. Version bump immediately invalidates without explicit PurgeAll (zero staleness)
+	ver.Store(2)
+	w3 := httptest.NewRecorder()
+	handler.ServeHTTP(w3, httptest.NewRequest(http.MethodGet, "/product/kit/", nil))
+	if w3.Header().Get("X-GoPress-Cache") != "MISS" || renders.Load() != 2 || !strings.Contains(w3.Body.String(), "Render 2") {
+		t.Fatalf("expected fresh MISS after version bump, got hdr=%q renders=%d body=%q", w3.Header().Get("X-GoPress-Cache"), renders.Load(), w3.Body.String())
+	}
+
+	// 3. Cache-Control: no-cache bypasses cleanly
+	reqNC := httptest.NewRequest(http.MethodGet, "/product/kit/", nil)
+	reqNC.Header.Set("Cache-Control", "no-cache")
+	wNC := httptest.NewRecorder()
+	handler.ServeHTTP(wNC, reqNC)
+	if wNC.Header().Get("X-GoPress-Cache") != "BYPASS" || renders.Load() != 3 {
+		t.Fatalf("expected BYPASS on Cache-Control: no-cache, got %q renders=%d", wNC.Header().Get("X-GoPress-Cache"), renders.Load())
+	}
+
+	// 4. IMPURE response must NEVER be cached
+	emitImpure.Store(true)
+	wImp1 := httptest.NewRecorder()
+	handler.ServeHTTP(wImp1, httptest.NewRequest(http.MethodGet, "/impure-page/", nil))
+	wImp2 := httptest.NewRecorder()
+	handler.ServeHTTP(wImp2, httptest.NewRequest(http.MethodGet, "/impure-page/", nil))
+	if wImp2.Header().Get("X-GoPress-Cache") != "MISS" || renders.Load() != 5 {
+		t.Fatalf("expected IMPURE response never cached, got %q renders=%d", wImp2.Header().Get("X-GoPress-Cache"), renders.Load())
+	}
+	emitImpure.Store(false)
+
+	// 5. Mid-render version mutation must NEVER cache stale snapshot under pre-mutation key
+	mutateMidRender.Store(true)
+	wMut1 := httptest.NewRecorder()
+	handler.ServeHTTP(wMut1, httptest.NewRequest(http.MethodGet, "/mid-mut/", nil))
+	mutateMidRender.Store(false)
+	wMut2 := httptest.NewRecorder()
+	handler.ServeHTTP(wMut2, httptest.NewRequest(http.MethodGet, "/mid-mut/", nil))
+	if wMut2.Header().Get("X-GoPress-Cache") != "MISS" || renders.Load() != 7 {
+		t.Fatalf("expected mid-render mutation never cached, got %q renders=%d", wMut2.Header().Get("X-GoPress-Cache"), renders.Load())
+	}
+}

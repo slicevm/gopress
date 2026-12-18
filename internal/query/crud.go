@@ -170,6 +170,7 @@ func (r *Repo) UpdatePost(ctx context.Context, p Post, h *hooks.Registry) (int64
 	if _, err := r.wpdb.Update(ctx, tbl, updates, map[string]any{"ID": p.ID}); err != nil {
 		return 0, err
 	}
+	r.notifyMutate("posts")
 	updated, _ := r.GetPost(ctx, p.ID)
 	if updated == nil {
 		updated = existing
@@ -201,6 +202,7 @@ func (r *Repo) TrashPost(ctx context.Context, id int64, h *hooks.Registry) (*Pos
 	if _, err := r.wpdb.Update(ctx, tbl, map[string]any{"post_status": "trash"}, map[string]any{"ID": id}); err != nil {
 		return nil, err
 	}
+	r.notifyMutate("posts")
 	post.PostStatus = "trash"
 	if h != nil {
 		_ = h.DoAction(ctx, "transition_post_status", "trash", oldStatus, post)
@@ -229,6 +231,7 @@ func (r *Repo) DeletePost(ctx context.Context, id int64, force bool, h *hooks.Re
 	if _, err := r.wpdb.Delete(ctx, tPosts, map[string]any{"ID": id}); err != nil {
 		return nil, err
 	}
+	r.notifyMutate("posts")
 	if h != nil {
 		_ = h.DoAction(ctx, "delete_post", id, post)
 		_ = h.DoAction(ctx, "deleted_post", id, post)
@@ -256,11 +259,15 @@ func (r *Repo) AddPostMeta(ctx context.Context, postID int64, key string, value 
 	if err != nil {
 		return 0, err
 	}
-	return r.wpdb.Insert(ctx, tbl, map[string]any{
+	id, err := r.wpdb.Insert(ctx, tbl, map[string]any{
 		"post_id":    postID,
 		"meta_key":   key,
 		"meta_value": raw,
 	})
+	if err == nil && key != "_edit_lock" {
+		r.notifyMutate("posts")
+	}
+	return id, err
 }
 
 // DeletePostMeta mimics delete_post_meta($post_id, $key, $value).
@@ -274,6 +281,9 @@ func (r *Repo) DeletePostMeta(ctx context.Context, postID int64, key string, val
 		}
 	}
 	aff, err := r.wpdb.Delete(ctx, tbl, where)
+	if err == nil && aff > 0 && key != "_edit_lock" {
+		r.notifyMutate("posts")
+	}
 	return aff > 0, err
 }
 
@@ -364,6 +374,7 @@ func (r *Repo) InsertTerm(ctx context.Context, name, taxonomy, slug, description
 	if err != nil {
 		return nil, err
 	}
+	r.notifyMutate("terms")
 	return &Term{
 		TermID:         termID,
 		TermTaxonomyID: ttID,
@@ -390,6 +401,9 @@ func (r *Repo) DeleteTerm(ctx context.Context, termID int64, taxonomy string) (b
 	_, _ = r.wpdb.Delete(ctx, tTax, map[string]any{"term_taxonomy_id": term.TermTaxonomyID})
 	_, _ = r.wpdb.Delete(ctx, tMeta, map[string]any{"term_id": termID})
 	_, err = r.wpdb.Delete(ctx, tTerms, map[string]any{"term_id": termID})
+	if err == nil {
+		r.notifyMutate("terms")
+	}
 	return err == nil, err
 }
 
@@ -441,6 +455,7 @@ func (r *Repo) SetObjectTerms(ctx context.Context, objectID int64, terms []strin
 		ttIDs = append(ttIDs, term.TermTaxonomyID)
 	}
 	_ = tTax
+	r.notifyMutate("terms")
 	return ttIDs, nil
 }
 
@@ -498,9 +513,15 @@ func (r *Repo) UpdateTermMeta(ctx context.Context, termID int64, key string, val
 	}
 	if existing == nil {
 		_, err = r.wpdb.Insert(ctx, tbl, map[string]any{"term_id": termID, "meta_key": key, "meta_value": raw})
+		if err == nil {
+			r.notifyMutate("terms")
+		}
 		return err
 	}
-	_, err = r.wpdb.Update(ctx, tbl, map[string]any{"meta_value": raw}, map[string]any{"term_id": termID, "meta_key": key})
+	aff, err := r.wpdb.Update(ctx, tbl, map[string]any{"meta_value": raw}, map[string]any{"term_id": termID, "meta_key": key})
+	if err == nil && aff > 0 {
+		r.notifyMutate("terms")
+	}
 	return err
 }
 
@@ -514,6 +535,9 @@ func (r *Repo) DeleteTermMeta(ctx context.Context, termID int64, key string, val
 		}
 	}
 	aff, err := r.wpdb.Delete(ctx, tbl, where)
+	if err == nil && aff > 0 {
+		r.notifyMutate("terms")
+	}
 	return aff > 0, err
 }
 

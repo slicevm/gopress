@@ -1207,6 +1207,7 @@ func (e *Engine) HandleHostCall(ctx context.Context, req HostCallRequest) HostCa
 		if err := os.WriteFile(dst, []byte(data), 0o644); err != nil {
 			return wrapResp(nil, err)
 		}
+		e.Versions.BumpRawDB()
 		if noopCoalesce {
 			if rc := RequestContextFrom(ctx); rc != nil {
 				if ps := rc.CurrentPurityScope(); ps != nil {

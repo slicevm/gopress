@@ -1598,8 +1598,16 @@ export class PhpContext {
     const dirVal = isWpContent
       ? (slash >= 0 ? "/var/www/html/wp-content/" + modKey.slice(0, slash) : "/var/www/html/wp-content")
       : relDir;
-    const ret = mod(this, fileVal, dirVal, scopeVars);
-    return ret === undefined ? 1 : ret;
+    try {
+      const ret = mod(this, fileVal, dirVal, scopeVars);
+      return ret === undefined ? 1 : ret;
+    } catch (e: any) {
+      if (e && typeof e === "object" && !(e instanceof PhpExitSignal)) {
+        if (!Array.isArray(e.__gpFiles)) e.__gpFiles = [];
+        e.__gpFiles.push(modKey);
+      }
+      throw e;
+    }
   }
 }
 

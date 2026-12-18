@@ -155,6 +155,13 @@ func collectRefVars(stmts []astbridge.Node, sc *scope) {
 		if t == "Stmt_Function" || t == "Stmt_Class" || t == "Stmt_ClassMethod" || t == "Expr_Closure" || t == "Expr_ArrowFunction" {
 			return
 		}
+		if t == "Stmt_Global" {
+			for _, gv := range asNodeSlice(n["vars"]) {
+				if name, ok := gv["name"].(string); ok && name != "" && name != "this" && !isSuperglobal(name) && sc.params[name] {
+					sc.globals[name] = true
+				}
+			}
+		}
 		if t == "Expr_AssignRef" {
 			if lhs := asNode(n["var"]); lhs != nil && lhs.Type() == "Expr_Variable" {
 				if name, ok := lhs["name"].(string); ok && name != "" && name != "this" && !isSuperglobal(name) && !sc.params[name] {
@@ -561,6 +568,22 @@ func (e *Emitter) captureStmts(stmts []astbridge.Node) string {
 	savedIndent := e.indent
 	e.buf = strings.Builder{}
 	e.indent = 2
+	// Parameters that are conditionally rebound via `global $param;` inside the body start as a local
+	// Ref wrapping the argument value so both pre-global and post-global accesses use `.value` uniformly.
+	sc := e.curScope()
+	if len(sc.globals) > 0 && len(sc.params) > 0 {
+		var gp []string
+		for k := range sc.globals {
+			if sc.params[k] {
+				gp = append(gp, k)
+			}
+		}
+		sort.Strings(gp)
+		for _, k := range gp {
+			id := phpVarIdent(k)
+			e.line("%s = isRef(%s) ? %s : new Ref(%s);", id, id, id, id)
+		}
+	}
 	for _, st := range stmts {
 		e.emitStmt(st)
 	}

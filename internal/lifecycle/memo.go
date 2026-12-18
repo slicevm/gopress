@@ -342,7 +342,7 @@ func (e *Engine) isFragmentMemoEligible(r *http.Request) bool {
 		return false
 	}
 	q := r.URL.Query()
-	for _, k := range []string{"preview", "elementor-preview", "customize_changeset_uuid", "add-to-cart", "remove_item", "wc-ajax", "apply_coupon"} {
+	for _, k := range []string{"nocache", "preview", "elementor-preview", "customize_changeset_uuid", "add-to-cart", "remove_item", "wc-ajax", "apply_coupon"} {
 		if q.Get(k) != "" {
 			return false
 		}
@@ -367,6 +367,35 @@ type cachedFrontRender struct {
 	ContentType    string           `json:"ct,omitempty"`
 	Headers        []ResponseHeader `json:"hdr,omitempty"`
 	NonceTemplates []string         `json:"nt,omitempty"`
+}
+
+func (e *Engine) preHookFrontMemoKey(r *http.Request, user *auth.User) string {
+	return fmt.Sprintf("prefront:%s:%s:%s:%s",
+		r.URL.Path, canonicalQueryHash(r), e.memoVersionStamp(), memoUserScope(user))
+}
+
+func (e *Engine) lookupPreHookFrontRender(r *http.Request, user *auth.User) (cachedFrontRender, string, bool) {
+	if !e.isFragmentMemoEligible(r) {
+		return cachedFrontRender{}, "", false
+	}
+	p := r.URL.Path
+	if strings.HasPrefix(p, "/cart") || strings.HasPrefix(p, "/checkout") || strings.HasPrefix(p, "/my-account") {
+		return cachedFrontRender{}, "", false
+	}
+	key := e.preHookFrontMemoKey(r, user)
+	raw, ok := e.MemoCache.Get(key)
+	if !ok {
+		return cachedFrontRender{}, key, false
+	}
+	var entry cachedFrontRender
+	if json.Unmarshal(raw, &entry) != nil {
+		return cachedFrontRender{}, key, false
+	}
+	entry.HTML = e.injectFreshNonces(entry.HTML, entry.NonceTemplates, user)
+	if e.HasLeakedNonceSentinel(entry.HTML) {
+		return cachedFrontRender{}, key, false
+	}
+	return entry, key, true
 }
 
 func (e *Engine) frontRenderMemoKey(r *http.Request, wpq *query.WPQuery, user *auth.User) string {

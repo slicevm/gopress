@@ -381,11 +381,15 @@ export function buildPhpStdlib(
       const now = Date.now();
       const sec = Math.floor(now / 1000).toString(16).padStart(8, "0");
       const usec = Math.floor(((now % 1000) * 1000 + Math.random() * 999) % 1000000).toString(16).padStart(5, "0");
-      let id = phpStr(prefix) + sec + usec;
-      if (phpBool(moreEntropy)) {
+      const pfx = phpStr(prefix);
+      let id = pfx + sec + usec;
+      const entropy = phpBool(moreEntropy);
+      if (entropy) {
         id += "." + Math.floor(Math.random() * 100000000).toString().padStart(8, "0");
       }
-      if (onImpure) onImpure("date", id);
+      // Prefixed uniqid($prefix, false) is WordPress's standard DOM element ID helper (e.g. uniqid('quantity_'),
+      // uniqid('search-form-')); only flag unprefixed or high-entropy uniqid calls as non-deterministic tokens.
+      if (onImpure && (entropy || pfx === "")) onImpure("date", id);
       return id;
     },
   };

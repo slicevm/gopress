@@ -48,6 +48,7 @@ type PageCacheStats struct {
 type PageCache struct {
 	store      ObjectCache
 	ttlSeconds int64
+	versionFn  func() string
 
 	l1Mu     sync.RWMutex
 	l1       map[string]l1PageEntry
@@ -58,6 +59,28 @@ type PageCache struct {
 	misses   atomic.Int64
 	bypasses atomic.Int64
 	purges   atomic.Int64
+}
+
+// SetVersionFunc attaches a live multi-domain version stamp function (e.g. Engine.MemoVersionStamp)
+// so every DB, option, post, term, comment, plugin, theme, or asset mutation atomically invalidates
+// PageCache entries in O(1) across both L1 RAM and shared L2 (Valkey/Redis).
+func (pc *PageCache) SetVersionFunc(fn func() string) {
+	if pc == nil {
+		return
+	}
+	pc.l1Mu.Lock()
+	pc.versionFn = fn
+	pc.l1Mu.Unlock()
+}
+
+func (pc *PageCache) currentVersion() string {
+	pc.l1Mu.RLock()
+	fn := pc.versionFn
+	pc.l1Mu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return ""
 }
 
 // NewPageCache builds a WordPress-aware full-page edge cache. ttlSeconds <= 0 disables caching.
@@ -145,7 +168,8 @@ func (pc *PageCache) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		cacheKey := r.Method + ":" + r.URL.RequestURI()
+		verBefore := pc.currentVersion()
+		cacheKey := r.Method + ":" + verBefore + ":" + r.URL.RequestURI()
 		// Tier 1: Sub-100us in-process Go L1 RAM cache (zero TCP/JSON overhead)
 		if ent, ok := pc.getL1(cacheKey); ok {
 			pc.hits.Add(1)
@@ -224,8 +248,13 @@ func (pc *PageCache) Middleware(next http.Handler) http.Handler {
 		next.ServeHTTP(rec, r)
 
 		pc.misses.Add(1)
-		// Only cache clean 200 responses that didn't emit Set-Cookie or explicit no-store
+		// Only cache clean 200 responses that didn't emit Set-Cookie, explicit no-store,
+		// impure markers, or mutate site state mid-render (verBefore == verAfter).
+		verAfter := pc.currentVersion()
+		memoHdr := rec.Header().Get("X-GoPress-Memo")
 		if rec.status == http.StatusOK &&
+			verBefore == verAfter &&
+			!strings.HasPrefix(memoHdr, "IMPURE:") &&
 			rec.Header().Get("Set-Cookie") == "" &&
 			!strings.Contains(strings.ToLower(rec.Header().Get("Cache-Control")), "no-store") &&
 			rec.buf.Len() > 0 && rec.buf.Len() <= 2<<20 {
@@ -251,6 +280,11 @@ func isCacheableRequest(r *http.Request) bool {
 	if r.Header.Get("Authorization") != "" {
 		return false
 	}
+	cc := strings.ToLower(r.Header.Get("Cache-Control"))
+	if strings.Contains(cc, "no-cache") || strings.Contains(cc, "no-store") ||
+		strings.Contains(strings.ToLower(r.Header.Get("Pragma")), "no-cache") {
+		return false
+	}
 	p := r.URL.Path
 	if strings.HasPrefix(p, "/wp-admin") ||
 		strings.HasPrefix(p, "/wp-login.php") ||
@@ -267,7 +301,9 @@ func isCacheableRequest(r *http.Request) bool {
 		return false
 	}
 	q := r.URL.Query()
-	if q.Get("preview") == "true" || q.Get("nocache") == "1" || q.Has("wc-ajax") || q.Has("add-to-cart") {
+	if q.Get("preview") == "true" || q.Get("preview") == "1" || q.Get("nocache") == "1" ||
+		q.Has("wc-ajax") || q.Has("add-to-cart") || q.Has("remove_item") ||
+		q.Has("apply_coupon") || q.Has("elementor-preview") || q.Has("customize_changeset_uuid") {
 		return false
 	}
 	// Never cache any request carrying WordPress auth/comment or dynamic e-commerce session cookies

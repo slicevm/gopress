@@ -491,3 +491,108 @@ func TestLayer1BRESTMemoizationIsolationAndInvalidation(t *testing.T) {
 		t.Fatalf("expected user-scoped impure scope after RecordCreatedNonce")
 	}
 }
+
+func TestPreHookMemoFastPathAndBulletproofInvalidation(t *testing.T) {
+	ctx := context.Background()
+	eng, cleanup := newMemoTestEngine(t)
+	defer cleanup()
+
+	var initCalls atomic.Int32
+	eng.BaseHooks.AddAction("init", "test:init", 10, func(_ context.Context, _ ...any) error {
+		initCalls.Add(1)
+		return nil
+	})
+
+	postID, err := eng.Repo.InsertPost(ctx, query.Post{
+		PostTitle:   "Original Studio Title",
+		PostName:    "studio-post",
+		PostContent: "Original studio content",
+		PostStatus:  "publish",
+		PostType:    "post",
+	})
+	if err != nil {
+		t.Fatalf("insert post: %v", err)
+	}
+
+	// 1. First anonymous GET -> MISS (runs init), second GET -> pre-hook HIT (ZERO init calls!)
+	w1 := httptest.NewRecorder()
+	eng.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w1.Code != 200 || !strings.Contains(w1.Body.String(), "Original Studio Title") {
+		t.Fatalf("unexpected first render: code=%d", w1.Code)
+	}
+	if w1.Header().Get("X-GoPress-Memo") != "MISS" {
+		t.Fatalf("expected MISS on first load, got %q", w1.Header().Get("X-GoPress-Memo"))
+	}
+	hitsAfterFirst := initCalls.Load()
+
+	w2 := httptest.NewRecorder()
+	reqWithAnalytics := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqWithAnalytics.AddCookie(&http.Cookie{Name: "sbjs_session", Value: "pgs=1"})
+	eng.ServeHTTP(w2, reqWithAnalytics)
+	if w2.Header().Get("X-GoPress-Memo") != "HIT" {
+		t.Fatalf("expected pre-hook HIT with sbjs_session analytics cookie, got %q", w2.Header().Get("X-GoPress-Memo"))
+	}
+	if initCalls.Load() != hitsAfterFirst {
+		t.Fatalf("pre-hook MemoCache HIT must skip init hooks! initCalls before=%d after=%d", hitsAfterFirst, initCalls.Load())
+	}
+
+	// 2. Volatile cart cookie MUST bypass pre-hook MemoCache
+	wCart := httptest.NewRecorder()
+	reqCart := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqCart.AddCookie(&http.Cookie{Name: "woocommerce_items_in_cart", Value: "1"})
+	eng.ServeHTTP(wCart, reqCart)
+	if wCart.Header().Get("X-GoPress-Memo") == "HIT" || initCalls.Load() == hitsAfterFirst {
+		t.Fatalf("expected cart cookie to bypass pre-hook MemoCache, got memo=%q initCalls=%d", wCart.Header().Get("X-GoPress-Memo"), initCalls.Load())
+	}
+
+	// 3. ?nocache=1 MUST bypass MemoCache
+	callsBeforeNC := initCalls.Load()
+	wNC := httptest.NewRecorder()
+	eng.ServeHTTP(wNC, httptest.NewRequest(http.MethodGet, "/?nocache=1", nil))
+	if wNC.Header().Get("X-GoPress-Memo") == "HIT" || initCalls.Load() == callsBeforeNC {
+		t.Fatalf("expected ?nocache=1 to bypass MemoCache, got memo=%q", wNC.Header().Get("X-GoPress-Memo"))
+	}
+
+	// 4. Direct Repo.UpdatePost (WITHOUT calling PurgePageCache manually!) MUST invalidate immediately!
+	if _, err := eng.Repo.UpdatePost(ctx, query.Post{
+		ID:        postID,
+		PostTitle: "Updated Studio Title",
+	}, eng.BaseHooks); err != nil {
+		t.Fatalf("update post: %v", err)
+	}
+	wAfterEdit := httptest.NewRecorder()
+	eng.ServeHTTP(wAfterEdit, httptest.NewRequest(http.MethodGet, "/", nil))
+	if wAfterEdit.Header().Get("X-GoPress-Memo") != "MISS" || !strings.Contains(wAfterEdit.Body.String(), "Updated Studio Title") {
+		t.Fatalf("stale cache after Repo.UpdatePost! memo=%q hasUpdated=%v", wAfterEdit.Header().Get("X-GoPress-Memo"), strings.Contains(wAfterEdit.Body.String(), "Updated Studio Title"))
+	}
+
+	// 5. Advisory _edit_lock meta write must NOT invalidate cached page
+	if err := eng.Repo.UpdatePostMeta(ctx, postID, "_edit_lock", "1700000000:1"); err != nil {
+		t.Fatalf("update _edit_lock: %v", err)
+	}
+	wAfterLock := httptest.NewRecorder()
+	eng.ServeHTTP(wAfterLock, httptest.NewRequest(http.MethodGet, "/", nil))
+	if wAfterLock.Header().Get("X-GoPress-Memo") != "HIT" {
+		t.Fatalf("advisory _edit_lock should not invalidate cache, got %q", wAfterLock.Header().Get("X-GoPress-Memo"))
+	}
+
+	// 6. Regular postmeta edit MUST invalidate immediately!
+	if err := eng.Repo.UpdatePostMeta(ctx, postID, "_price", "199"); err != nil {
+		t.Fatalf("update _price: %v", err)
+	}
+	wAfterMeta := httptest.NewRecorder()
+	eng.ServeHTTP(wAfterMeta, httptest.NewRequest(http.MethodGet, "/", nil))
+	if wAfterMeta.Header().Get("X-GoPress-Memo") != "MISS" {
+		t.Fatalf("stale cache after UpdatePostMeta(_price)! got %q", wAfterMeta.Header().Get("X-GoPress-Memo"))
+	}
+
+	// 7. Option update MUST invalidate immediately!
+	if err := eng.Options.Update(ctx, "blogname", "Fresh GoPress Store"); err != nil {
+		t.Fatalf("update option: %v", err)
+	}
+	wAfterOpt := httptest.NewRecorder()
+	eng.ServeHTTP(wAfterOpt, httptest.NewRequest(http.MethodGet, "/", nil))
+	if wAfterOpt.Header().Get("X-GoPress-Memo") != "MISS" || !strings.Contains(wAfterOpt.Body.String(), "Fresh GoPress Store") {
+		t.Fatalf("stale cache after Options.Update! memo=%q", wAfterOpt.Header().Get("X-GoPress-Memo"))
+	}
+}

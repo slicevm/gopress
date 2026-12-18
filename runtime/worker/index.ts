@@ -131,10 +131,9 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     didActionCounts: Map<string, number>;
   }
   let bootHeap: HeapSnapshot | null = null;
-  let frontPostInitHeap: HeapSnapshot | null = null;
-  let frontPostInitUserId = -1;
-  let frontPostInitRoutingVer = -1;
-  let frontActiveSnap: "boot" | "post_init" = "boot";
+  const frontPostInitHeaps = new Map<number, { snap: HeapSnapshot; routingVer: number }>();
+  let frontActiveSnap: string = "boot";
+  const isFrontPostInitActive = () => frontActiveSnap.startsWith("post_init:");
   let bootRestHooks: Array<{ tag: string; rec: any }> = [];
   let cachedBootHooks: Array<{ id: string; tag: string; priority: number; accepted_args: number; source: string }> | null = null;
   let heapDirty = false;
@@ -770,17 +769,48 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
     if (!bootHeap) return false;
     if (payload.is_admin || payload.is_cron || payload.is_ajax) return false;
     const method = typeof payload.method === "string" ? payload.method.toUpperCase() : "GET";
-    if (method !== "GET" && method !== "HEAD" && method !== "") return false;
     const g = payload.get;
+    const wcAjax = g && typeof g === "object" ? String(g["wc-ajax"] ?? "") : "";
+    const isReadOnlyWcAjax =
+      wcAjax === "get_refreshed_fragments" ||
+      wcAjax === "get_variation" ||
+      wcAjax === "get_customer_location";
+    if (method !== "GET" && method !== "HEAD" && method !== "" && !(method === "POST" && isReadOnlyWcAjax)) {
+      return false;
+    }
     if (g && typeof g === "object") {
-      if (g["elementor-preview"] || g.preview || g["add-to-cart"] || g["wc-ajax"] || g.remove_item) return false;
+      if (g["elementor-preview"] || g.preview || g["add-to-cart"] || g.remove_item || (wcAjax && !isReadOnlyWcAjax)) {
+        return false;
+      }
     }
     const c = payload.cookies;
     if (c && typeof c === "object") {
       const cKeys = Object.keys(c);
       for (let i = 0; i < cKeys.length; i++) {
-        const k = cKeys[i];
-        if (k.includes("session") || k.includes("cart")) return false;
+        const k = cKeys[i].toLowerCase();
+        // Ignore client-side analytics/attribution cookies (e.g. Sourcebuster sbjs_session, GA, Clarity, Meta).
+        if (
+          k.startsWith("sbjs_") ||
+          k.startsWith("_ga") ||
+          k.startsWith("_gid") ||
+          k.startsWith("_fb") ||
+          k.startsWith("_cl") ||
+          k.startsWith("__utm")
+        ) {
+          continue;
+        }
+        if (
+          k === "woocommerce_items_in_cart" ||
+          k === "phpsessid" ||
+          k === "edd_items_in_cart" ||
+          k.startsWith("wp_woocommerce_session_") ||
+          k.startsWith("woocommerce_cart_hash") ||
+          k.startsWith("wc_cart_") ||
+          k.startsWith("wp_session") ||
+          k.startsWith("yith_wcwl_session_")
+        ) {
+          return false;
+        }
       }
     }
     return true;
@@ -840,12 +870,14 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
       const reqUserId = Number(payload.user?.id ?? payload.user?.ID ?? 0) || 0;
       const incomingRoutingVer = typeof payload.routing_ver === "number" ? payload.routing_ver : 0;
       const eligible = canUseFrontPostInit(payload);
-      const routingChanged = incomingRoutingVer > 0 && incomingRoutingVer !== frontPostInitRoutingVer;
+      const cachedEntry = frontPostInitHeaps.get(reqUserId);
+      const routingChanged = cachedEntry ? (incomingRoutingVer > 0 && incomingRoutingVer !== cachedEntry.routingVer) : false;
+      const targetSnapTag = `post_init:${reqUserId}`;
 
-      if (eligible && frontPostInitHeap && !routingChanged && frontPostInitUserId === reqUserId) {
-        if (heapDirty || frontActiveSnap !== "post_init") {
-          restoreBootHeap(frontPostInitHeap, ctx, bridge, frontDirtyTracker, frontActiveSnap !== "post_init");
-          frontActiveSnap = "post_init";
+      if (eligible && cachedEntry && !routingChanged) {
+        if (heapDirty || frontActiveSnap !== targetSnapTag) {
+          restoreBootHeap(cachedEntry.snap, ctx, bridge, frontDirtyTracker, frontActiveSnap !== targetSnapTag);
+          frontActiveSnap = targetSnapTag;
         }
         lastReqId = incomingReqId;
         reqFiredActions.clear();
@@ -891,10 +923,12 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           for (const id of bootHeap.callbackIds) postSnap.callbackIds.add(id);
           for (const id of bootHeap.restRouteIds) postSnap.restRouteIds.add(id);
         }
-        frontPostInitHeap = postSnap;
-        frontPostInitUserId = reqUserId;
-        frontPostInitRoutingVer = incomingRoutingVer;
-        frontActiveSnap = "post_init";
+        if (frontPostInitHeaps.size >= 4 && !frontPostInitHeaps.has(reqUserId)) {
+          const oldestKey = frontPostInitHeaps.keys().next().value;
+          if (oldestKey !== undefined) frontPostInitHeaps.delete(oldestKey);
+        }
+        frontPostInitHeaps.set(reqUserId, { snap: postSnap, routingVer: incomingRoutingVer });
+        frontActiveSnap = targetSnapTag;
         lastReqId = incomingReqId;
         reqFiredActions.clear();
         localDidActions.clear();
@@ -1809,7 +1843,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
           case "invoke_hook_batch": {
             resetPerRequest(payload);
             const hookTag = typeof payload.hook === "string" ? payload.hook : "";
-            if (frontActiveSnap === "post_init" && (hookTag === "init" || hookTag === "wp_loaded")) {
+            if (isFrontPostInitActive() && (hookTag === "init" || hookTag === "wp_loaded")) {
               return jsonResponse({ ok: true, value: payload.value, output: "", ...drainResponseMeta() });
             }
             ensureFrontHooksReplayed(hookTag, payload);
@@ -1989,7 +2023,7 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             const rec = bridge.callbacksById.get(payload.callback_id);
             if (!rec) return jsonResponse({ ok: true, value: payload.value, output: "", ...drainResponseMeta() });
             const hookTag = incomingHook || rec.tag;
-            if (frontActiveSnap === "post_init" && (hookTag === "init" || hookTag === "wp_loaded")) {
+            if (isFrontPostInitActive() && (hookTag === "init" || hookTag === "wp_loaded")) {
               return jsonResponse({ ok: true, value: payload.value, output: "", ...drainResponseMeta() });
             }
             ensureFrontHooksReplayed(hookTag, payload);
@@ -2634,7 +2668,13 @@ export function createGoPressWorker(bundle: BundleDescriptor, explicitToken?: st
             ...drainResponseMeta(),
           });
         }
-        return jsonResponse({ ok: false, error: String(err?.message ?? err), stack: String(err?.stack ?? "") }, 500);
+        return jsonResponse({
+          ok: false,
+          error: String(err?.message ?? err),
+          php_files: Array.isArray(err?.__gpFiles) ? err.__gpFiles : [],
+          php_hook: typeof err?.__gpHook === "string" ? err.__gpHook : "",
+          stack: String(err?.stack ?? ""),
+        }, 500);
       }
     },
   };

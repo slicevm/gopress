@@ -621,7 +621,7 @@ func applySandboxResponseMeta(ctx context.Context, meta sandboxResponseMeta, out
 
 func isGoCoreOrchestratedLifecycleHook(tag string) bool {
 	switch tag {
-	case "plugins_loaded", "after_setup_theme", "init", "wp_loaded", "wp", "template_redirect", "shutdown", "admin_init", "admin_menu":
+	case "plugins_loaded", "after_setup_theme", "init", "wp_loaded", "wp", "template_redirect", "wp_enqueue_scripts", "shutdown", "admin_init", "admin_menu":
 		return true
 	default:
 		return false

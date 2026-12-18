@@ -177,6 +177,24 @@ func NewEngine(ctx context.Context, cfg *config.Config, wpdb *db.WPDB) (*Engine,
 		},
 	}
 
+	// Universal cache invalidation: every post/meta/term/comment mutation automatically advances
+	// the multi-domain VersionVector so MemoCache and PageCache invalidate in O(1) with zero staleness.
+	repo.SetOnMutate(func(domain string) {
+		switch domain {
+		case "posts":
+			e.Versions.BumpPosts()
+		case "terms":
+			e.Versions.BumpTerms()
+		case "comments":
+			e.Versions.BumpPosts()
+		case "users":
+			e.Versions.BumpUsers()
+		default:
+			e.Versions.BumpMutation()
+		}
+	})
+	pageCache.SetVersionFunc(e.MemoVersionStamp)
+
 	// Auto-purge edge page cache whenever core site options change
 	for _, opt := range []string{"blogname", "blogdescription", "stylesheet", "template", "active_plugins", "posts_per_page"} {
 		baseHooks.AddAction("update_option_"+opt, "core:cache", 10, func(_ context.Context, _ ...any) error {
@@ -591,6 +609,45 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rc.IsAjax = true
 	}
 
+	// Layer 1A Pre-Hook Full-Page MemoCache Fast-Path:
+	// For verified-pure frontend pages (anonymous OR logged-in with per-user nonce re-hydration),
+	// serve directly in <1ms without dispatching 34 sandbox init/template_redirect/shutdown RPCs.
+	// Keyed by MemoVersionStamp() so ANY DB, option, post, term, comment, plugin, theme, or upload
+	// mutation invalidates instantly in O(1).
+	var preHookKey string
+	var preHookVerBefore string
+	var preHookPS *PurityScope
+	if match.Kind == "front" {
+		if cachedFront, pk, hit := e.lookupPreHookFrontRender(r, curUser); hit {
+			for _, h := range cachedFront.Headers {
+				w.Header().Set(h.Name, h.Value)
+			}
+			if cachedFront.ContentType != "" {
+				w.Header().Set("Content-Type", cachedFront.ContentType)
+			} else if w.Header().Get("Content-Type") == "" {
+				w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+			}
+			if curUser != nil {
+				w.Header().Set("Cache-Control", "private, no-cache, must-revalidate")
+			}
+			w.Header().Set("X-GoPress-Memo", "HIT")
+			_, _ = w.Write([]byte(cachedFront.HTML))
+			e.recordRequestTrace(RequestTrace{
+				Timestamp:  start,
+				Method:     r.Method,
+				Path:       r.URL.RequestURI(),
+				Status:     http.StatusOK,
+				RouteKind:  "front:memo-hit",
+				DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+			})
+			return
+		} else if pk != "" {
+			preHookKey = pk
+			preHookVerBefore = e.MemoVersionStamp()
+			preHookPS = rc.PushPurityScope()
+		}
+	}
+
 	// Stage 2: Request Init hooks (canonical WordPress order on front and feed requests).
 	// Fast-path REST (/wp-json/*), AJAX (/wp-admin/admin-ajax.php), and /wp-admin/* screens:
 	// REST and AJAX handlers initialize ONLY their owning plugin sandbox on demand (eliminating
@@ -699,6 +756,12 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Layer 1A: Purity-tracked full frontend render memoization (captures the_content + wp_head + wp_footer
 		// + late inline configs together so MISS and HIT produce byte-for-byte identical HTML & assets!).
 		if cachedFront, frontKey, hit := e.lookupCachedFrontRender(r, wpq, curUser); hit {
+			if preHookPS != nil {
+				preHookPS = rc.PopPurityScope()
+				if preHookKey != "" && preHookVerBefore == e.MemoVersionStamp() && preHookPS != nil && preHookPS.IsPureExceptNonces() {
+					_ = e.storeCachedFrontRender(preHookKey, cachedFront.HTML, cachedFront.ContentType, cachedFront.Headers, preHookPS)
+				}
+			}
 			for _, h := range cachedFront.Headers {
 				statusCapture.Header().Set(h.Name, h.Value)
 			}
@@ -706,6 +769,9 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				statusCapture.Header().Set("Content-Type", cachedFront.ContentType)
 			} else if statusCapture.Header().Get("Content-Type") == "" {
 				statusCapture.Header().Set("Content-Type", "text/html; charset=UTF-8")
+			}
+			if curUser != nil && statusCapture.Header().Get("Cache-Control") == "" {
+				statusCapture.Header().Set("Cache-Control", "private, no-cache, must-revalidate")
 			}
 			statusCapture.Header().Set("X-GoPress-Memo", "HIT")
 			_, _ = statusCapture.Write([]byte(cachedFront.HTML))
@@ -752,6 +818,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// so block-enqueued styles precede theme wp_enqueue_scripts (preserving theme CSS cascade priority).
 			if resolved.Kind == "php" {
 				rc.RecordAction("wp_enqueue_scripts")
+				rc.RecordAction("wp_enqueue_scripts")
 				_ = reqHooks.DoAction(ctx, "wp_enqueue_scripts", reqAssets)
 				// Pre-evaluate external `the_content` filters (e.g. page builders) directly from Go on singular
 				// views so theme templates avoid nested synchronous RPC timeouts and late-enqueued assets
@@ -789,6 +856,9 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if frontKey != "" {
 				frontPS = rc.PopPurityScope()
 			}
+			if preHookPS != nil {
+				preHookPS = rc.PopPurityScope()
+			}
 			if err != nil {
 				http.Error(statusCapture, "Render error: "+err.Error(), http.StatusInternalServerError)
 				break
@@ -799,10 +869,24 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if statusCapture.Header().Get("Content-Type") == "" {
 				statusCapture.Header().Set("Content-Type", "text/html; charset=UTF-8")
 			}
+			if curUser != nil && statusCapture.Header().Get("Cache-Control") == "" {
+				statusCapture.Header().Set("Cache-Control", "private, no-cache, must-revalidate")
+			}
 			if st := rc.StatusCode(); st != http.StatusOK && !wpq.Is404 {
 				statusCapture.WriteHeader(st)
-			} else if frontKey != "" && !wpq.Is404 && rc.Redirect() == nil {
-				memoHdr := e.storeCachedFrontRender(frontKey, htmlOut, statusCapture.Header().Get("Content-Type"), rc.ResponseHeadersSnapshot(), frontPS)
+			} else if !wpq.Is404 && rc.Redirect() == nil {
+				ct := statusCapture.Header().Get("Content-Type")
+				respHdrs := rc.ResponseHeadersSnapshot()
+				memoHdr := ""
+				if preHookKey != "" && preHookPS != nil && preHookVerBefore == e.MemoVersionStamp() && preHookPS.IsPureExceptNonces() {
+					memoHdr = e.storeCachedFrontRender(preHookKey, htmlOut, ct, respHdrs, preHookPS)
+				}
+				if frontKey != "" {
+					fHdr := e.storeCachedFrontRender(frontKey, htmlOut, ct, respHdrs, frontPS)
+					if memoHdr == "" {
+						memoHdr = fHdr
+					}
+				}
 				if memoHdr != "" {
 					statusCapture.Header().Set("X-GoPress-Memo", memoHdr)
 				}

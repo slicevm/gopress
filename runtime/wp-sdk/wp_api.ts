@@ -491,6 +491,11 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
           }
           if (res !== undefined) cur = res;
         }
+      } catch (e: any) {
+        if (e && typeof e === "object" && !(e instanceof PhpExitSignal) && !e.__gpHook) {
+          e.__gpHook = t;
+        }
+        throw e;
       } finally {
         bridge.filterStack.pop();
       }
@@ -544,6 +549,11 @@ export function installWordPressAPI(ctx: PhpContext, bridge: HostBridge, state: 
             ctx.callCallable(rec.cb, callArgs);
           }
         }
+      } catch (e: any) {
+        if (e && typeof e === "object" && !(e instanceof PhpExitSignal) && !e.__gpHook) {
+          e.__gpHook = t;
+        }
+        throw e;
       } finally {
         bridge.filterStack.pop();
       }

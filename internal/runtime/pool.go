@@ -202,8 +202,9 @@ func (p *SandboxPool) PickCtx(ctx context.Context, reqID string) *SliceInstance 
 			chosen = p.replicas[0]
 		}
 
-		// Trigger parallel background burst scale-up when all existing replicas are busy/pinned and headroom remains.
-		if allPinnedOrBusy && n+p.scalingCount < p.cfg.MaxReplicas && !p.closed && p.spawnFn != nil {
+		// Trigger bounded parallel background burst scale-up (at most 2 concurrent spawns per pool so
+		// heavy plugins never saturate CPU cores booting 3+ isolates at once).
+		if allPinnedOrBusy && p.scalingCount < 2 && n+p.scalingCount < p.cfg.MaxReplicas && !p.closed && p.spawnFn != nil {
 			p.scalingCount++
 			go p.scaleUpOne()
 		}

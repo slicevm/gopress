@@ -20,6 +20,23 @@ type Repo struct {
 	mu        sync.RWMutex
 	postTypes map[string]PostTypeDef
 	taxos     map[string]TaxonomyDef
+	onMutate  func(domain string)
+}
+
+// SetOnMutate registers a callback invoked after any post, postmeta, term, termmeta, or comment mutation.
+func (r *Repo) SetOnMutate(fn func(domain string)) {
+	r.mu.Lock()
+	r.onMutate = fn
+	r.mu.Unlock()
+}
+
+func (r *Repo) notifyMutate(domain string) {
+	r.mu.RLock()
+	fn := r.onMutate
+	r.mu.RUnlock()
+	if fn != nil {
+		fn(domain)
+	}
 }
 
 // NewRepo constructs a Repo initialized with WordPress's built-in post types and taxonomies.
@@ -160,7 +177,7 @@ func (r *Repo) InsertPost(ctx context.Context, p Post) (int64, error) {
 		p.PingStatus = "open"
 	}
 	tbl := r.wpdb.MustTable("posts")
-	return r.wpdb.Insert(ctx, tbl, map[string]any{
+	id, err := r.wpdb.Insert(ctx, tbl, map[string]any{
 		"post_author":           p.PostAuthor,
 		"post_date":             p.PostDate,
 		"post_date_gmt":         p.PostDateGMT,
@@ -184,6 +201,10 @@ func (r *Repo) InsertPost(ctx context.Context, p Post) (int64, error) {
 		"post_mime_type":        p.PostMimeType,
 		"comment_count":         p.CommentCount,
 	})
+	if err == nil {
+		r.notifyMutate("posts")
+	}
+	return id, err
 }
 
 // GetPostMeta mimics get_post_meta($post_id, $key, $single).
@@ -237,9 +258,15 @@ func (r *Repo) UpdatePostMeta(ctx context.Context, postID int64, key string, val
 			"meta_key":   key,
 			"meta_value": raw,
 		})
+		if err == nil && key != "_edit_lock" {
+			r.notifyMutate("posts")
+		}
 		return err
 	}
-	_, err = r.wpdb.Update(ctx, tbl, map[string]any{"meta_value": raw}, map[string]any{"post_id": postID, "meta_key": key})
+	aff, err := r.wpdb.Update(ctx, tbl, map[string]any{"meta_value": raw}, map[string]any{"post_id": postID, "meta_key": key})
+	if err == nil && aff > 0 && key != "_edit_lock" {
+		r.notifyMutate("posts")
+	}
 	return err
 }
 
@@ -328,7 +355,7 @@ func (r *Repo) InsertComment(ctx context.Context, c Comment) (int64, error) {
 		c.CommentType = "comment"
 	}
 	tbl := r.wpdb.MustTable("comments")
-	return r.wpdb.Insert(ctx, tbl, map[string]any{
+	id, err := r.wpdb.Insert(ctx, tbl, map[string]any{
 		"comment_post_ID":      c.CommentPostID,
 		"comment_author":       c.CommentAuthor,
 		"comment_author_email": c.CommentAuthorEmail,
@@ -342,6 +369,10 @@ func (r *Repo) InsertComment(ctx context.Context, c Comment) (int64, error) {
 		"comment_parent":       c.CommentParent,
 		"user_id":              c.UserID,
 	})
+	if err == nil {
+		r.notifyMutate("comments")
+	}
+	return id, err
 }
 
 // WPQuery implements WordPress's main/secondary WP_Query engine with The Loop state.
