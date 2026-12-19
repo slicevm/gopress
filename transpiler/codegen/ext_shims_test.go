@@ -96,6 +96,11 @@ console.log(ctx.flushRootOutput());
 	if runtime.GOOS == "windows" {
 		sliceBin += ".exe"
 	}
+	if _, statErr := os.Stat(sliceBin); statErr != nil {
+		if p, lpErr := exec.LookPath("slice"); lpErr == nil {
+			sliceBin = p
+		}
+	}
 	cmd := exec.CommandContext(ctx, sliceBin, "run", runnerPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

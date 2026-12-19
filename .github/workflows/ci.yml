@@ -44,6 +44,16 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Install nikic/php-parser dependencies for transpiler tests
+        run: composer install --working-dir=tools/php-ast-dump --no-interaction --prefer-dist
+      - name: Install SliceVM CLI for transpiler execution tests
+        run: |
+          mkdir -p bin
+          curl -fsSL https://raw.githubusercontent.com/slicevm/slice/main/scripts/install.sh | sh
+          SLICE_BIN="$(command -v slice || echo "$HOME/.local/bin/slice")"
+          if [ -x "$SLICE_BIN" ]; then cp "$SLICE_BIN" bin/slice; fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$PWD/bin" >> "$GITHUB_PATH"
       - name: Verify single-source version sync
         run: go run ./cmd/gopress-release check
       - name: Vet all packages
