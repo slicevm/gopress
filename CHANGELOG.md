@@ -5,6 +5,15 @@ Releases follow [Semantic Versioning](https://semver.org/) and are published as 
 
 ## [Unreleased]
 
+## [v0.2.1] - 2026-12-19
+
+### Security & CI Hardening
+- **Supply-Chain Hardened Workflows:** Enforced `permissions: {}` default-deny with least-privilege per-job tokens (`contents: write` scoped strictly to `publish-release`), `persist-credentials: false` on all checkouts, full 40-character SHA pinning on Node 24-native GitHub Actions, `npm ci --ignore-scripts` and `composer install --no-scripts --no-plugins`, isolated `mktemp -d` SHA-256-verified SliceVM binary downloads (zero `curl | sh`), job timeouts, and 7-day Dependabot supply-chain cooldowns.
+- **Repository Governance & Licensing:** Added `CODEOWNERS`, `LICENSE` (Source-Available; free self-hosting/internal/single-client use, commercial license via `contact@slicevm.com` for hosted cloud offerings), `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, and issue/PR templates.
+
+### Dependencies & Build
+- **Admin SPA Toolchain Update:** Updated React 19 Admin SPA build dependencies (including Vite 8) and added `web/admin/src/vite-env.d.ts` for strict TypeScript CSS side-effect import compatibility, cutting production bundle build time to ~344ms.
+
 ## [v0.2.0] - 2026-12-19
 
 ### Added
