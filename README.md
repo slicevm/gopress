@@ -181,4 +181,4 @@ GoPress is licensed under the **[GoPress Source-Available License](./LICENSE)**:
 - **Free for Self-Hosting & Internal Use:** You may freely use, modify, compile, and self-host GoPress for personal projects, your own business websites, and individual client sites.
 - **Commercial License Required for Cloud / Managed Hosting Providers:** Offering GoPress (or a substantial portion of its functionality) to third parties as a hosted, managed, cloud, SaaS, or PaaS WordPress hosting service requires a commercial license from **SliceVM**.
 
-For commercial cloud licensing, managed partnerships, or enterprise SLAs, visit **[slicevm.com](https://slicevm.com)** or contact `licensing@slicevm.com`.
+For commercial cloud licensing, managed partnerships, or enterprise SLAs, visit **[slicevm.com](https://slicevm.com)** or contact `contact@slicevm.com`.
