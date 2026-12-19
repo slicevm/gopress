@@ -71,19 +71,20 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p bin
-          TARBALL="/tmp/slice-linux-x86_64.tar.gz"
+          EXTRACT_DIR="$(mktemp -d)"
+          trap 'rm -rf "$EXTRACT_DIR"' EXIT
+          TARBALL="${EXTRACT_DIR}/slice-linux-x86_64.tar.gz"
           curl -fsSL --proto '=https' --tlsv1.2 \
             "https://github.com/slicevm/slice/releases/download/${SLICE_VERSION}/slice-linux-x86_64.tar.gz" \
             -o "$TARBALL"
           echo "${SLICE_LINUX_AMD64_SHA256}  ${TARBALL}" | sha256sum -c -
-          tar -xzf "$TARBALL" -C /tmp
-          SLICE_BIN="$(find /tmp -maxdepth 3 -type f -name slice -perm -u+x | head -n 1)"
+          tar -xzf "$TARBALL" -C "$EXTRACT_DIR"
+          SLICE_BIN="$(find "$EXTRACT_DIR" -maxdepth 3 -type f -name slice | head -n 1)"
           if [ -z "$SLICE_BIN" ]; then
             echo "ERROR: slice binary not found in verified archive" >&2
             exit 1
           fi
           install -m 0755 "$SLICE_BIN" bin/slice
-          rm -f "$TARBALL"
           bin/slice --version
           echo "$PWD/bin" >> "$GITHUB_PATH"
       - name: Verify single-source version sync
