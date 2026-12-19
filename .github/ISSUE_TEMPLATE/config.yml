@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/slicevm/gopress/security/advisories/new
+    about: Report sandbox escapes, OCap bypasses, SQL/XSS issues, or security vulnerabilities privately.
+  - name: GoPress Documentation Hub
+    url: https://github.com/slicevm/gopress/blob/main/docs/README.md
+    about: Read the GoPress setup, migration, native theme/plugin, and architecture guides before opening an issue.
+  - name: Commercial Cloud & Enterprise Licensing
+    url: https://slicevm.com
+    about: Inquire about commercial licensing for managed hosting or cloud service deployments.

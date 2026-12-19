@@ -1,21 +1,91 @@
-# GoPress
+<div align="center">
 
-**WordPress reimagined in Go + Zero-Trust SliceVM MicroVMs.**
+# GOPRESS
 
-Keep the WordPress ecosystem you already rely on — FSE block themes, Gutenberg blocks, Elementor, WooCommerce, Stripe Payment Gateway, BuddyPress, bbPress, ACF, Contact Form 7, Redirection, The SEO Framework — while replacing PHP-FPM bottlenecks, shared-process plugin RCEs, and legacy admin reloads with a single Go binary, per-plugin capability sandboxes, a React 19 Admin SPA, and native AI/MCP tooling.
+**WordPress Reimagined in Go + Zero-Trust SliceVM MicroVMs**
 
-> **New here?** Jump straight into the **[GoPress Documentation Hub (`docs/`)](docs/README.md)** or boot a real 6,216-file Elementor + WooCommerce + Stripe WordPress site in 30 seconds below.
+Run unmodified WordPress themes and plugins (Elementor, WooCommerce, Stripe, BuddyPress, bbPress, ACF, Contact Form 7, FSE Block Themes) at **`10,600+ RPS`** (`~0.53 ms` P50) inside isolated per-plugin Object-Capability (OCap) sandboxes — with an embedded React 19 Admin SPA and native AI/MCP tooling.
+
+[![CI](https://github.com/slicevm/gopress/actions/workflows/ci.yml/badge.svg)](https://github.com/slicevm/gopress/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/slicevm/gopress?color=blue)](https://github.com/slicevm/gopress/releases)
+[![Powered by SliceVM](https://img.shields.io/badge/sandbox-SliceVM%20OCap-blueviolet)](https://github.com/slicevm/slice)
+[![License](https://img.shields.io/badge/license-Source--Available%20(Self--Host%20Free)-green)](./LICENSE)
+[![Security](https://img.shields.io/badge/security-9%2F9%20Zero--Trust-brightgreen)](./SECURITY.md)
+[![Docs](https://img.shields.io/badge/docs-index-informational)](./docs/README.md)
+[![Sponsor](https://img.shields.io/badge/sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/slicevm)
+
+[Quickstart](#quickstart) | [GoPress vs. WordPress](#gopress-vs-legacy-php-wordpress) | [Zero-Trust Containment](#untrusted-plugins--contained) | [Benchmarks](#live-benchmarks--safety-scorecard) | [Example Sites](#try-real-migrated-github-wordpress-sites) | [Docs](#documentation) | [License](#license--commercial-cloud-hosting)
+
+</div>
 
 ---
 
-## What Makes GoPress Different
+## Quickstart
 
-| Pillar | Legacy PHP WordPress | **GoPress (Go Core + SliceVM)** |
+### Option 1: Docker Compose (Turnkey Stack)
+
+```bash
+docker compose up -d --build
+# Site:         http://localhost:8080/
+# Admin SPA:    http://localhost:8080/wp-admin/  (admin / gopress_admin_pass)
+# X-Ray UI:     http://localhost:8080/_gopress/
+# Mailpit:      http://localhost:8025/
+
+# Teardown when done:
+docker compose down -v
+```
+
+### Option 2: Boot a Real 6,216-File Elementor + WooCommerce + Stripe Site Locally
+
+```bash
+# Zero Docker required (SQLite + Go Core + SliceVM sandboxes)
+make example-up SITE=commerce
+
+# Or boot GoPress side-by-side with Stock PHP 8.4 WordPress Oracle (Docker)
+make example-oracle SITE=commerce
+make example-compare SITE=commerce
+make example-down
+```
+
+### Option 3: Build From Source
+
+```bash
+# Build GoPress Core + CLIs (see go.mod for required Go toolchain)
+make build
+```
+
+See **[docs/getting-started.md](docs/getting-started.md)** for full SQLite, MariaDB, Valkey/Redis, and Admin SPA build instructions, or **[CHANGELOG.md](CHANGELOG.md)** & **[docs/releasing.md](docs/releasing.md)** for release history.
+
+---
+
+## GoPress vs. Legacy PHP WordPress
+
+| Capability | Legacy PHP WordPress | **GoPress (Go Core + SliceVM)** |
 | :--- | :--- | :--- |
-| **Speed** | `5–10 RPS` (`250–600 ms` P50) | **`5,600–10,000+ RPS`** (`~0.5 ms` P50) with built-in L1 RAM + Valkey/Redis edge cache & single-flight |
-| **Zero-Trust Security** | 1 vulnerable plugin owns the entire PHP process, filesystem & DB | **Per-plugin OCap `.cas` MicroVMs** (CPU fuel, RAM cap, deny-all network allowlists, DB-write & mail gates), safe `unserialize`, parameterized `$wpdb`, SSRF guard, secret DLP |
-| **Full Ecosystem + Native Paths** | PHP only | Run unmodified **WordPress PHP plugins/themes** (transpiled to `.cas`) **OR** write **GoPress-native FSE themes** (zero PHP) & **native Go / TypeScript plugins** |
-| **Modern UX & AI** | 2005-era PHP form reloads | **Embedded React 19 Admin SPA** (`Cmd+K`, Gutenberg & Visual FSE Site Editor, OCap Policy Editor, X-Ray Waterfall) + **4-Mode AI Agent** & **Native MCP Server** |
+| **Edge Throughput** | `5–11 RPS` (`280–560 ms` P50) | **`5,900–10,600+ RPS`** (`~0.53 ms` P50) with built-in L1 RAM + Valkey/Redis edge cache & single-flight |
+| **Uncached Dynamic SSR** | `~650 ms` P50 (WooCommerce Shop / Home) | **`157–199 ms` P50** (`3.2×–4.1×` faster, with automatic cross-sandbox hook batching & deterministic MemoCache) |
+| **Plugin Security Model** | 1 vulnerable plugin owns the entire PHP process, filesystem & DB | **Per-plugin OCap `.cas` MicroVMs** (CPU fuel, RAM cap, deny-all network allowlists, DB-write & mail gates) |
+| **Ecosystem & Native Paths** | PHP only | Run unmodified **WordPress PHP plugins/themes** (transpiled to `.cas`) **OR** write **zero-PHP FSE themes** & **native Go / TypeScript plugins** |
+| **PHP Extensions** | C extensions (`gd`, `zip`, `intl`, etc.) | **Native Go stdlib (`image/*`, `archive/zip`) + SliceVM Rust ICU (`Intl.*`)** — zero CGO, strict OCap VFS |
+| **Admin UX & AI** | Legacy PHP page reloads | **Embedded React 19 Admin SPA** (`Cmd+K`, Gutenberg & Visual FSE Editor, OCap Policy Editor, X-Ray Waterfall) + **4-Mode AI Agent** & **RBAC MCP Server** |
+
+> **Security boundary note:** Every PHP plugin and theme executes inside an isolated [SliceVM](https://github.com/slicevm/slice) MicroVM process with explicit Object-Capability allowlists, frozen JS primordials, deterministic CPU/RAM limits, resolved-IP SSRF protection, and Egress Secret DLP. See [`SECURITY.md`](./SECURITY.md) for our full 5-ring security architecture.
+
+---
+
+## Untrusted Plugins -> Contained
+
+Every WordPress plugin starts with **zero ambient authority** — no outbound network, no unrestricted filesystem access, no `eval()`, and no POP-chain object injection:
+
+| Threat / Plugin Behavior | What Happens in GoPress |
+| :--- | :--- |
+| `eval($payload)` backdoor | **Blocked at Transpilation & Runtime**: `Expr_Eval` is rejected by Zero-Trust OCap (flagged transparently in X-Ray) |
+| `unserialize($untrusted)` POP chain | **Neutralized**: Safe non-instantiating PHP deserializer prevents gadget chains (`0` POP chains) |
+| Infinite loop / ReDoS DoS | **CPU Fuel Cage**: Preempted deterministically by SliceVM `--fuel` budget |
+| `file_get_contents('wp-config.php')` / Zip Slip | **VFS + SafeJoin Guard**: Reads/writes and `ZipArchive::extractTo()` are strictly jailed inside `wp-content/uploads/` with extension allowlists |
+| `wp_remote_get('http://169.254.169.254/...')` | **OCap `allow_net` + SSRF Shield**: Denied by default (`allow_net: []`) and resolved-IP firewall blocks cloud metadata & private ranges |
+| `$wpdb->query(...)` SQL injection | **Parameterized `$wpdb` + `allow_db_write` Gate**: Read-only plugins cannot write to DB; all queries use bound parameters |
+| `xmlrpc.php` brute-force / DDoS | **Attack Surface Removed**: Disabled by default (`HTTP 404`) |
 
 ---
 
@@ -44,38 +114,11 @@ Keep the WordPress ecosystem you already rely on — FSE block themes, Gutenberg
 - **Real-World PHP Transpilation:** **4667 / 4667 clean PHP files (100.00%)** including unmodified **WooCommerce 11.3.1** (3,660 files), **ACF**, **Contact Form 7**, **Redirection**, **The SEO Framework**, and **Akismet**.
 <!-- GOPRESS-BENCH:END -->
 
-> Re-run the benchmark & safety audit anytime with `.\bin\gopress-bench.exe --update-docs`.
+> Re-run the benchmark & safety audit anytime with `make bench` (`go run ./cmd/gopress-bench --update-docs`).
 
 ---
 
-## Quick Start
-
-### Option 1: Docker Compose (Turnkey Stack)
-
-```bash
-docker compose up -d --build
-# Site:         http://localhost:8080/
-# Admin SPA:    http://localhost:8080/wp-admin/  (admin / gopress_admin_pass)
-# X-Ray UI:     http://localhost:8080/_gopress/
-# Mailpit:      http://localhost:8025/
-
-# Teardown when done:
-docker compose down -v
-```
-
-### Option 2: Build From Source
-
-```powershell
-# Build GoPress + site-template CLI (see go.mod for required Go toolchain)
-go build -o .\bin\gopress.exe ./cmd/gopress
-go build -o .\bin\gopress-site.exe ./cmd/gopress-site
-```
-
-See **[docs/getting-started.md](docs/getting-started.md)** for full SQLite, MariaDB, Valkey/Redis, and Admin SPA build instructions, or **[CHANGELOG.md](CHANGELOG.md)** & **[docs/releasing.md](docs/releasing.md)** for versioned releases.
-
----
-
-## Try Real Migrated GitHub WordPress Sites (Boot, Compare & Teardown)
+## Try Real Migrated GitHub WordPress Sites
 
 GoPress ships with **`gopress-site`**, a one-command dev & parity harness that clones real public GitHub WordPress stacks, migrates them via `gopress-migrate`, transpiles them into isolated `.cas` sandboxes, and optionally boots a matching **Stock PHP 8.4 WordPress Docker Oracle** side-by-side:
 
@@ -85,19 +128,17 @@ GoPress ships with **`gopress-site`**, a one-command dev & parity harness that c
 | **`community`** | `OllieWP/ollie` FSE + `bbpress/bbPress` + `buddypress/BuddyPress-build` | `1,047` | `:8097` / `:8098` |
 | **`commerce`** | `elementor/hello-theme` + `elementor/elementor` + WooCommerce 11 + `woocommerce-gateway-stripe` | `6,216` | `:8099` / `:8100` |
 
-### Boot, Compare & Tear Down (with `make`)
-
 ```bash
 # Boot GoPress only (zero Docker, SQLite) — pick commerce | community | realestate
 make example-up SITE=commerce
 
 # OR boot GoPress + Stock PHP 8.4 WordPress Oracle side-by-side (Docker)
-make example-oracle SITE=commerce     # :8099 vs :8100 (or SITE=community / SITE=realestate)
+make example-oracle SITE=commerce
 
 # In a second terminal, run the automated side-by-side parity check
 make example-compare SITE=commerce
 
-# Tear down ALL running example & Docker containers cleanly (press Ctrl+C on the server first)
+# Tear down ALL running example & Docker containers cleanly (Ctrl+C the server first)
 make example-down
 
 # (Optional) Tear down + wipe cached clones, SQLite DBs & .cas bundles
@@ -105,13 +146,6 @@ make example-clean
 ```
 
 *(Shortcuts: `make example-commerce`, `make example-community`, `make example-realestate`, `make example-list`, `make down`. Without `make`, run `go run ./cmd/gopress-site up|compare|down <id>`.)*
-
-### Run the Automated E2E Migration Tests
-
-```powershell
-.\bin\gopress-site.exe stage community
-go test -v -count=1 ./tests/migration_e2e/...
-```
 
 ---
 
@@ -128,12 +162,23 @@ go test -v -count=1 ./tests/migration_e2e/...
 | **[Site Templates & Oracle](docs/site-templates.md)** | `gopress-site` workflow, adding custom templates, and clean teardown |
 | **[AI Agent Harness & MCP](docs/AGENT_HARNESS.md)** | 4-Mode AI Agent (`Import`/`Editor`/`Admin`/`Dev`) & `POST /wp-json/gopress/v1/mcp` |
 | **[Benchmark & Safety Report](docs/BENCHMARK_REPORT.md)** | Full latency percentiles, memory footprint, and 9/9 security audit |
+| **[Releasing & Versioning](docs/releasing.md)** | Single-source `VERSION`, `gopress-release` CLI, and automated GitHub Releases |
 
 ---
 
-## Running Core Tests
+## Contributing & Security
 
-```powershell
-go vet ./...
-go test -count=1 ./internal/... ./transpiler/... ./cmd/gopress-bench/...
-```
+- Read **[CONTRIBUTING.md](./CONTRIBUTING.md)** for architecture overview, local test setup (`make test`), and OCap/compatibility guidelines.
+- Read **[SECURITY.md](./SECURITY.md)** to report security or sandbox isolation issues privately via [GitHub Security Advisories](https://github.com/slicevm/gopress/security/advisories/new).
+- Participation is governed by our **[Code of Conduct](./CODE_OF_CONDUCT.md)**.
+
+---
+
+## License & Commercial Cloud Hosting
+
+GoPress is licensed under the **[GoPress Source-Available License](./LICENSE)**:
+
+- **Free for Self-Hosting & Internal Use:** You may freely use, modify, compile, and self-host GoPress for personal projects, your own business websites, and individual client sites.
+- **Commercial License Required for Cloud / Managed Hosting Providers:** Offering GoPress (or a substantial portion of its functionality) to third parties as a hosted, managed, cloud, SaaS, or PaaS WordPress hosting service requires a commercial license from **SliceVM**.
+
+For commercial cloud licensing, managed partnerships, or enterprise SLAs, visit **[slicevm.com](https://slicevm.com)** or contact `licensing@slicevm.com`.

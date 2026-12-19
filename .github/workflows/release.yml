@@ -107,7 +107,7 @@ jobs:
           for bin in gopress gopress-mcp gopress-transpile gopress-migrate gopress-site; do
             go build -trimpath -ldflags="${LDFLAGS}" -o "${PKG_DIR}/${bin}${{ matrix.ext }}" "./cmd/${bin}"
           done
-          cp VERSION README.md CHANGELOG.md "$PKG_DIR/"
+          cp VERSION LICENSE README.md CHANGELOG.md "$PKG_DIR/"
           if [ "${{ matrix.archive }}" = "zip" ]; then
             (cd dist && zip -r "gopress_v${VER}_${GOOS}_${GOARCH}.zip" "gopress_v${VER}_${GOOS}_${GOARCH}")
           else

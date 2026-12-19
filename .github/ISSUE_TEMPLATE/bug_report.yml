@@ -1,0 +1,63 @@
+name: Bug Report
+description: Report a bug, WordPress compatibility gap, or crash in GoPress
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue in GoPress! If this is a **security, OCap, or sandbox isolation vulnerability**, please do not open a public issue — report it privately via [GitHub Security Advisories](https://github.com/slicevm/gopress/security/advisories/new).
+
+  - type: input
+    id: version
+    attributes:
+      label: GoPress Version
+      description: Output of `gopress --version`
+      placeholder: "GoPress v0.2.0 (...)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Architecture
+      options:
+        - Linux (amd64)
+        - Linux (arm64)
+        - macOS (Apple Silicon / arm64)
+        - Windows (amd64)
+        - Docker
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Subsystem
+      options:
+        - Go Core (lifecycle, WP_Query, REST, FSE/Gutenberg, DB, Cache)
+        - SliceVM Runtime & OCap (sandbox pool, HostBridge, policies)
+        - PHP Transpiler & Runtime (transpiler, php-rt, wp-sdk, extension shims)
+        - React 19 Admin SPA & Embedded Plugin Screens
+        - AI Agent Harness & MCP Server
+        - CLI / Migration / Site Templates
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Provide the PHP snippet, WordPress plugin/theme name, or exact command to reproduce.
+      render: php
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Actual vs. Expected Behavior
+      description: Include error messages, `/_gopress/` X-Ray output, or stack traces.
+    validations:
+      required: true

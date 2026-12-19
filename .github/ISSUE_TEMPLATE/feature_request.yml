@@ -1,0 +1,36 @@
+name: Feature / WordPress API Compatibility Request
+description: Propose a new GoPress feature, WordPress Core API/hook, or PHP extension shim
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Area
+      options:
+        - WordPress Core API / Hook / REST Parity
+        - PHP Language / Extension Shim (php-rt)
+        - FSE Block Themes & Gutenberg
+        - React 19 Admin SPA & Visual Editor
+        - AI Agent Harness & MCP Tools
+        - Security / OCap / Sandbox Policy
+        - Performance / Caching / Memory
+        - CLI / Migration / Developer Experience
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary & Use Case
+      description: What WordPress feature, plugin capability, or GoPress enhancement are you proposing?
+    validations:
+      required: true
+
+  - type: textarea
+    id: example
+    attributes:
+      label: Example Usage or WordPress API Signature
+      render: php
+    validations:
+      required: false

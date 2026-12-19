@@ -1,0 +1,40 @@
+version: 2
+updates:
+  # Go module dependencies - grouped into 1 weekly PR
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      go-dependencies:
+        patterns:
+          - "*"
+
+  # Embedded React 19 Admin SPA dependencies
+  - package-ecosystem: "npm"
+    directory: "/web/admin"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "chore(admin-deps)"
+    groups:
+      admin-spa-dependencies:
+        patterns:
+          - "*"
+
+  # CI & release workflows - grouped into 1 weekly PR
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

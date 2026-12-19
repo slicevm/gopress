@@ -1,0 +1,52 @@
+GoPress Source-Available License (Self-Hosted Free / Commercial Cloud License Required)
+Copyright (c) 2026 SliceVM (https://slicevm.com)
+
+1. Grant of License
+Subject to the terms and conditions of this License, SliceVM grants you a
+worldwide, non-exclusive, royalty-free, non-transferable, non-sublicensable
+license to use, copy, modify, compile, and run the GoPress software and source
+code ("Software") for:
+  (a) personal, educational, research, and evaluation purposes;
+  (b) self-hosted websites and applications operated by you or your organization
+      for your own business operations; and
+  (c) building, testing, and deploying websites for individual clients where the
+      Software is not offered as a multi-tenant, self-serve, or managed hosting
+      platform.
+
+2. Cloud Provider & Managed Service Restriction
+Without a separate written Commercial License from SliceVM, you may NOT make
+the Software, or any derivative work or substantial portion of its
+functionality, available to third parties as a hosted, managed, cloud, SaaS,
+or PaaS service (including, without limitation, managed WordPress hosting,
+multi-tenant website builders, or cloud application platforms offered to
+external customers, whether paid or free).
+
+3. Additional Conditions
+  (a) You must retain all copyright, attribution, and license notices in all
+      copies and substantial portions of the Software.
+  (b) You may not circumvent, disable, or obscure any license verification,
+      capability-enforcement, or commercial-feature controls if present.
+  (c) Redistribution of the Software or derivative works must include a copy of
+      this License and remain subject to all restrictions herein.
+
+4. Commercial Cloud & Enterprise Licensing
+Cloud providers, hosting platforms, managed-service operators, and enterprises
+requiring commercial hosting rights, SLAs, or custom licensing may obtain a
+Commercial License from SliceVM at:
+
+    https://slicevm.com
+    licensing@slicevm.com
+
+5. Third-Party Components
+The Software integrates or interacts with third-party open-source dependencies
+(listed in go.mod and web/admin/package.json) and the SliceVM runtime, each of
+which remains governed by its own respective license.
+
+6. Disclaimer of Warranty & Limitation of Liability
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL
+SLICEVM OR THE COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM,
+OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
