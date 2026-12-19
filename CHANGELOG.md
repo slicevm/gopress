@@ -5,6 +5,21 @@ Releases follow [Semantic Versioning](https://semver.org/) and are published as 
 
 ## [Unreleased]
 
+## [v0.2.0] - 2026-12-19
+
+### Added
+- **Native Go & ICU PHP Extension Shims:** Added zero-IPC PHP `intl` (`NumberFormatter`, `IntlDateFormatter`, `Collator`, `Normalizer`, `Locale`, RFC 3492 `idn_to_ascii`/`idn_to_utf8`, `grapheme_*`) and Go stdlib-backed OCap-sandboxed `ZipArchive` (`archive/zip` with Zip Slip & extension guards) and `gd` (`image/*` with bilinear resampling, PNG/JPEG/GIF/WebP inspection & transforms).
+- **Example Site DX (`make example-*`):** Added `make example-up`, `make example-oracle`, `make example-compare`, `make example-down`, and `make example-clean` targets plus live Admin SPA & Oracle links in console and `/_gopress/`.
+- **Sandbox Boot Diagnostics:** Surfaced `BootErrors` in `BootManifest` and sandbox boot logs so plugin initialization failures are never silently hidden.
+
+### Performance
+- **2.4× Faster Uncached WooCommerce SSR (`478.4 ms` → `199.5 ms` P50) & 26% Faster Uncached Homepage (`213.5 ms` → `157.2 ms` P50):** Added consecutive same-sandbox `invoke_hook_batch` coalescing in `doRemoteAction()` and `applyRemoteFilters()`, pre-hook MemoCache fast-path, and zero-goroutine uncontended slot acquisition.
+- **10,627 RPS Peak Edge Cache & −194 MB Stack RAM:** Fixed idle burst replica reaping (`lastUsedNs == 0` fallback to `bootedAt`, `45s` default idle TTL), freed single-worker `bootInlineMods` after boot, eliminated cross-sandbox AB-BA deadlocks under concurrent SSR, and tuned short-TTL public PageCache for `IMPURE:non_deterministic` anonymous pages.
+- **100% Clean Showcase PHP Transpilation:** Reached `4,667 / 4,667` clean PHP files on the benchmark stack and `6,216 / 6,216` on the `commerce` stack (`0` unsupported AST types; `Expr_Eval` tracked transparently as Zero-Trust OCap blocked).
+
+### Fixed
+- **Full 53-Page Admin & WordPress Core Parity:** Implemented `DateInterval`, `DateTime` (`valueOf`, `add`, `sub`, `diff`, `modify`, `createFromFormat`), `DateTimeImmutable`, automatic `__m_*` prototype aliasing for `parent::*()` on built-in SDK classes (`WP_List_Table`), `get_editable_roles()`, `translate_user_role()`, `wp_convert_hr_to_bytes()`, `PHP_OS`/`WP_MEMORY_LIMIT`/`ini_get` defaults, screen-specific `admin_print_scripts-{$hook}` / `admin_footer-{$hook}` hooks, `<body>` screen classes, `jQuery.ready`-before-`window.load` ordering, lossless Valkey/MariaDB transient deserialization (`decodeCacheVal`), and zero iframe SPA inception.
+
 ## [v0.1.0] - 2026-12-18
 
 ### Highlights

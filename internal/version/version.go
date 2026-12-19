@@ -10,7 +10,7 @@ import (
 // Updated automatically via `go run ./cmd/gopress-release bump <patch|minor|major|X.Y.Z>`
 // and overridable at build time via Go -ldflags.
 var (
-	Version   = "0.1.0"
+	Version   = "0.2.0"
 	Commit    = "dev"
 	BuildDate = "dev"
 )
