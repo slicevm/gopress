@@ -50,9 +50,21 @@ jobs:
         run: |
           mkdir -p bin
           curl -fsSL https://raw.githubusercontent.com/slicevm/slice/main/scripts/install.sh | sh
-          SLICE_BIN="$(command -v slice || echo "$HOME/.local/bin/slice")"
-          if [ -x "$SLICE_BIN" ]; then cp "$SLICE_BIN" bin/slice; fi
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          SLICE_BIN=""
+          for candidate in "$HOME/.slice/bin/slice" "$HOME/.local/bin/slice" "$(command -v slice || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              SLICE_BIN="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SLICE_BIN" ]; then
+            echo "ERROR: slice binary not found after install" >&2
+            exit 1
+          fi
+          cp "$SLICE_BIN" bin/slice
+          chmod +x bin/slice
+          bin/slice --version
+          echo "$HOME/.slice/bin" >> "$GITHUB_PATH"
           echo "$PWD/bin" >> "$GITHUB_PATH"
       - name: Verify single-source version sync
         run: go run ./cmd/gopress-release check
