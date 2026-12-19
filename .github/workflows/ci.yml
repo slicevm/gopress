@@ -5,66 +5,86 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  SLICE_VERSION: "v0.18.0"
+  SLICE_LINUX_AMD64_SHA256: "f761fbff01393dad003f5fb5804b6969e495fe1f33f87065353391dd728c133c"
 
 jobs:
   admin-spa:
     name: React 19 Admin SPA (TypeScript + Vite)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: web/admin
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: web/admin/package-lock.json
-      - run: npm ci
-      - run: npm run build
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: Install Admin SPA dependencies (scripts disabled)
+        run: npm ci --ignore-scripts
+      - name: Type-check and build Admin SPA
+        run: npm run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: admin-spa-dist
           path: web/admin/dist
+          retention-days: 1
 
   go-test-and-build:
     name: Go Vet, Unit Tests, Version Sync & Multi-Binary Build
     needs: admin-spa
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: admin-spa-dist
           path: web/admin/dist
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-      - name: Install nikic/php-parser dependencies for transpiler tests
-        run: composer install --working-dir=tools/php-ast-dump --no-interaction --prefer-dist
-      - name: Install SliceVM CLI for transpiler execution tests
+      - name: Install nikic/php-parser dependencies (scripts & plugins disabled)
+        run: composer install --no-scripts --no-plugins --working-dir=tools/php-ast-dump --no-interaction --prefer-dist
+      - name: Download & SHA-256 verify pinned SliceVM CLI
         run: |
+          set -euo pipefail
           mkdir -p bin
-          curl -fsSL https://raw.githubusercontent.com/slicevm/slice/main/scripts/install.sh | sh
-          SLICE_BIN=""
-          for candidate in "$HOME/.slice/bin/slice" "$HOME/.local/bin/slice" "$(command -v slice || true)"; do
-            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-              SLICE_BIN="$candidate"
-              break
-            fi
-          done
+          TARBALL="/tmp/slice-linux-x86_64.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/slicevm/slice/releases/download/${SLICE_VERSION}/slice-linux-x86_64.tar.gz" \
+            -o "$TARBALL"
+          echo "${SLICE_LINUX_AMD64_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar -xzf "$TARBALL" -C /tmp
+          SLICE_BIN="$(find /tmp -maxdepth 3 -type f -name slice -perm -u+x | head -n 1)"
           if [ -z "$SLICE_BIN" ]; then
-            echo "ERROR: slice binary not found after install" >&2
+            echo "ERROR: slice binary not found in verified archive" >&2
             exit 1
           fi
-          cp "$SLICE_BIN" bin/slice
-          chmod +x bin/slice
+          install -m 0755 "$SLICE_BIN" bin/slice
+          rm -f "$TARBALL"
           bin/slice --version
-          echo "$HOME/.slice/bin" >> "$GITHUB_PATH"
           echo "$PWD/bin" >> "$GITHUB_PATH"
       - name: Verify single-source version sync
         run: go run ./cmd/gopress-release check
@@ -74,6 +94,7 @@ jobs:
         run: go test -race -count=1 ./internal/... ./transpiler/... ./cmd/...
       - name: Build all release binaries
         run: |
+          set -euo pipefail
           mkdir -p bin
           VER="$(tr -d ' \r\n' < VERSION)"
           COMMIT="$(git rev-parse --short HEAD)"
@@ -91,10 +112,15 @@ jobs:
     name: Production Multi-Stage Docker Image
     needs: go-test-and-build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: false

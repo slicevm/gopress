@@ -2,7 +2,7 @@
 FROM node:22-alpine AS admin-ui
 WORKDIR /src/web/admin
 COPY web/admin/package*.json ./
-RUN npm ci
+RUN npm ci --ignore-scripts
 COPY web/admin/ ./
 RUN npm run build
 

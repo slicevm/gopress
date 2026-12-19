@@ -1,10 +1,12 @@
 version: 2
 updates:
-  # Go module dependencies - grouped into 1 weekly PR
+  # Go module dependencies - grouped into 1 weekly PR with 7-day supply-chain cooldown
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 2
     commit-message:
       prefix: "chore(deps)"
@@ -13,11 +15,13 @@ updates:
         patterns:
           - "*"
 
-  # Embedded React 19 Admin SPA dependencies
+  # Embedded React 19 Admin SPA dependencies with 7-day supply-chain cooldown
   - package-ecosystem: "npm"
     directory: "/web/admin"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 2
     commit-message:
       prefix: "chore(admin-deps)"
@@ -26,11 +30,13 @@ updates:
         patterns:
           - "*"
 
-  # CI & release workflows - grouped into 1 weekly PR
+  # CI & release workflows - grouped into 1 weekly PR with 7-day supply-chain cooldown
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 1
     commit-message:
       prefix: "chore(ci)"
