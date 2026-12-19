@@ -8,7 +8,7 @@ require (
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jlaffaye/ftp v0.2.4
 	github.com/pkg/sftp v1.13.13
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	modernc.org/sqlite v1.64.0
 )
 
